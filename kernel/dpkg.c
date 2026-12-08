@@ -2294,6 +2294,8 @@ static char *g_argv[64];
 static int g_argc;
 static char g_cwd[256];
 static volatile uint32_t g_worker;
+static volatile uint32_t g_last_worker;
+static volatile int g_last_result = -2;
 
 static void dpkg_worker(void)
 {
@@ -2306,6 +2308,8 @@ static void dpkg_worker(void)
     } else rc = cmd_apt(g_argc, g_argv);
     if (g_idx) { big_free(g_idx, g_idx_len + 1); g_idx = NULL; }
     if (g_idx_hash) { big_free(g_idx_hash, IDX_HASH * sizeof(uint32_t)); g_idx_hash = NULL; }
+    g_last_worker = kthread_current_pid();
+    g_last_result = rc ? -1 : 1;
     g_worker = 0;
     kthread_exit((uint64_t)rc);
 }
@@ -2333,8 +2337,100 @@ uint32_t dpkg_start(int argc, char **argv, const char *cwd)
     uint64_t irq;
     __asm__ volatile ("pushfq; pop %0; cli" : "=r"(irq) :: "memory");
     g_worker = proc_spawn(!strcmp(g_argv[0], "apt") ? "apt" : "dpkg", dpkg_worker, PRIO_USER, 0);
+    g_last_worker = g_worker;
+    g_last_result = 0;
     if (irq & 0x200) __asm__ volatile ("sti");
     return g_worker;
+}
+
+static int apt_store_valid_name(const char *name)
+{
+    if (!name || !*name || strlen(name) >= 96) return 0;
+    for (const char *p = name; *p; p++)
+        if (!(is_alpha(*p) || is_digit(*p) || *p == '+' || *p == '-' || *p == '.')) return 0;
+    return 1;
+}
+
+int apt_store_search(const char *query, apt_store_package_t *out, int max)
+{
+    if (!out || max <= 0 || !query || !*query) return 0;
+    if (g_worker && proc_exists(g_worker)) return -2;
+    if (idx_load()) return -1;
+    status_load();
+    if (max > 64) max = 64;
+    static int rank[64];
+    int n = 0;
+    size_t qlen = strlen(query);
+    for (uint32_t k = 0; k < IDX_HASH; k++) {
+        if (!g_idx_hash[k]) continue;
+        rec_t r;
+        rec_split(g_idx_hash[k] - 1, &r);
+        int name_hit = ci_contains(r.f[F_NAME], r.l[F_NAME], query);
+        int desc_hit = ci_contains(r.f[F_DESC], r.l[F_DESC], query);
+        if (!name_hit && !desc_hit) continue;
+        int exact = r.l[F_NAME] == qlen;
+        int prefix = r.l[F_NAME] >= qlen;
+        for (size_t i = 0; i < qlen; i++) {
+            if (i >= r.l[F_NAME] || lower(r.f[F_NAME][i]) != lower(query[i])) {
+                prefix = 0;
+                exact = 0;
+            }
+        }
+        int quality = exact ? 0 : prefix ? 1 : name_hit ? 2 : 3;
+        char candidate[96];
+        fcopy(&r, F_NAME, candidate, sizeof(candidate));
+        int pos = 0;
+        while (pos < n && (rank[pos] < quality ||
+               (rank[pos] == quality && strcmp(out[pos].name, candidate) < 0))) pos++;
+        if (pos >= max) continue;
+        if (n < max) n++;
+        for (int i = n - 1; i > pos; i--) { out[i] = out[i - 1]; rank[i] = rank[i - 1]; }
+        apt_store_package_t *item = &out[pos];
+        memset(item, 0, sizeof(*item));
+        fcopy(&r, F_NAME, item->name, sizeof(item->name));
+        fcopy(&r, F_VER, item->version, sizeof(item->version));
+        fcopy(&r, F_DESC, item->description, sizeof(item->description));
+        item->installed = inst_find(item->name) != NULL;
+        rank[pos] = quality;
+    }
+    return n;
+}
+
+uint32_t apt_store_start(const char *operation, const char *package)
+{
+    if (!user_is_admin()) return 0;
+    if (g_worker && proc_exists(g_worker)) return 0;
+    char *argv[5];
+    int argc;
+    if (operation && !strcmp(operation, "update")) {
+        argv[0] = (char *)"apt";
+        argv[1] = (char *)"update";
+        argv[2] = NULL;
+        argc = 2;
+    } else if (operation && (!strcmp(operation, "install") || !strcmp(operation, "remove")) &&
+               apt_store_valid_name(package)) {
+        if (!idx_load()) {
+            rec_t r;
+            status_load();
+            if (!strcmp(operation, "install") && !rec_find(package, &r)) return 0;
+            if (!strcmp(operation, "remove") && !inst_find(package)) return 0;
+        } else if (strcmp(operation, "remove")) return 0;
+        argv[0] = (char *)"apt";
+        argv[1] = (char *)operation;
+        argv[2] = (char *)"-y";
+        argv[3] = (char *)package;
+        argv[4] = NULL;
+        argc = 4;
+    } else return 0;
+    return dpkg_start(argc, argv, "/kryzen/data");
+}
+
+int apt_store_job_state(uint32_t pid)
+{
+    if (!pid) return -2;
+    if (g_worker == pid && proc_exists(pid)) return 0;
+    if (g_last_worker == pid) return g_last_result;
+    return -2;
 }
 
 /* ---- Software sources and options (Settings > Update) ----------------------------------------

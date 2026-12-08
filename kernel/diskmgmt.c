@@ -163,6 +163,8 @@ int dm_disk_info(int dev, dm_disk_t *d)
             d->scheme = DM_UNREADABLE;
             return 0;
         }
+        d->first_usable = first_usable;
+        d->last_usable = last_usable;
         uint64_t table_bytes = (uint64_t)count * esz;
         uint32_t table_sectors = (uint32_t)((table_bytes + 511) / 512);
         if (lba >= info.sectors || table_sectors > info.sectors - lba ||
@@ -193,6 +195,12 @@ int dm_disk_info(int dev, dm_disk_t *d)
             }
             probe_fs(dev, p->start, p->fs, sizeof(p->fs), p->label, sizeof(p->label));
             snprintf(p->mount, sizeof(p->mount), "%s", fatfs_mount_of(dev, p->num));
+        }
+        for (int a = 1; a < d->nparts; a++) {
+            dm_part_t t = d->parts[a];
+            int b = a - 1;
+            while (b >= 0 && d->parts[b].start > t.start) { d->parts[b + 1] = d->parts[b]; b--; }
+            d->parts[b + 1] = t;
         }
         return 0;
     }
@@ -311,6 +319,7 @@ static int format_fat(int dev, uint64_t start, uint64_t sectors, uint64_t max_se
 {
     if (max_sectors < sectors) max_sectors = sectors;
     if (sectors > 0xFFFFFFFFull) { snprintf(err, n, "volumes over 2 TB are not supported"); return -1; }
+    if (max_sectors > 0xFFFFFFFFull) max_sectors = 0xFFFFFFFFull;
     int fat32;
     if (!strcmp(want, "fat16")) fat32 = 0;
     else if (!strcmp(want, "fat32")) fat32 = 1;
@@ -444,6 +453,16 @@ static int format_fat(int dev, uint64_t start, uint64_t sectors, uint64_t max_se
 static uint8_t g_gpt_entries[GPT_TABLE_SECTORS * 512];
 static uint8_t g_gpt_header[512];
 static uint8_t g_gpt_verify[GPT_TABLE_SECTORS * 512];
+#define GPT_EDIT_MAX_BYTES (128u * 512u)
+static uint8_t g_gpt_edit_entries[GPT_EDIT_MAX_BYTES];
+static uint8_t g_gpt_edit_verify[GPT_EDIT_MAX_BYTES];
+
+typedef struct {
+    uint8_t primary[512], backup[512];
+    uint32_t count, entry_size, table_sectors;
+    uint64_t primary_table, backup_table, first_usable, last_usable;
+    size_t table_bytes;
+} dm_gpt_edit_t;
 
 static void dm_make_guid(uint8_t out[16], uint64_t seed, uint32_t salt)
 {
@@ -496,6 +515,160 @@ static int dm_gpt_header_valid(int dev, uint64_t lba)
     uint32_t want = le32(hdr + 16);
     put32(hdr + 16, 0);
     return dm_crc32(hdr, 92) == want;
+}
+
+static int dm_gpt_header_check(uint8_t hdr[512], uint64_t lba)
+{
+    if (memcmp(hdr, "EFI PART", 8)) return 0;
+    uint32_t size = le32(hdr + 12), want = le32(hdr + 16);
+    if (size < 92 || size > 512) return 0;
+    put32(hdr + 16, 0);
+    uint32_t got = dm_crc32(hdr, size);
+    put32(hdr + 16, want);
+    return got == want && le64(hdr + 24) == lba;
+}
+
+/* Load both copies and reject unsupported layouts before changing anything.
+ * The partition manager edits standard 128-byte GPT entries and keeps both
+ * copies synchronized with valid table and header CRCs. */
+static int dm_gpt_edit_load(int dev, dm_gpt_edit_t *g, uint64_t *disk_sectors,
+                            char *err, size_t n)
+{
+    block_info_t info;
+    memset(g, 0, sizeof(*g));
+    if (block_get_info(dev, &info) != 0 || info.sectors < GPT_TABLE_SECTORS + 4096 ||
+        block_read(dev, 1, 1, g->primary) != 0 ||
+        block_read(dev, info.sectors - 1, 1, g->backup) != 0 ||
+        !dm_gpt_header_check(g->primary, 1) ||
+        !dm_gpt_header_check(g->backup, info.sectors - 1)) {
+        snprintf(err, n, "the primary or backup GPT header is unreadable or has a bad checksum");
+        return -1;
+    }
+    uint32_t pc = le32(g->primary + 80), ps = le32(g->primary + 84);
+    uint32_t bc = le32(g->backup + 80), bs = le32(g->backup + 84);
+    uint64_t first = le64(g->primary + 40), last = le64(g->primary + 48);
+    uint64_t sectors = info.sectors;
+    g->count = pc;
+    g->entry_size = ps;
+    g->table_bytes = (size_t)pc * ps;
+    g->table_sectors = (uint32_t)((g->table_bytes + 511) / 512);
+    g->primary_table = le64(g->primary + 72);
+    g->backup_table = le64(g->backup + 72);
+    g->first_usable = first;
+    g->last_usable = last;
+    if (!pc || pc > 128 || ps != 128 || pc != bc || ps != bs ||
+        g->table_bytes > GPT_EDIT_MAX_BYTES || first > last || last >= sectors ||
+        le64(g->primary + 32) != sectors - 1 || le64(g->backup + 32) != 1 ||
+        memcmp(g->primary + 56, g->backup + 56, 16) ||
+        g->primary_table < 2 || g->primary_table + g->table_sectors > first ||
+        g->backup_table + g->table_sectors > sectors - 1 || g->backup_table <= last) {
+        snprintf(err, n, "this GPT layout is not supported for editing (standard 128-byte entries are required)");
+        return -1;
+    }
+    if (block_read(dev, g->primary_table, g->table_sectors, g_gpt_edit_entries) != 0 ||
+        dm_crc32(g_gpt_edit_entries, g->table_bytes) != le32(g->primary + 88) ||
+        block_read(dev, g->backup_table, g->table_sectors, g_gpt_edit_verify) != 0 ||
+        dm_crc32(g_gpt_edit_verify, g->table_bytes) != le32(g->backup + 88) ||
+        memcmp(g_gpt_edit_entries, g_gpt_edit_verify, g->table_bytes)) {
+        snprintf(err, n, "the primary and backup GPT partition tables do not match or failed their checksums");
+        return -1;
+    }
+    if (disk_sectors) *disk_sectors = sectors;
+    return 0;
+}
+
+static void dm_gpt_header_update_crc(uint8_t hdr[512])
+{
+    uint32_t size = le32(hdr + 12);
+    put32(hdr + 16, 0);
+    put32(hdr + 16, dm_crc32(hdr, size));
+}
+
+static int dm_gpt_edit_commit(int dev, dm_gpt_edit_t *g, char *err, size_t n)
+{
+    uint32_t table_crc = dm_crc32(g_gpt_edit_entries, g->table_bytes);
+    put32(g->primary + 88, table_crc);
+    put32(g->backup + 88, table_crc);
+    dm_gpt_header_update_crc(g->primary);
+    dm_gpt_header_update_crc(g->backup);
+
+    /* Keep the valid primary copy until the backup is durable. A failure is
+     * reported before the primary is changed, allowing the next open to use
+     * its previously valid metadata. */
+    int rc = block_write(dev, g->backup_table, g->table_sectors, g_gpt_edit_entries);
+    if (!rc) rc = block_write(dev, le64(g->backup + 24), 1, g->backup);
+    if (!rc) block_flush(dev);
+    if (!rc) rc = block_write(dev, g->primary_table, g->table_sectors, g_gpt_edit_entries);
+    if (!rc) rc = block_write(dev, le64(g->primary + 24), 1, g->primary);
+    if (!rc) block_flush(dev);
+    if (!rc && (block_read(dev, g->primary_table, g->table_sectors, g_gpt_edit_verify) != 0 ||
+                dm_crc32(g_gpt_edit_verify, g->table_bytes) != table_crc ||
+                block_read(dev, g->backup_table, g->table_sectors, g_gpt_edit_verify) != 0 ||
+                dm_crc32(g_gpt_edit_verify, g->table_bytes) != table_crc ||
+                block_read(dev, 1, 1, g_gpt_edit_verify) != 0 ||
+                !dm_gpt_header_check(g_gpt_edit_verify, 1) ||
+                block_read(dev, le64(g->backup + 24), 1, g_gpt_edit_verify) != 0 ||
+                !dm_gpt_header_check(g_gpt_edit_verify, le64(g->backup + 24)))) rc = -1;
+    if (rc) snprintf(err, n, "the GPT update failed or could not be verified; check both partition-table copies");
+    return rc ? -1 : 0;
+}
+
+static int dm_gpt_empty_entry(const uint8_t *e)
+{
+    for (int i = 0; i < 16; i++) if (e[i]) return 0;
+    return 1;
+}
+
+static const uint8_t g_gpt_basic_data_type[16] = {
+    0xA2,0xA0,0xD0,0xEB,0xE5,0xB9,0x33,0x44,
+    0x87,0xC0,0x68,0xB6,0xB7,0x26,0x99,0xC7
+};
+
+int dm_init_gpt(int dev, char *err, size_t n)
+{
+    if (check_dev(dev, err, n, 0)) return -1;
+    block_info_t info;
+    if (block_get_info(dev, &info) != 0 || info.sectors < GPT_TABLE_SECTORS + 4096) {
+        snprintf(err, n, "the disk is too small or unreadable for GPT");
+        return -1;
+    }
+    fatfs_unmount_dev(dev);
+    memset(g_gpt_entries, 0, sizeof(g_gpt_entries));
+    uint8_t guid[16], primary[512], backup[512], mbr[512];
+    dm_make_guid(guid, sys_unix_time() ^ info.sectors, (uint32_t)dev);
+    uint64_t backup_table = info.sectors - GPT_TABLE_SECTORS - 1;
+    uint64_t first = GPT_TABLE_SECTORS + 2, last = backup_table - 1;
+    uint32_t table_crc = dm_crc32(g_gpt_entries, sizeof(g_gpt_entries));
+    dm_gpt_header(primary, 1, info.sectors - 1, first, last, 2, table_crc, guid);
+    dm_gpt_header(backup, info.sectors - 1, 1, first, last, backup_table, table_crc, guid);
+    int rc = block_write(dev, backup_table, GPT_TABLE_SECTORS, g_gpt_entries);
+    if (!rc) rc = block_write(dev, info.sectors - 1, 1, backup);
+    if (!rc) rc = block_write(dev, 2, GPT_TABLE_SECTORS, g_gpt_entries);
+    if (!rc) rc = block_write(dev, 1, 1, primary);
+    memset(mbr, 0, sizeof(mbr));
+    if (!rc && block_read(dev, 0, 1, mbr) != 0) rc = -1;
+    if (!rc) {
+        memset(mbr + 446, 0, 64);
+        uint8_t *e = mbr + 446;
+        e[1] = 0xFE; e[2] = 0xFF; e[3] = 0xFF;
+        e[4] = 0xEE;
+        e[5] = 0xFE; e[6] = 0xFF; e[7] = 0xFF;
+        put32(e + 8, 1);
+        put32(e + 12, info.sectors - 1 > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)(info.sectors - 1));
+        mbr[510] = 0x55; mbr[511] = 0xAA;
+        rc = block_write(dev, 0, 1, mbr);
+    }
+    block_flush(dev);
+    if (!rc) {
+        dm_gpt_edit_t g;
+        char verify[120];
+        if (dm_gpt_edit_load(dev, &g, NULL, verify, sizeof(verify)) != 0)
+            rc = -1;
+    }
+    remount(dev);
+    if (rc) snprintf(err, n, "the GPT partition table could not be created and verified");
+    else terminal_printf("[DISK] disk %d: initialized with an empty GPT partition table\n", dev);
+    return rc ? -1 : 0;
 }
 
 int dm_create_gpt_layout(int dev, uint64_t efi_size_mb,
@@ -926,57 +1099,139 @@ int dm_create_gpt_data_in_gap(int dev, int efi_partition_num,
     return 0;
 }
 
-int dm_create_partition(int dev, uint64_t size_mb, const char *fs, const char *label, int *out_num, char *err, size_t n)
+int dm_create_partition_in_gap(int dev, uint64_t gap_start, uint64_t gap_end,
+                               uint64_t size_mb, const char *fs, const char *label,
+                               int *out_num, char *err, size_t n)
 {
     if (check_dev(dev, err, n, 0)) return -1;
     static dm_disk_t d;
-    dm_disk_info(dev, &d);
-    if (d.scheme == DM_EMPTY) {                             /* a blank disk gets a table first */
-        if (dm_init_mbr(dev, err, n)) return -1;
-        dm_disk_info(dev, &d);
+    if (dm_disk_info(dev, &d) != 0) { snprintf(err, n, "cannot read the disk partition table"); return -1; }
+    if (d.scheme == DM_EMPTY) {
+        if (dm_init_mbr(dev, err, n) != 0 || dm_disk_info(dev, &d) != 0) return -1;
+        if (!gap_end) gap_end = d.sectors;
     }
-    if (d.scheme != DM_MBR) {
-        snprintf(err, n, d.scheme == DM_GPT ? "this disk uses GPT, which Kryzen OS can read but not change; initialize it as MBR first"
-                                            : "this disk holds one volume without a partition table; initialize it first (erases it)");
+    if (d.scheme != DM_MBR && d.scheme != DM_GPT) {
+        snprintf(err, n, "this disk is not initialized with an editable partition table");
         return -1;
     }
+
+    uint64_t min_lba = d.scheme == DM_GPT ? d.first_usable : 2048;
+    uint64_t max_lba = d.scheme == DM_GPT ? d.last_usable + 1 : d.sectors;
+    if (!gap_end) gap_end = max_lba;
+    if (gap_start < min_lba) gap_start = min_lba;
+    if (gap_end > max_lba) gap_end = max_lba;
+    if (gap_start >= gap_end) { snprintf(err, n, "the selected unallocated region is outside the usable partition area"); return -1; }
+    uint64_t start = (gap_start + 2047) & ~2047ull;
+    if (start >= gap_end || gap_end - start < 4096) { snprintf(err, n, "the selected free region is smaller than 2 MB after alignment"); return -1; }
+    for (int i = 0; i < d.nparts; i++) {
+        uint64_t end = d.parts[i].start + d.parts[i].sectors;
+        if (start < end && gap_end > d.parts[i].start) {
+            snprintf(err, n, "the selected region overlaps partition %d", d.parts[i].num);
+            return -1;
+        }
+    }
+    uint64_t room = gap_end - start;
+    if (size_mb && size_mb > UINT64_MAX / 2048) { snprintf(err, n, "the requested size is too large"); return -1; }
+    uint64_t want = size_mb ? size_mb * 2048 : room;
+    if (want < 4096 || want > room) { snprintf(err, n, "only %u MB is available in the selected free region", (unsigned)(room / 2048)); return -1; }
+    if ((!fs || strcmp(fs, "none")) && want > 0xFFFFFFFFull) {
+        snprintf(err, n, "FAT volumes over 2 TB are not supported; choose a smaller volume"); return -1;
+    }
+
+    if (d.scheme == DM_GPT) {
+        dm_gpt_edit_t g;
+        uint64_t sectors;
+        if (dm_gpt_edit_load(dev, &g, &sectors, err, n) != 0) return -1;
+        int slot = -1;
+        for (uint32_t i = 0; i < g.count; i++)
+            if (dm_gpt_empty_entry(g_gpt_edit_entries + i * g.entry_size)) { slot = (int)i; break; }
+        if (slot < 0) { snprintf(err, n, "the GPT partition table has no empty entries"); return -1; }
+
+        uint8_t *entry = g_gpt_edit_entries + (size_t)slot * g.entry_size;
+        memset(entry, 0, g.entry_size);
+        memcpy(entry, g_gpt_basic_data_type, sizeof(g_gpt_basic_data_type));
+        dm_make_guid(entry + 16, sys_unix_time() ^ g_kstate.uptime_ticks ^ start ^ sectors, (uint32_t)(dev * 131 + slot));
+        put64(entry + 32, start);
+        put64(entry + 40, start + want - 1);
+        dm_gpt_name(entry, label && label[0] ? label : "KRYZEN DATA");
+
+        fatfs_unmount_dev(dev);
+        if (dm_gpt_edit_commit(dev, &g, err, n) != 0) { remount(dev); return -1; }
+        if (out_num) *out_num = slot + 1;
+        int rc = 0;
+        if (!fs || strcmp(fs, "none")) {
+            char ferr[128] = "";
+            rc = format_fat(dev, start, want, room, fs ? fs : "auto", label, ferr, sizeof(ferr));
+            if (rc) snprintf(err, n, "partition %d was created, but formatting failed: %.100s", slot + 1, ferr);
+        }
+        remount(dev);
+        if (rc) return -1;
+        g_storage_generation++;
+        return 0;
+    }
+
     int slot = -1;
     static uint8_t mbr[512];
-    block_read(dev, 0, 1, mbr);
+    if (block_read(dev, 0, 1, mbr) != 0) { snprintf(err, n, "cannot read the MBR"); return -1; }
     for (int i = 0; i < 4; i++) if (!mbr[446 + i * 16 + 4]) { slot = i; break; }
     if (slot < 0) { snprintf(err, n, "the MBR already has 4 partitions"); return -1; }
-    /* largest free gap, aligned to 1 MB */
-    uint64_t best_start = 0, best_len = 0;
-    uint64_t pos = 2048;
-    for (int k = 0; k <= d.nparts; k++) {
-        uint64_t next = k < d.nparts ? d.parts[k].start : d.sectors;
-        uint64_t s0 = (pos + 2047) & ~2047ull;
-        if (next > s0 && next - s0 > best_len) { best_start = s0; best_len = next - s0; }
-        if (k < d.nparts) pos = d.parts[k].start + d.parts[k].sectors;
-    }
-    if (best_len < 4096) { snprintf(err, n, "there is no free space on this disk"); return -1; }
-    uint64_t want = size_mb ? size_mb * 2048 : best_len;
-    if (want > best_len) { snprintf(err, n, "only %u MB of free space in one piece", (unsigned)(best_len / 2048)); return -1; }
+    if (start > 0xFFFFFFFFull || want > 0xFFFFFFFFull) { snprintf(err, n, "MBR partitions are limited to 2 TB"); return -1; }
     fatfs_unmount_dev(dev);
     int fat32 = strcmp(fs ? fs : "", "fat16") && want >= 128 * 2048;
-    if (write_mbr_entry(dev, slot, fat32 ? 0x0C : 0x0E, (uint32_t)best_start, (uint32_t)want) != 0) {
+    if (write_mbr_entry(dev, slot, fat32 ? 0x0C : 0x0E, (uint32_t)start, (uint32_t)want) != 0) {
         snprintf(err, n, "could not write the partition table");
         remount(dev);
         return -1;
     }
     int rc = 0;
     if (!fs || strcmp(fs, "none")) {
-        uint64_t room = want + free_after(&d, best_start + want);
-        if (room > best_len) room = best_len;
-        rc = format_fat(dev, best_start, want, room, fs ? fs : "auto", label, err, n);
-        /* the partition type follows the file system chosen */
-        char got[16];
-        probe_fs(dev, best_start, got, sizeof(got), NULL, 0);
-        if (!rc) write_mbr_entry(dev, slot, !strcmp(got, "FAT32") ? 0x0C : 0x0E, (uint32_t)best_start, (uint32_t)want);
+        char ferr[128] = "";
+        rc = format_fat(dev, start, want, room, fs ? fs : "auto", label, ferr, sizeof(ferr));
+        if (!rc) {
+            char got[16];
+            probe_fs(dev, start, got, sizeof(got), NULL, 0);
+            if (write_mbr_entry(dev, slot, !strcmp(got, "FAT32") ? 0x0C : 0x0E,
+                                (uint32_t)start, (uint32_t)want) != 0) {
+                snprintf(ferr, sizeof(ferr), "the FAT partition type could not be updated");
+                rc = -1;
+            }
+        }
+        if (rc) snprintf(err, n, "partition %d was created, but formatting failed: %.100s", slot + 1, ferr);
     }
     if (out_num) *out_num = slot + 1;
     remount(dev);
-    return rc;
+    if (rc) return -1;
+    g_storage_generation++;
+    return 0;
+}
+
+int dm_create_partition(int dev, uint64_t size_mb, const char *fs, const char *label, int *out_num, char *err, size_t n)
+{
+    if (check_dev(dev, err, n, 0)) return -1;
+    static dm_disk_t d;
+    if (dm_disk_info(dev, &d) != 0) { snprintf(err, n, "cannot read the disk partition table"); return -1; }
+    if (d.scheme == DM_EMPTY) {
+        if (dm_init_mbr(dev, err, n) != 0 || dm_disk_info(dev, &d) != 0) return -1;
+    }
+    if (d.scheme != DM_MBR && d.scheme != DM_GPT) {
+        snprintf(err, n, "this disk is not initialized with an editable partition table");
+        return -1;
+    }
+    uint64_t pos = d.scheme == DM_GPT ? d.first_usable : 2048;
+    uint64_t end = d.scheme == DM_GPT ? d.last_usable + 1 : d.sectors;
+    uint64_t best_start = 0, best_end = 0, best_len = 0;
+    for (int i = 0; i <= d.nparts; i++) {
+        uint64_t next = i < d.nparts ? d.parts[i].start : end;
+        uint64_t aligned = (pos + 2047) & ~2047ull;
+        if (next > aligned && next - aligned > best_len) {
+            best_start = pos;
+            best_end = next;
+            best_len = next - aligned;
+        }
+        if (i < d.nparts) pos = d.parts[i].start + d.parts[i].sectors;
+    }
+    if (best_len < 4096) { snprintf(err, n, "there is no free space on this disk"); return -1; }
+    return dm_create_partition_in_gap(dev, best_start, best_end, size_mb, fs, label, out_num, err, n);
 }
 
 int dm_delete_partition(int dev, int num, char *err, size_t n)
@@ -991,15 +1246,31 @@ int dm_delete_partition(int dev, int num, char *err, size_t n)
         if (rc) snprintf(err, n, "the disk did not accept the write");
         return rc ? -1 : 0;
     }
-    if (d.scheme != DM_MBR) { snprintf(err, n, "only MBR partitions can be deleted"); return -1; }
     dm_part_t *p = find_part(&d, num);
     if (!p) { snprintf(err, n, "there is no partition %d", num); return -1; }
     fatfs_unmount_dev(dev);
     uint64_t start = p->start;
-    int rc = write_mbr_entry(dev, num - 1, 0, 0, 0);
+    int rc;
+    if (d.scheme == DM_MBR) {
+        rc = write_mbr_entry(dev, num - 1, 0, 0, 0);
+    } else if (d.scheme == DM_GPT) {
+        dm_gpt_edit_t g;
+        if (dm_gpt_edit_load(dev, &g, NULL, err, n) != 0) { remount(dev); return -1; }
+        if (num < 1 || (uint32_t)num > g.count) {
+            remount(dev); snprintf(err, n, "there is no GPT partition %d", num); return -1;
+        }
+        uint8_t *entry = g_gpt_edit_entries + (size_t)(num - 1) * g.entry_size;
+        if (dm_gpt_empty_entry(entry)) {
+            remount(dev); snprintf(err, n, "there is no GPT partition %d", num); return -1;
+        }
+        memset(entry, 0, g.entry_size);
+        rc = dm_gpt_edit_commit(dev, &g, err, n);
+    } else {
+        remount(dev); snprintf(err, n, "this disk has no deletable partition table"); return -1;
+    }
     if (!rc) rc = zero_sectors(dev, start, 8);              /* old boot sector gone */
     remount(dev);
-    if (rc) snprintf(err, n, "could not write the partition table");
+    if (rc && !err[0]) snprintf(err, n, "could not write the partition table");
     return rc ? -1 : 0;
 }
 
@@ -1021,12 +1292,13 @@ int dm_format(int dev, int num, const char *fs, const char *label, char *err, si
             return -1;
         }
         start = 0; sectors = d.sectors; room = d.sectors;
-    } else if (d.scheme == DM_MBR) {
+    } else if (d.scheme == DM_MBR || d.scheme == DM_GPT) {
         dm_part_t *p = find_part(&d, num);
         if (!p) { snprintf(err, n, "there is no partition %d", num); return -1; }
         start = p->start; sectors = p->sectors;
         room = sectors + free_after(&d, start + sectors);
-    } else { snprintf(err, n, "partitions on GPT disks cannot be formatted here yet"); return -1; }
+        if (d.scheme == DM_GPT && start + room > d.last_usable + 1) room = d.last_usable + 1 - start;
+    } else { snprintf(err, n, "this disk has no formattable volume"); return -1; }
     fatfs_unmount_dev(dev);
     int rc = format_fat(dev, start, sectors, room, fs && *fs ? fs : "auto", label, err, n);
     if (!rc && d.scheme == DM_MBR) {
@@ -1118,9 +1390,22 @@ int dm_resize(int dev, int num, uint64_t new_mb, char *err, size_t n)
     if (!p) { snprintf(err, n, "there is no volume %d on this disk", num); return -1; }
     uint64_t room = p->sectors + free_after(&d, p->start + p->sectors);
     if (d.scheme == DM_WHOLE) room = d.sectors;
-    if (d.scheme == DM_GPT) { snprintf(err, n, "GPT partitions cannot be resized here yet"); return -1; }
+    dm_gpt_edit_t gpt;
+    uint8_t old_gpt_entry[128];
+    int is_gpt = d.scheme == DM_GPT;
+    if (is_gpt) {
+        if (dm_gpt_edit_load(dev, &gpt, NULL, err, n) != 0) return -1;
+        if (num < 1 || (uint32_t)num > gpt.count) { snprintf(err, n, "there is no GPT partition %d", num); return -1; }
+        uint8_t *entry = g_gpt_edit_entries + (size_t)(num - 1) * gpt.entry_size;
+        if (dm_gpt_empty_entry(entry)) { snprintf(err, n, "there is no GPT partition %d", num); return -1; }
+        memcpy(old_gpt_entry, entry, sizeof(old_gpt_entry));
+        uint64_t usable_room = gpt.last_usable + 1 - p->start;
+        if (room > usable_room) room = usable_room;
+    }
+    if (new_mb > UINT64_MAX / 2048) { snprintf(err, n, "the requested size is too large"); return -1; }
     uint64_t target = new_mb ? new_mb * 2048 : room;
     if (target > room) { snprintf(err, n, "there is only room for %u MB", (unsigned)(room / 2048)); return -1; }
+    if (target > 0xFFFFFFFFull) { snprintf(err, n, "FAT volumes over 2 TB are not supported"); return -1; }
     if (target == p->sectors) { snprintf(err, n, "the volume is already %u MB", (unsigned)(target / 2048)); return -1; }
 
     if (!strncmp(p->fs, "FAT", 3)) {
@@ -1151,6 +1436,9 @@ int dm_resize(int dev, int num, uint64_t new_mb, char *err, size_t n)
                 return -1;
             }
         }
+        static uint8_t old_b[512], old_backup[512];
+        memcpy(old_b, b, sizeof(old_b));
+        int have_backup = fat32 && block_read(dev, p->start + 6, 1, old_backup) == 0;
         fatfs_unmount_dev(dev);
         if (!fat32 && target < 65536) { put16(b + 19, (uint16_t)target); put32(b + 32, 0); }
         else { put16(b + 19, 0); put32(b + 32, (uint32_t)target); }
@@ -1164,15 +1452,36 @@ int dm_resize(int dev, int num, uint64_t new_mb, char *err, size_t n)
             }
         }
         if (!rc && d.scheme == DM_MBR) rc = write_mbr_entry(dev, num - 1, p->type, (uint32_t)p->start, (uint32_t)target);
+        if (!rc && is_gpt) {
+            uint8_t *entry = g_gpt_edit_entries + (size_t)(num - 1) * gpt.entry_size;
+            put64(entry + 32, p->start);
+            put64(entry + 40, p->start + target - 1);
+            rc = dm_gpt_edit_commit(dev, &gpt, err, n);
+            if (rc) {
+                /* Best-effort rollback keeps the volume boundary and its FAT
+                 * size in agreement if either mirrored table write failed. */
+                block_write(dev, p->start, 1, old_b);
+                if (have_backup) block_write(dev, p->start + 6, 1, old_backup);
+                memcpy(entry, old_gpt_entry, sizeof(old_gpt_entry));
+                char rollback_err[120];
+                dm_gpt_edit_commit(dev, &gpt, rollback_err, sizeof(rollback_err));
+            }
+        }
         remount(dev);
-        if (rc) { snprintf(err, n, "the disk did not accept the write"); return -1; }
+        if (rc) { if (!err[0]) snprintf(err, n, "the disk did not accept the resize"); return -1; }
         terminal_printf("[DISK] disk %d volume %d resized to %u MB\n", dev, num, (unsigned)(target / 2048));
         return 0;
     }
-    if (d.scheme == DM_MBR && !strcmp(p->fs, "Unformatted")) {
-        int rc = write_mbr_entry(dev, num - 1, p->type, (uint32_t)p->start, (uint32_t)target);
+    if ((d.scheme == DM_MBR || is_gpt) && !strcmp(p->fs, "Unformatted")) {
+        int rc;
+        if (is_gpt) {
+            uint8_t *entry = g_gpt_edit_entries + (size_t)(num - 1) * gpt.entry_size;
+            put64(entry + 32, p->start);
+            put64(entry + 40, p->start + target - 1);
+            rc = dm_gpt_edit_commit(dev, &gpt, err, n);
+        } else rc = write_mbr_entry(dev, num - 1, p->type, (uint32_t)p->start, (uint32_t)target);
         remount(dev);
-        if (rc) snprintf(err, n, "could not write the partition table");
+        if (rc && !err[0]) snprintf(err, n, "could not write the partition table");
         return rc ? -1 : 0;
     }
     snprintf(err, n, "%s volumes cannot be resized", p->fs);

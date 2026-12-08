@@ -713,7 +713,7 @@ static int64_t pipe_write(lx_pipe_t *p, const void *buf, size_t n, int nonblock)
  * listens on, such as tor's SOCKS port 9050: the same two pipes a Linux
  * connect() to 127.0.0.1 gets. net.c's tcp_* calls hand these over. */
 #define LX_KLOCAL 16
-static struct { int used, up, down; } g_kloc[LX_KLOCAL];
+static struct { int used, up, down; volatile int cancelled; } g_kloc[LX_KLOCAL];
 
 int linux_listening(uint16_t port) { return listener_on(port) != NULL; }
 
@@ -735,7 +735,7 @@ int linux_local_connect(uint16_t port)
     int slot = (ls->head + ls->count) % LX_BACKLOG;
     ls->q_rd[slot] = up; ls->q_wr[slot] = down; ls->q_port[slot] = myport;
     ls->count++;
-    g_kloc[h].used = 1; g_kloc[h].up = up; g_kloc[h].down = down;
+    g_kloc[h].used = 1; g_kloc[h].up = up; g_kloc[h].down = down; g_kloc[h].cancelled = 0;
     lx_sti(f);
     return h;
 }
@@ -745,6 +745,7 @@ int linux_local_send(int h, const void *data, size_t len)
     if (h < 0 || h >= LX_KLOCAL || !g_kloc[h].used) return -1;
     size_t done = 0;
     while (done < len) {
+        if (g_kloc[h].cancelled) return -1;
         uint64_t f = lx_cli();
         int64_t n = pipe_write(&g_pipe[g_kloc[h].up], (const uint8_t *)data + done, len - done, 1);
         lx_sti(f);
@@ -761,6 +762,7 @@ int linux_local_recv(int h, void *buf, size_t max, int timeout_ms)
     if (h < 0 || h >= LX_KLOCAL || !g_kloc[h].used) return -1;
     uint64_t deadline = g_kstate.uptime_ticks + (uint64_t)timeout_ms / 10;
     for (;;) {
+        if (g_kloc[h].cancelled) return -1;
         uint64_t f = lx_cli();
         int64_t n = pipe_read(&g_pipe[g_kloc[h].down], buf, max, 1);
         lx_sti(f);
@@ -785,6 +787,14 @@ void linux_local_close(int h)
     pipe_unref_one(g_kloc[h].up, 1);
     pipe_unref_one(g_kloc[h].down, 0);
     g_kloc[h].used = 0;
+    lx_sti(f);
+}
+
+void linux_local_cancel(int h)
+{
+    if (h < 0 || h >= LX_KLOCAL || !g_kloc[h].used) return;
+    uint64_t f = lx_cli();
+    g_kloc[h].cancelled = 1;
     lx_sti(f);
 }
 

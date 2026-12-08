@@ -6,8 +6,8 @@ Runs on the host next to the voice bridge. A local model (default: the
 Llama 3.2 3B Instruct in tools/models/brain/model.gguf) is served by
 llama.cpp's llama-server; the user's requests arrive from the guest as
 ASK: lines, and the model answers or calls tools that JARVIS OS executes
-(kernel/ai_tools.c). Destructive tools wait for the user's Allow click in
-JARVIS OS, so the model can never delete, kill or shut down by itself.
+(kernel/ai_tools.c). High-impact operations wait for the user's Allow click in
+JARVIS OS; confirmation is enforced there, not by trusting the model.
 
 Started by tools/voice_bridge.py (`make run-voice`); every tool runs in the
 real JARVIS OS.
@@ -66,9 +66,12 @@ TOOLS = [
 
     # --- any app: the AI drives the desktop like a person would
     _tool("open_app", f"Open an app ({APPS}) or bring it to the front. 'my computer' means Files.", {"name": S}, ["name"]),
-    _tool("window", "Manage windows: open, close, focus, minimize, maximize, restore, snap_left, snap_right, show_desktop, list.",
-          {"action": _enum("open", "close", "focus", "minimize", "maximize", "restore", "snap_left", "snap_right", "show_desktop", "list"),
+    _tool("window", "Manage windows: open an app, open a separate window where supported (Files and Notepad), close, focus, minimize, maximize, restore, snap_left, snap_right, show_desktop, list.",
+          {"action": _enum("open", "new", "close", "focus", "minimize", "maximize", "restore", "snap_left", "snap_right", "show_desktop", "list"),
            "name": S}, ["action"]),
+    _tool("workspace", "Save the open app windows and their layout as a named workspace, list saved workspaces, restore one, or delete one. "
+          "Restore opens and arranges those apps while leaving other windows alone. Replacing or deleting a saved workspace asks first.",
+          {"action": _enum("save", "list", "restore", "delete"), "name": S}, ["action"]),
     _tool("read_screen", "Read what an app's window shows right now (all its text: buttons, fields, lists, document, page). "
           "No app = the focused window. Use it to see results or to find what to click.", {"app": S}),
     _tool("click", "Click a button, menu, tab, link, list item or text shown in an app's window, by its visible text. "
@@ -107,6 +110,15 @@ TOOLS = [
     _tool("delete", "Move a file or folder to the Recycle Bin.", {"path": S}, ["path"]),
     _tool("move", "Move or rename a file or folder.", {"from": S, "to": S}, ["from", "to"]),
     _tool("copy", "Copy a file or folder.", {"from": S, "to": S}, ["from", "to"]),
+    _tool("file_operation", "General file manager operation. Choose the operation that best matches the owner's request; this is a real filesystem interface, not a canned reply. "
+          "Supported operation strings include create_file, create_folder, open, rename, copy, move, trash, restore, permanent_delete, undo, redo, "
+          "compress, extract, search, properties, bookmark, symlink, mount, unmount, mount_iso, share, and permissions. "
+          "Use path for the item, to for a destination or link target, name for a new leaf name or search query, format=zip|tar for compression, "
+          "and device for a block device such as sd1 or usb0. Carry out file operations the owner clearly requested without asking for a second confirmation; protected paths and filesystem access rules still apply. Inspect list_files/properties first when the target is unclear. "
+          "Report unsupported filesystem or service features accurately instead of claiming success.",
+          {"operation": S, "path": S, "to": S, "name": S, "format": S, "device": S}),
+    _tool("environment_variable", "Manage the current user's real shell environment: list or get values, persist and apply a value with set, remove a user override with unset, or reload shell profiles. Sensitive variable values are redacted when read.",
+          {"action": _enum("list", "get", "set", "unset", "reload"), "name": S, "value": S}, ["action"]),
     # --- system
     _tool("system_status", "Time, date, memory, disk, network."),
     _tool("list_processes", "Running processes with PID."),
@@ -116,10 +128,17 @@ TOOLS = [
     _tool("device_action", "Device Manager: info, enable, disable, restart, uninstall, scan, events, driver.",
           {"action": _enum("info", "enable", "disable", "restart", "uninstall", "scan", "events", "driver"), "name": S}, ["action"]),
     _tool("list_disks", "Disks, volumes, free space, errors."),
-    _tool("disk_action", "Disk management: list, info, create, format, label, extend, shrink, delete, init. format/delete/init "
-          "erase data: confirm true only after the user agreed.",
+    _tool("disk_action", "Inspect and manage real disks and partitions. list/info report partition-table type, every partition, unallocated ranges, mount paths, and mounted-volume free space. "
+          "create uses the largest suitable unallocated range; size_mb 0 uses all of it. format erases a selected volume. label renames it. "
+          "extend grows into adjacent unallocated sectors; shrink reduces a FAT volume only when its files fit. delete removes a partition. "
+          "init creates an empty MBR or GPT table and erases the disk. The OS asks the owner before disk changes.",
           {"action": _enum("list", "info", "create", "format", "label", "extend", "shrink", "delete", "init"),
-           "disk": S, "volume": S, "size_mb": I, "label": S, "fs": _enum("fat32", "fat16", "auto"), "confirm": B}, ["action"]),
+           "disk": S, "volume": S, "size_mb": I, "label": S, "fs": _enum("fat32", "fat16", "auto"),
+           "scheme": _enum("mbr", "gpt")}, ["action"]),
+    _tool("store_file_on_new_volume", "Create a real formatted volume for one file and put a copy there. Provide an existing source path, or filename plus text for a new file. "
+          "If size_mb is omitted, choose enough room for the file. It first uses unallocated space; if needed it safely shrinks a mounted FAT data volume, "
+          "then creates the volume and reports its mount path. It never shrinks the running system disk. The OS asks the owner before the disk is changed.",
+          {"path": S, "filename": S, "text": S, "disk": S, "size_mb": I, "label": S}),
     _tool("check_disk", "Check the disk for errors in the background.", {"repair": B, "surface": B}),
     _tool("eject_drive", "Safely eject a USB drive.", {"name": S}),
     _tool("network_info", "Network connection details."),
@@ -390,14 +409,16 @@ SYSTEM_PROMPT = """You are {name}, the AI that drives Kryzen OS for its owner. Y
 Answer each request with JSON only: {"intent": "act" | "answer" | "ignore", "steps": [{"tool": ..., "args": {...}}, ...], "say": ...}
 - act: list the steps that do EVERY part of the request, in order (at most 6); "and save it as X" needs its own save_as step. Example "open notepad, write a shopping list with milk and eggs and save it as shopping": [{"tool":"notepad","args":{"action":"write","text":"Shopping list\\n- milk\\n- eggs"}}, {"tool":"notepad","args":{"action":"save_as","path":"shopping"}}]. The notepad tool opens Notepad itself.
 - To work in an app with no special tool, use open_app, then read_screen to see it, click / type_text / press_keys.
+- For file manager tasks, use file_operation for the requested filesystem action and list_files/properties when you need to inspect a target. Use environment_variable to read or update shell variables and reload profiles.
 - "save it", "type ...", "write ..." right after Notepad was used mean the Notepad document. Writing a letter, story, list or notes: compose the full text yourself in the step's text.
 - Use "{result}" inside an argument to insert the previous step's result (e.g. research, then notepad write {"text":"{result}"}).
 - click works in every app: "click the Save button in Settings" = click {"app":"Settings","text":"Save"}.
 - Questions about the internet, news, people, prices, how-to: research (or web_search for a quick fact); use browse (Tor Browser) only when the user wants to see a page. "Research X and put it in Notepad" = research, then notepad write {"text":"{result}"}. Installing Linux software: terminal "apt install -y <package>" (run "apt update" first if the user has never done it).
 - answer: no tool needed (greetings, opinions, things you know): steps [], say = one or two short spoken sentences.
 - ignore: ONLY for words that are not a sentence meant for you, e.g. "It as in.", "The", "As ending.", "Oh no no no", a TV line, or someone talking to another person. Never guess an action from such words. Greetings, questions and every clear request are never ignored ("install wifite" = act, "hello" = answer).
-- Only delete, overwrite, end processes, uninstall, format or shut down when the user clearly asked for exactly that.
+- Only delete, overwrite, end processes, install or remove software, execute a command, print, change privacy/security settings, format or shut down when the owner clearly asked for it. Do not invent a target or operation. File requests already made by the owner are authorization to perform the requested file operation; do not add another confirmation step. The OS still enforces protected paths, account boundaries, filesystem permissions and admin checks.
 - Words come from speech recognition and may be misheard ("not bad" = Notepad).
+- If asked to create disk space for a particular file, use store_file_on_new_volume so the controller sizes the new volume, checks available disk space, safely shrinks an eligible data volume only if needed, creates and formats the partition, then copies or writes the file and reports the actual mount path. Never improvise a disk number or claim storage was created when the tool fails.
 Folders: Documents, Downloads, Desktop, Pictures (paths like "Documents/notes.txt", or just a name like "eddy" for Documents). USB: /kryzen/usb0.
 Tools:
 """ + tool_catalogue()

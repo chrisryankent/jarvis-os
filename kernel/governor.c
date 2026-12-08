@@ -33,6 +33,9 @@ static governor_stats_t g_gov;
 
 static struct { uint32_t pid; uint64_t ticks; int hot_seconds; } g_track[GOV_MAX_PROCS];
 static int g_track_count = 0;
+static uint32_t g_controller_pid;
+static uint64_t g_controller_ticks;
+static int g_controller_hot_seconds;
 
 int governor_ai_online(void)
 {
@@ -105,6 +108,36 @@ static void builtin_cpu_policy(void)
     }
 }
 
+/* The controller's local inference client is user work too. If it consumes
+ * essentially a full core for five consecutive seconds, interrupt its active
+ * request so it cannot keep competing with the desktop and other processes. */
+static void controller_cpu_policy(void)
+{
+    static proc_info_t procs[GOV_MAX_PROCS];
+    int n = proc_list(procs, GOV_MAX_PROCS);
+    for (int i = 0; i < n; i++) {
+        proc_info_t *p = &procs[i];
+        if (strcmp(p->name, "ai-online")) continue;
+        if (g_controller_pid != p->pid) {
+            g_controller_pid = p->pid;
+            g_controller_ticks = p->cpu_ticks;
+            g_controller_hot_seconds = 0;
+            return;
+        }
+        uint64_t used = p->cpu_ticks - g_controller_ticks;
+        g_controller_ticks = p->cpu_ticks;
+        g_controller_hot_seconds = used >= 90 ? g_controller_hot_seconds + 1 : 0;
+        if (g_controller_hot_seconds >= GOV_HOG_SECONDS && ai_online_busy() && ai_online_cancel_for_pressure()) {
+            scheduler_post_event("Controller task stopped after sustained high CPU use");
+            g_gov.builtin_actions++;
+            g_controller_hot_seconds = 0;
+        }
+        return;
+    }
+    g_controller_pid = 0;
+    g_controller_hot_seconds = 0;
+}
+
 /* Runs about once a second from the desktop process. */
 void governor_tick(void)
 {
@@ -124,6 +157,19 @@ void governor_tick(void)
             g_gov.builtin_actions++;
         }
     }
+
+    /* Reclaim first, then stop controller work only if the safety floor is
+     * still critically low. This keeps user applications and mounted files
+     * untouched while releasing the inference request and its network buffers. */
+    if (total) {
+        pmm_get_stats(&total, &free_frames);
+        if (free_frames < total / 50 && ai_online_busy() && ai_online_cancel_for_pressure()) {
+            scheduler_post_event("Controller task stopped because free memory fell below 2%");
+            g_gov.builtin_actions++;
+        }
+    }
+
+    controller_cpu_policy();
 
     if (!governor_ai_online())
         builtin_cpu_policy();

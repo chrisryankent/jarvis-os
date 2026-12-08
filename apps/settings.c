@@ -60,7 +60,7 @@ typedef struct {
 /* action ids */
 enum {
     A_NONE, A_THEME, A_ACCENT, A_WALL, A_CLOCK24, A_DND, A_NARRATOR, A_VOICE_IN, A_AI_ASK, A_AI_WEB,
-    A_AI_MEM, A_AI_MEM_CLEAR, A_AI_ACT_CLEAR,
+    A_AI_MEM, A_AI_MEM_CLEAR, A_AI_ACT_CLEAR, A_AI_LOCAL, A_AI_LURL, A_AI_LMODEL,
     A_VOLUME, A_VOICE_VOL, A_MOUSE_SPEED, A_MOUSE_SWAP, A_AUTOPLAY, A_AIRPLANE, A_RENEW, A_LOCK_AFTER,
     A_LOCK_NOW, A_RESTART, A_SHUTDOWN, A_EMPTY_TRASH, A_CLEAR_CLIP, A_CLEAR_HISTORY, A_DEVICE_NAME,
     A_NAME, A_PASSWORD, A_PASSWORD_DEL, A_PIN, A_PIN_DEL, A_VOICE, A_VOICE_DEL, A_HC,
@@ -99,10 +99,10 @@ static const char *const OPT_ACCENT[] = { "Default", "Blue", "Red", "Green", "Go
 static const char *const OPT_WALL[] = { "Theme", "Purple", "Forest", "Sunset", "Graphite", "Ocean" };
 static const char *const OPT_SPEED[] = { "Slow", "Normal", "Fast", "Fastest" };
 static const char *const OPT_VOICE[] = { "Male", "Female" };
-static const char *const OPT_PROVIDER[] = { "Automatic", "OpenAI", "Google", "Groq", "Other" };
-/* stored number (ai_online_provider: 0 openai, 1 google, 2 custom, 3 groq) -> shown choice;
+static const char *const OPT_PROVIDER[] = { "Automatic", "OpenAI", "Google", "Groq", "Other", "Ollama (local)" };
+/* stored number (ai_online_provider: 0 openai, 1 google, 2 custom, 3 groq, 4 ollama) -> shown choice;
  * "Automatic" is no stored value at all */
-static const int PROV_SHOWN[4] = { 1, 2, 4, 3 };
+static const int PROV_SHOWN[5] = { 1, 2, 4, 3, 5 };
 static const char *const OPT_LOCK[] = { "Never", "1 min", "5 min", "15 min", "30 min" };
 static const int LOCK_MIN[] = { 0, 1, 5, 15, 30 };
 
@@ -658,7 +658,7 @@ static void s_page_assistant(void)
     s_toggle("Open when I sign in", "Show the AI's window after each sign-in",
              setting_get_int("startup_JARVIS", 0), A_AI_STARTUP);
     s_header("What it may do");
-    s_toggle("Ask before risky actions", "Deleting, ending processes, uninstalling, shutting down", ai_tools_ask_first(), A_AI_ASK);
+    s_toggle("Confirm every change", "Also ask before routine changes. Risky actions always need approval.", ai_tools_ask_first(), A_AI_ASK);
     s_toggle("Internet search", "Your questions may be sent to a web search engine", setting_get_int("ai_web", 1), A_AI_WEB);
 
     /* Concept document 4.4 and 10: memory the owner can see and delete, and
@@ -690,14 +690,15 @@ static void s_page_assistant(void)
 
     s_header("Online model");
     int online = ai_online_enabled(), prov = setting_get_int("ai_online_provider", 0);
-    if (prov < 0 || prov > 3) prov = 0;
+    if (prov < 0 || prov > 4) prov = 0;
     int automatic = ai_online_auto();
     s_toggle("Use an online model", "When this PC is online an online model runs it; offline, the built-in model does",
              online, A_AI_ONLINE);
     if (online) {
-        static const char *const slot[] = { "online_key_openai", "online_key_google", "online_key_custom", "online_key_groq" };
+        static const char *const slot[] = { "online_key_openai", "online_key_google", "online_key_custom", "online_key_groq",
+                                            "online_key_local" };
         char v[96], lbl[160];
-        s_choice("Provider", OPT_PROVIDER, 5, automatic ? 0 : PROV_SHOWN[prov], A_AI_PROVIDER);
+        s_choice("Provider", OPT_PROVIDER, 6, automatic ? 0 : PROV_SHOWN[prov], A_AI_PROVIDER);
         if (automatic) {
             snprintf(lbl, sizeof(lbl), "%s%s", ai_online_provider_label(),
                      ai_online_builtin() ? " (built-in key; another provider takes over if it refuses)" : "");
@@ -733,6 +734,22 @@ static void s_page_assistant(void)
             s_note("text; only sentences that start with the AI's name (or answer it) are acted on.");
         }
     }
+    /* A model on this PC through Ollama: it answers when the internet, the
+     * online credit or every service is gone. */
+    s_header("Local model (Ollama)");
+    {
+        char v[160];
+        s_toggle("Use a local model", "Answers when no online model can: offline, out of credit, or refused",
+                 setting_get_int("ai_local", 0), A_AI_LOCAL);
+        setting_get("ai_local_url", v, sizeof(v));
+        s_field("Address (empty = http://127.0.0.1:11434/v1, Ollama in this PC's Linux layer)", v, 0, A_AI_LURL);
+        setting_get("ai_local_model", v, sizeof(v));
+        s_field("Model (empty = the best one installed; \"kryzen\" if it is there)", v, 0, A_AI_LMODEL);
+        s_note("Ollama on another computer: http://<its address>:11434/v1 (start it with OLLAMA_HOST=0.0.0.0).");
+        s_note("In QEMU, the computer running QEMU is http://10.0.2.2:11434/v1.");
+        s_note("Set the model up there with tools/ollama/setup.sh. Nothing you say leaves your own network.");
+    }
+
     if (on) {
         s_header("Status");
         s_info("Language model", ai_host_online() ? ai_host_model() : ai_host_loading() ? "Starting..." : "Offline (built-in commands)");
@@ -830,11 +847,14 @@ static void s_apply_field(int id, const char *text)
     case A_DEVICE_NAME: if (text[0]) setting_set("device_name", text); break;
     case A_AI_OMODEL: { char m[160]; prefs_set("ai_online_model", text, m, sizeof(m)); return; }
     case A_AI_OURL:   { char m[160]; prefs_set("ai_online_url", text, m, sizeof(m)); return; }
+    case A_AI_LURL:   { char m[160]; prefs_set("ai_local_url", text, m, sizeof(m)); ai_online_reload(); return; }
+    case A_AI_LMODEL: { char m[160]; prefs_set("ai_local_model", text, m, sizeof(m)); ai_online_reload(); return; }
     case A_AI_OKEY: {
         /* Kept in this account's encrypted secrets (kernel/secrets.c). */
-        static const char *const slots[] = { "online_key_openai", "online_key_google", "online_key_custom", "online_key_groq" };
+        static const char *const slots[] = { "online_key_openai", "online_key_google", "online_key_custom", "online_key_groq",
+                                             "online_key_local" };
         int pv = setting_get_int("ai_online_provider", 0);
-        const char *slot = slots[pv < 0 || pv > 3 ? 0 : pv];
+        const char *slot = slots[pv < 0 || pv > 4 ? 0 : pv];
         if (secret_set(slot, text) != 0) { s_say("The key could not be saved on this PC.", T(DANGER)); return; }
         ai_online_reload();                             /* the model can use it straight away */
         s_say(text[0] ? "API key saved to your account." : "API key removed.", T(OK));
@@ -949,9 +969,9 @@ static void s_do_action(int id, int value)
     }
     case A_AI_ONLINE:   { char m[96]; prefs_set("ai_online", ai_online_enabled() ? "off" : "on", m, sizeof(m)); break; }
     case A_AI_PROVIDER: {
-        static const char *const shown[5] = { "", "openai", "google", "groq", "custom" };
+        static const char *const shown[6] = { "", "openai", "google", "groq", "custom", "ollama" };
         char m[96];
-        if (value <= 0 || value > 4) { setting_set("ai_online_provider", ""); ai_online_reload(); desktop_send_host_prefs(); }
+        if (value <= 0 || value > 5) { setting_set("ai_online_provider", ""); ai_online_reload(); desktop_send_host_prefs(); }
         else prefs_set("ai_online_provider", shown[value], m, sizeof(m));
         break;
     }
@@ -961,6 +981,7 @@ static void s_do_action(int id, int value)
     case A_AI_ASK:      ai_tools_set_ask_first(!ai_tools_ask_first()); setting_set_int("ai_ask_first", ai_tools_ask_first()); break;
     case A_AI_WEB:      setting_set_int("ai_web", !setting_get_int("ai_web", 1)); desktop_send_host_prefs(); break;
     case A_AI_MEM:      setting_set_int("ai_memory", !ai_memory_enabled()); break;
+    case A_AI_LOCAL:    setting_set_int("ai_local", !setting_get_int("ai_local", 0)); ai_online_reload(); break;
     case A_AI_MEM_CLEAR: { char e[96]; ai_memory_forget(0, e, sizeof(e)); } break;
     case A_AI_ACT_CLEAR: ai_history_clear(); break;
     case A_VOLUME:      audio_set_volume(value); setting_set_int("volume", value); break;

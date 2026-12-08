@@ -170,6 +170,7 @@ int  dns_resolve(const char *hostname, uint32_t *out_ip);
 int  tcp_connect(uint32_t ip, uint16_t port);           /* socket, or -1 */
 int  tcp_send(int sock, const void *data, size_t len);
 int  tcp_recv(int sock, void *buf, size_t max, int timeout_ms);
+void tcp_abort(int sock);                              /* interrupt a blocked client request */
 void tcp_close(int sock);
 int  tcp_pending(int sock);                             /* 1 data, 2 peer closed, 4 gone */
 int  udp_open(void);                                    /* datagram socket for a Linux program */
@@ -326,6 +327,7 @@ int         ai_online_speech_ready(void);  /* ...and it hears and speaks too */
 int         ai_online_ask(const char *text);   /* 0 taken, -1 not available */
 int         ai_online_busy(void);
 int         ai_online_cancel(void);          /* the owner stops the task; 1 if one was running */
+int         ai_online_cancel_for_pressure(void); /* resource governor stops controller work */
 int         ai_online_speak(const char *text); /* 0 queued, -1 use another voice */
 int         ai_online_hear(const int16_t *pcm, size_t frames);  /* one utterance, 16 kHz */
 int         ai_online_speaking(void);
@@ -481,6 +483,7 @@ typedef struct {
     int      dev;
     char     name[16], model[41];
     uint64_t sectors;
+    uint64_t first_usable, last_usable; /* GPT partition allocation range */
     int      scheme;                /* DM_* */
     int      system, removable;
     int      nparts;
@@ -488,6 +491,7 @@ typedef struct {
 } dm_disk_t;
 int dm_disk_info(int dev, dm_disk_t *out);
 int dm_init_mbr(int dev, char *err, size_t n);
+int dm_init_gpt(int dev, char *err, size_t n);
 int dm_create_gpt_layout(int dev, uint64_t efi_size_mb,
                          uint64_t *bios_start, uint64_t *bios_sectors,
                          uint64_t *efi_start, uint64_t *efi_sectors,
@@ -507,6 +511,9 @@ int dm_create_gpt_data_in_gap(int dev, int efi_partition_num,
                               uint64_t *data_start, uint64_t *data_sectors,
                               char *err, size_t n);
 int dm_create_partition(int dev, uint64_t size_mb, const char *fs, const char *label, int *out_num, char *err, size_t n);
+int dm_create_partition_in_gap(int dev, uint64_t gap_start, uint64_t gap_end,
+                               uint64_t size_mb, const char *fs, const char *label,
+                               int *out_num, char *err, size_t n);
 int dm_delete_partition(int dev, int num, char *err, size_t n);
 int dm_format(int dev, int num, const char *fs, const char *label, char *err, size_t n);
 int dm_set_label(int dev, int num, const char *label, char *err, size_t n);
@@ -655,6 +662,16 @@ int      linux_link_set(const char *path, const char *target);
 int      linux_link_remove(const char *path);
 void     linux_links_save(void);
 uint32_t dpkg_start(int argc, char **argv, const char *cwd);
+typedef struct {
+    char name[96];
+    char version[64];
+    char description[144];
+    int installed;
+} apt_store_package_t;
+/* Read the real Debian package index and run transactions through apt/dpkg. */
+int      apt_store_search(const char *query, apt_store_package_t *out, int max);
+uint32_t apt_store_start(const char *operation, const char *package);
+int      apt_store_job_state(uint32_t pid); /* 0 running, 1 succeeded, -1 failed, -2 unknown */
 /* software sources and options (kernel/dpkg.c; Settings > Update) */
 #define APT_SRC_MAIN      0x01      /* Debian 12 itself */
 #define APT_SRC_CONTRIB   0x02
@@ -684,12 +701,13 @@ int  linux_listening(uint16_t port);                    /* a Linux program liste
 int  linux_local_connect(uint16_t port);                /* handle, or -1 when nobody listens */
 int  linux_local_send(int h, const void *data, size_t len);
 int  linux_local_recv(int h, void *buf, size_t max, int timeout_ms);
+void linux_local_cancel(int h);
 int  linux_local_pending(int h);
 void linux_local_close(int h);
 /* the real Tor Browser, downloaded from torproject.org into /opt/tor-browser */
 enum { TB_NONE, TB_INSTALLING, TB_INSTALLED, TB_RUNNING, TB_FAILED };
 int  torbrowser_state(char *msg, size_t n);             /* TB_*; msg = the latest progress or output line */
-int  torbrowser_install(void);                          /* download, check its signature, unpack (background) */
+int  torbrowser_install(void);                          /* install the signed runtime bundle already carried by the system */
 int  torbrowser_open(const char *url);                  /* starts it (url may be NULL, an address or file:///...) */
 int  torbrowser_installed(void);
 /* the Windows layer: Windows programs run through Wine on the Linux layer */

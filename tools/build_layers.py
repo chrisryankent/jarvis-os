@@ -8,8 +8,7 @@ installation media instead: this script collects them on the build machine
 into one archive, which the ISO carries as the Multiboot2 module
 "kryzen-layers" and the kernel unpacks on first boot (kernel/layers.c).
 
-    make layers          # collect everything (about 500 MB)
-    make layers LAYERS_FLAGS=--no-tor
+    make layers          # collect the Linux, Windows and Tor Browser payloads
     make iso             # the archive is included when it exists
 
 The archive is a ustar file:
@@ -120,6 +119,7 @@ DESKTOP_APPS = [
 # The Windows layer: 64-bit Wine. Debian's "wine" metapackage wants 32-bit
 # packages this system has no place for, so wine64 is taken on its own.
 WINE_PACKAGES = ["wine64", "fonts-wine", "libwine", "winbind"]
+MANDATORY_PACKAGES = ["python3", "git", "build-essential", "default-jdk-headless", "tar", "gzip", "zip", "unzip"]
 
 GROUPS = {
     "base": BASE_PACKAGES,
@@ -149,11 +149,11 @@ def apt_root(work):
               "var/cache/apt/archives/partial"):
         os.makedirs(os.path.join(root, d), exist_ok=True)
     open(os.path.join(root, "var/lib/dpkg/status"), "w").close()
-    # Debian's own signing keys when the build machine has them (this is
-    # usually Kali, which ships them); without them the archive is taken
-    # unsigned and only the checksums in the index are relied on
+    # Require Debian's archive keyring so the package index is authenticated.
     keyring = "/usr/share/keyrings/debian-archive-keyring.gpg"
-    trust = ("[signed-by=%s] " % keyring) if os.path.exists(keyring) else "[trusted=yes] "
+    if not os.path.exists(keyring):
+        sys.exit("building the runtime requires /usr/share/keyrings/debian-archive-keyring.gpg")
+    trust = "[signed-by=%s] " % keyring
     with open(os.path.join(root, "etc/apt/sources.list"), "w") as f:
         f.write("deb %s%s %s main contrib non-free non-free-firmware\n" % (trust, MIRROR, SUITE))
     return root
@@ -171,8 +171,6 @@ def apt_opts(root):
         "-o", "APT::Architecture=amd64",
         "-o", "APT::Architectures=amd64",
         "-o", "APT::Install-Recommends=false",
-        "-o", "APT::Get::AllowUnauthenticated=true",
-        "-o", "Acquire::AllowInsecureRepositories=true",
         "-o", "Acquire::Languages=none",
     ]
 
@@ -238,6 +236,8 @@ def fetch(url, dest, tries=5):
 
 def collect_tor(work):
     """The Tor Browser release, with the Tor Project's signature checked."""
+    if not shutil.which("gpgv") or not shutil.which("gpg"):
+        sys.exit("building an ISO with Tor Browser requires gpg and gpgv for signature verification")
     print("Finding the newest Tor Browser at torproject.org")
     with urllib.request.urlopen(TOR_INDEX, timeout=60) as r:
         index = r.read().decode("utf-8", "replace")
@@ -253,19 +253,16 @@ def collect_tor(work):
     sig = dest + ".asc"
     if not os.path.exists(sig):
         fetch(url + ".asc", sig)
-    if shutil.which("gpgv") and shutil.which("gpg"):
-        key = os.path.join(work, "tor-key.gpg")
-        if not os.path.exists(key):
-            fetch("https://keys.openpgp.org/vks/v1/by-fingerprint/" + TOR_FPR, key + ".asc")
-            with open(key, "wb") as f:
-                run(["gpg", "--dearmor", "-o", "-", key + ".asc"], stdout=f)
-        res = subprocess.run(["gpgv", "--keyring", key, sig, dest],
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        if res.returncode != 0:
-            sys.exit("Tor Browser's signature does not check out:\n" + res.stdout)
-        print("Signature good (Tor Browser Developers, %s)" % TOR_FPR)
-    else:
-        print("WARNING: gpgv/gpg are not installed here, so the signature was not checked")
+    key = os.path.join(work, "tor-key.gpg")
+    if not os.path.exists(key):
+        fetch("https://keys.openpgp.org/vks/v1/by-fingerprint/" + TOR_FPR, key + ".asc")
+        with open(key, "wb") as f:
+            run(["gpg", "--dearmor", "-o", "-", key + ".asc"], stdout=f)
+    res = subprocess.run(["gpgv", "--keyring", key, sig, dest],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if res.returncode != 0:
+        sys.exit("Tor Browser's signature does not check out:\n" + res.stdout)
+    print("Signature good (Tor Browser Developers, %s)" % TOR_FPR)
     return dest, name
 
 
@@ -274,7 +271,6 @@ def main():
     ap.add_argument("-o", "--out", default=os.path.join(HERE, "build", "kryzen-layers.tar"))
     ap.add_argument("--work", default=os.path.join(HERE, "build", "layers"))
     ap.add_argument("--no-wine", action="store_true", help="leave the Windows layer out")
-    ap.add_argument("--no-tor", action="store_true", help="leave Tor Browser out")
     ap.add_argument("--no-display", action="store_true", help="leave the X server out")
     ap.add_argument("--no-dev", action="store_true", help="leave the compilers and languages out")
     ap.add_argument("--no-hardware", action="store_true", help="leave the disk and hardware tools out")
@@ -302,19 +298,21 @@ def main():
         for pkg in GROUPS[g]:
             if pkg not in packages:
                 packages.append(pkg)
+    for pkg in MANDATORY_PACKAGES:
+        if pkg not in packages:
+            packages.append(pkg)
     print("Groups: %s" % ", ".join(groups))
     order = collect_debs(packages, a.work, debs_dir)
 
-    tor_path = tor_name = None
-    if not a.no_tor:
-        tor_path, tor_name = collect_tor(a.work)
+    tor_path, tor_name = collect_tor(a.work)
 
     manifest = ["Kryzen OS built-in layers",
                 "debian-suite %s" % SUITE,
                 "groups %s" % ",".join(groups),
-                "packages %d" % len(order)]
-    if tor_name:
-        manifest.append("tor-browser %s" % tor_name)
+                "packages %d" % len(order),
+                "mandatory-packages %s" % ",".join(MANDATORY_PACKAGES)]
+    manifest.append("tor-browser %s" % tor_name)
+    manifest.append("tor-browser-signature verified %s" % TOR_FPR)
 
     print("Writing %s" % a.out)
     os.makedirs(os.path.dirname(a.out), exist_ok=True)
@@ -331,9 +329,8 @@ def main():
         for name in order:
             tf.add(os.path.join(debs_dir, name), arcname="debs/" + name)
         add_text("install-order", "\n".join(order) + "\n")
-        if tor_path:
-            tf.add(tor_path, arcname="tor-browser.tar.xz")
-            add_text("tor-browser.version", tor_name + "\n")
+        tf.add(tor_path, arcname="tor-browser.tar.xz")
+        add_text("tor-browser.version", tor_name + "\n")
         add_text("manifest", "\n".join(manifest) + "\n")
     os.replace(tmp, a.out)
     size = os.path.getsize(a.out)

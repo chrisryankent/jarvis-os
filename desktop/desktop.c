@@ -260,8 +260,9 @@ static void panel_draw(void)
         int ry = panel_row_y(i);
         if (ry + PANEL_ROW_H > y + h - 4) break;
         desktop_app_t *app = desktop_app_get(g_panel.app[i]);
-        int running = app->window != NULL;
-        int focused = running && app->window == g_wm_ctx.focused;
+        wm_window_t *active = desktop_app_active_window(g_panel.app[i]);
+        int running = desktop_app_window_count(g_panel.app[i]) != 0;
+        int focused = running && active == g_wm_ctx.focused;
         if (g_panel.sep_before[i]) fb_blend_rect(x + 14, ry - 7, w - 28, 1, 0x00FFFFFF, 30);
         if (focused || g_panel.hover == i)
             fb_blend_rounded_rect(x + 6, ry + 1, w - 12, PANEL_ROW_H - 2, 8, 0x00FFFFFF, focused ? 40 : 26);
@@ -634,7 +635,7 @@ void desktop_delete_selected(void)
  * ========================================================================== */
 #define MENU_ITEM_H   30
 #define MENU_SEP_H    9
-#define MENU_MAX      12
+#define MENU_MAX      20
 
 static struct {
     int open;

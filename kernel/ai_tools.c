@@ -14,11 +14,11 @@
  *   guest -> host   ASK:<text>               the user said or typed this
  *                   RESULT:<id>:<text>       a tool's result ("\n" escaped)
  *
- * Every tool goes through the same kernel functions the apps use, so the AI
- * can do nothing the user could not. JARVIS has full control by default;
- * Settings > System can make destructive actions (deleting, ending
- * processes, uninstalling, overwriting, shutting down) wait for the user's
- * Allow click. When the model is offline the built-in commands keep working.
+ * Every tool goes through the same kernel functions the apps use. The owner’s
+ * explicit file and environment requests run through those apps’ filesystem
+ * and shell APIs. Protected data, filesystem access and administrator checks
+ * still apply; other consequential system actions use the approval flow. The
+ * optional ask-first setting can also prompt before ordinary changes.
  * =============================================================================
  */
 
@@ -34,12 +34,18 @@ int  file_explorer_trash_path(const char *path);
 void notepad_open_file(const char *path);
 void desktop_system_shutdown(void);
 void desktop_system_restart(void);
+int file_explorer_operation(const char *operation, const char *path, const char *to,
+                            const char *name, const char *format, char *out, size_t n);
+int shell_environment_count(void);
+int shell_environment_at(int index, char *name, size_t nn, char *value, size_t vn);
+int shell_environment_reload(void);
+void shell_environment_set(const char *name, const char *value);
+void shell_environment_unset(const char *name);
 
 static char g_model[48];
 
-/* Off by default: the owner gave JARVIS full control of the PC. When on,
- * destructive actions wait for Allow in the JARVIS window. Deletions always
- * go to the Recycle Bin, so they can be undone either way. */
+/* Optional extra prompting for ordinary changes. Consequential operations
+ * are confirmed regardless of this preference. */
 static int g_ask_first = 0;
 
 int  ai_tools_ask_first(void)       { return g_ask_first; }
@@ -248,6 +254,153 @@ static int ci_contains(const char *hay, const char *needle)
 }
 
 int kernel_voice_bridge_connected(void);
+typedef struct out_t out_t;
+static void outf(out_t *o, const char *fmt, ...);
+static void resolve(const char *in, char *out, size_t n);
+static void tool_list_files(const char *args, out_t *o);
+static void tool_find_files(const char *args, out_t *o);
+
+static void tool_file_operation(const char *args, out_t *o)
+{
+    char op[48], raw[200], raw_to[200], name[120], format[24], device[32];
+    json_str(args, "operation", op, sizeof(op));
+    json_str(args, "path", raw, sizeof(raw));
+    json_str(args, "to", raw_to, sizeof(raw_to));
+    json_str(args, "name", name, sizeof(name));
+    json_str(args, "format", format, sizeof(format));
+    json_str(args, "device", device, sizeof(device));
+    if (!op[0]) { outf(o, "error: specify a file operation"); return; }
+    if (!strcmp(op, "search")) {
+        char query[100], escaped[220], forwarded[256];
+        if (!name[0]) json_str(args, "query", name, sizeof(name));
+        snprintf(query, sizeof(query), "%s", name);
+        if (!query[0]) { outf(o, "error: provide a name or query to search for"); return; }
+        size_t used = 0;
+        for (const char *p = query; *p && used + 2 < sizeof(escaped); p++) {
+            if (*p == '"' || *p == '\\') escaped[used++] = '\\';
+            if ((unsigned char)*p >= 32) escaped[used++] = *p;
+        }
+        escaped[used] = 0;
+        snprintf(forwarded, sizeof(forwarded), "{\"name\":\"%s\"}", escaped);
+        tool_find_files(forwarded, o);
+        return;
+    }
+    if (!strcmp(op, "list")) { tool_list_files(args, o); return; }
+    if (!strcmp(op, "mount") || !strcmp(op, "unmount") || !strcmp(op, "mount_iso")) {
+        if (!strcmp(op, "mount_iso") || (raw[0] && strstr(raw, ".iso"))) {
+            outf(o, "error: ISO images cannot be mounted because this kernel has no ISO-9660 filesystem driver"); return;
+        }
+        if (!user_is_admin()) { outf(o, "error: manual drive mounting requires an administrator"); return; }
+        if (!device[0]) snprintf(device, sizeof(device), "%s", raw);
+        char wanted[32]; snprintf(wanted, sizeof(wanted), "%s", device);
+        for (char *p = wanted; *p; p++) if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
+        static drive_info_t drives[16];
+        int nd = storage_list(drives, 16), dev = -1, mounted = 0;
+        for (int i = 0; i < nd; i++) {
+            if ((strcmp(wanted, drives[i].device) == 0 || strcmp(wanted, drives[i].mount) == 0) && drives[i].device[0]) {
+                mounted |= drives[i].mount[0] != 0;
+                for (int d = 0; d < block_count(); d++) {
+                    block_info_t bi;
+                    if (block_get_info(d, &bi) == 0 && !strcmp(bi.name, drives[i].device)) dev = d;
+                }
+            }
+        }
+        if (dev < 0) { outf(o, "error: no block device matches '%s'", wanted); return; }
+        if (dev == diskfs_device()) { outf(o, "error: the live Kryzen system disk cannot be manually unmounted or remounted"); return; }
+        if (!strcmp(op, "mount")) {
+            if (mounted) { outf(o, "%s already has a mounted volume", wanted); return; }
+            if (fatfs_mount_dev(dev) != 0) { outf(o, "error: %s has no readable FAT16 or FAT32 volume", wanted); return; }
+            outf(o, "Mounted FAT volume(s) on %s", wanted); return;
+        }
+        if (!mounted) { outf(o, "error: %s has no mounted FAT volume", wanted); return; }
+        fatfs_unmount_dev(dev);
+        outf(o, "Unmounted %s", wanted); return;
+    }
+    char path[200], to[200];
+    path[0] = to[0] = 0;
+    if (raw[0]) resolve(raw, path, sizeof(path));
+    if (raw_to[0]) resolve(raw_to, to, sizeof(to));
+    char result[1024];
+    int rc = file_explorer_operation(op, path, to, name, format, result, sizeof(result));
+    outf(o, "%s", result[0] ? result : rc == 0 ? "Done." : "error: file operation failed");
+}
+
+static int tool_env_sensitive_name(const char *name)
+{
+    char upper[80];
+    size_t i = 0;
+    for (; name[i] && i + 1 < sizeof(upper); i++) {
+        char c = name[i];
+        upper[i] = c >= 'a' && c <= 'z' ? (char)(c - 32) : c;
+    }
+    upper[i] = 0;
+    return strstr(upper, "KEY") || strstr(upper, "TOKEN") || strstr(upper, "PASSWORD") ||
+           strstr(upper, "SECRET") || strstr(upper, "CREDENTIAL");
+}
+
+static int tool_env_name_valid(const char *name)
+{
+    if (!name || !*name) return 0;
+    for (const char *p = name; *p; p++)
+        if (!( (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+               (*p >= '0' && *p <= '9') || *p == '_')) return 0;
+    return 1;
+}
+
+static void tool_environment_variable(const char *args, out_t *o)
+{
+    char action[24], wanted[80], value[512], current_name[80], current_value[512];
+    json_str(args, "action", action, sizeof(action));
+    json_str(args, "name", wanted, sizeof(wanted));
+    json_str(args, "value", value, sizeof(value));
+    if (!action[0] || !strcmp(action, "list")) {
+        int count = shell_environment_count();
+        for (int i = 0; i < count; i++) {
+            if (shell_environment_at(i, current_name, sizeof(current_name), current_value, sizeof(current_value)) != 0) continue;
+            outf(o, "%s=%s\n", current_name, tool_env_sensitive_name(current_name) ? "<redacted>" : current_value);
+        }
+        return;
+    }
+    if (!strcmp(action, "get")) {
+        if (!wanted[0]) { outf(o, "error: provide a variable name"); return; }
+        for (int i = 0, count = shell_environment_count(); i < count; i++) {
+            if (shell_environment_at(i, current_name, sizeof(current_name), current_value, sizeof(current_value)) == 0 &&
+                !strcmp(wanted, current_name)) {
+                outf(o, "%s=%s", current_name, tool_env_sensitive_name(current_name) ? "<redacted>" : current_value);
+                return;
+            }
+        }
+        outf(o, "%s is not set in the current Terminal environment.", wanted);
+        return;
+    }
+    if (!tool_env_name_valid(wanted)) { outf(o, "error: variable names use letters, numbers and underscores"); return; }
+    if (!strcmp(action, "set")) {
+        if (reg_set_sz("HKCU\\Environment", wanted, value) != 0 || reg_flush_checked() != 0) {
+            outf(o, "error: could not save %s for this user", wanted); return;
+        }
+        shell_environment_set(wanted, value);
+        outf(o, "Saved %s for this user and applied it to the current Terminal environment.", wanted);
+        return;
+    }
+    if (!strcmp(action, "unset")) {
+        int has_override = reg_get_text("HKCU\\Environment", wanted, current_value, sizeof(current_value)) == 0;
+        if (has_override && (reg_delete_value("HKCU\\Environment", wanted) != 0 || reg_flush_checked() != 0)) {
+            outf(o, "error: could not remove the saved override for %s", wanted); return;
+        }
+        if (has_override) shell_environment_reload();
+        else shell_environment_unset(wanted);
+        outf(o, has_override ? "Removed the saved override for %s and reloaded shell profiles." :
+             "Removed %s from the current Terminal environment.", wanted);
+        return;
+    }
+    if (!strcmp(action, "reload")) {
+        int count = shell_environment_reload();
+        if (count < 0) outf(o, "error: shell profiles could not be loaded");
+        else outf(o, "Reloaded shell profiles and imported %d environment value(s).", count);
+        return;
+    }
+    outf(o, "error: action must be list, get, set, unset or reload");
+}
 
 /* Paths from the model may be relative ("data/notes.txt") or use the names
  * people say ("Documents/notes.txt", "my downloads"). Map them onto the
@@ -255,8 +408,8 @@ int kernel_voice_bridge_connected(void);
 static void resolve(const char *in, char *out, size_t n)
 {
     static const struct { const char *name; const char *path; } alias[] = {
-        { "/kryzen/data/documents", "/kryzen/data" },  { "/kryzen/documents", "/kryzen/data" },
-        { "documents", "/kryzen/data" },               { "my documents", "/kryzen/data" },
+        { "/kryzen/documents", "/kryzen/data/Documents" },
+        { "documents", "/kryzen/data/Documents" },     { "my documents", "/kryzen/data/Documents" },
         { "/kryzen/downloads", "/kryzen/data/Downloads" }, { "downloads", "/kryzen/data/Downloads" },
         { "desktop", "/kryzen/desktop" },              { "recycle bin", "/kryzen/trash" },
         { "pictures", "/kryzen/data/Pictures" },       { "screenshots", "/kryzen/data/Pictures/Screenshots" },
@@ -288,7 +441,7 @@ static void resolve(const char *in, char *out, size_t n)
                                                  "pictures", "music", "videos", "screenshots" };
             if (ci_contains(tmp, words[i]) && strlen(tmp) == strlen(words[i])) known = 1;
         }
-        if (!known && !vfs_exists(home)) { snprintf(out, n, "/kryzen/data/%s", tmp); goto trim; }
+        if (!known && !vfs_exists(home)) { snprintf(out, n, "/kryzen/data/Documents/%s", tmp); goto older; }
     }
 
     for (size_t i = 0; i < sizeof(alias) / sizeof(alias[0]); i++) {
@@ -301,13 +454,23 @@ static void resolve(const char *in, char *out, size_t n)
         }
         if (match && (tmp[l] == 0 || tmp[l] == '/')) {
             snprintf(out, n, "%s%s", alias[i].path, tmp + l);
-            goto trim;
+            goto older;
         }
     }
     if (!tmp[0])                          snprintf(out, n, "/kryzen");
     else if (tmp[0] == '/')               snprintf(out, n, "%s", tmp);
     else if (!strncmp(tmp, "jarvis/", 7)) snprintf(out, n, "/%s", tmp);
     else                                  snprintf(out, n, "/kryzen/%s", tmp);
+    goto trim;
+older:
+    /* Documents is /kryzen/data/Documents, as in Files and on the desktop.
+     * Before December 2026 the AI saved "Documents/x" in /kryzen/data
+     * itself: a file only there is still found where it is. */
+    if (!strncmp(out, "/kryzen/data/Documents/", 23) && !vfs_exists(out)) {
+        char old[220];
+        snprintf(old, sizeof(old), "/kryzen/data/%s", out + 23);
+        if (vfs_exists(old)) snprintf(out, n, "%s", old);
+    }
 trim:;
     size_t len = strlen(out);
     while (len > 1 && out[len - 1] == '/') out[--len] = 0;
@@ -316,7 +479,7 @@ trim:;
 /* ==========================================================================
  * Tools
  * ========================================================================== */
-typedef struct { char *buf; size_t n, len; } out_t;
+struct out_t { char *buf; size_t n, len; };
 
 static void outf(out_t *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void outf(out_t *o, const char *fmt, ...)
@@ -508,28 +671,301 @@ static void tool_device_details(const char *args, out_t *o)
     tool_devices(o);
 }
 
-static void tool_disks(out_t *o)
+static const char *disk_scheme_name(int scheme)
 {
-    drive_info_t dr[8];
-    int nd = storage_list(dr, 8);
+    switch (scheme) {
+    case DM_MBR: return "MBR";
+    case DM_GPT: return "GPT";
+    case DM_WHOLE: return "one volume without a partition table";
+    case DM_EMPTY: return "uninitialized";
+    default: return "unreadable";
+    }
+}
+
+static void tool_disk_detail(int dev, out_t *o)
+{
+    dm_disk_t d;
+    block_info_t b;
+    if (block_get_info(dev, &b) != 0 || dm_disk_info(dev, &d) != 0) {
+        outf(o, "error: disk %d is not available", dev);
+        return;
+    }
+    char size[24];
+    size_text(d.sectors * 512, size, sizeof(size));
+    outf(o, "Disk %d (%s, %s): %s; %s%s.\n", dev, d.name, b.model, size,
+         disk_scheme_name(d.scheme), d.system ? "; running system disk" : "");
+    if (d.scheme == DM_GPT)
+        outf(o, "GPT usable sectors: %llu through %llu.\n",
+             (unsigned long long)d.first_usable, (unsigned long long)d.last_usable);
+
+    uint64_t pos = d.scheme == DM_GPT ? d.first_usable : d.scheme == DM_MBR ? 2048 : 0;
+    uint64_t limit = d.scheme == DM_GPT ? d.last_usable + 1 : d.sectors;
+    for (int i = 0; i <= d.nparts; i++) {
+        uint64_t next = i < d.nparts ? d.parts[i].start : limit;
+        if (next > pos && next - pos >= 4096) {
+            char free_size[24];
+            size_text((next - pos) * 512, free_size, sizeof(free_size));
+            outf(o, "Unallocated: sector %llu, %s.\n", (unsigned long long)pos, free_size);
+        }
+        if (i == d.nparts) break;
+        dm_part_t *p = &d.parts[i];
+        char part_size[24];
+        size_text(p->sectors * 512, part_size, sizeof(part_size));
+        outf(o, "Partition %d: %s%s%s, %s, sectors %llu-%llu",
+             p->num, p->label[0] ? "\"" : "", p->label[0] ? p->label : p->fs,
+             p->label[0] ? "\"" : "", part_size,
+             (unsigned long long)p->start,
+             (unsigned long long)(p->start + p->sectors - 1));
+        if (p->label[0]) outf(o, " (%s)", p->fs);
+        if (p->mount[0]) {
+            uint64_t total = 0, free_b = 0;
+            char t[24], f[24];
+            outf(o, ", mounted at %s", p->mount);
+            if (fatfs_volume_info(p->mount, NULL, 0, NULL, &total, &free_b) == 0) {
+                size_text(free_b, f, sizeof(f));
+                size_text(total, t, sizeof(t));
+                outf(o, ", %s free of %s", f, t);
+            }
+        }
+        outf(o, ".\n");
+        if (p->start + p->sectors > pos) pos = p->start + p->sectors;
+    }
+    if (d.scheme != DM_GPT && d.scheme != DM_MBR && d.nparts == 1)
+        outf(o, "Volume is currently mounted at %s.\n", d.parts[0].mount[0] ? d.parts[0].mount : "no mount point");
+}
+
+static int disk_resolve(const char *want)
+{
+    const char *input = want ? want : "";
+    if (!input[0] || ci_contains(input, "system") || ci_contains(input, "jarvis") || ci_contains(input, "local")) {
+        int sys = diskfs_device();
+        if (sys >= 0 && sys < block_count()) return sys;
+    }
+    if (ci_contains(input, "usb") || ci_contains(input, "flash") || ci_contains(input, "stick")) {
+        int found = -1, count = 0;
+        for (int dev = 0; dev < block_count(); dev++) {
+            block_info_t b;
+            if (block_get_info(dev, &b) == 0 && !strncmp(b.name, "usb", 3)) { found = dev; count++; }
+        }
+        return count == 1 ? found : -1;
+    }
+    const char *p = input;
+    if (!strncmp(p, "Disk ", 5) || !strncmp(p, "disk ", 5)) p += 5;
+    if (!strncmp(p, "Drive ", 6) || !strncmp(p, "drive ", 6)) p += 6;
+    if (p[0] >= '0' && p[0] <= '9') {
+        int id = 0;
+        for (; *p >= '0' && *p <= '9'; p++) {
+            if (id > 100000) return -1;
+            id = id * 10 + (*p - '0');
+        }
+        if (!*p && id < block_count()) return id;
+    }
     for (int dev = 0; dev < block_count(); dev++) {
         block_info_t b;
-        char sz[16], rd[16], wr[16];
-        if (block_get_info(dev, &b) != 0) continue;
-        size_text(b.sectors * 512, sz, sizeof(sz));
-        size_text(b.sectors_read * 512, rd, sizeof(rd));
-        size_text(b.sectors_written * 512, wr, sizeof(wr));
-        outf(o, "Disk %s \"%s\", %s, %s. Since start: %s read, %s written, %u I/O errors.", b.name, b.model, sz,
-             strncmp(b.name, "usb", 3) ? "internal" : "USB removable", rd, wr, b.errors);
-        for (int i = 0; i < nd; i++) {
-            if (strcmp(dr[i].device, b.name)) continue;
-            char fr[16], tot[16];
-            size_text(dr[i].free, fr, sizeof(fr));
-            size_text(dr[i].total, tot, sizeof(tot));
-            outf(o, " Volume %s: %s, %s free of %s, folder %s%s.", dr[i].name, dr[i].fs, fr, tot,
-                 dr[i].mount[0] ? dr[i].mount : "(not readable)", dr[i].read_only ? ", read-only" : "");
+        if (block_get_info(dev, &b) == 0 && !strcmp(b.name, input)) return dev;
+    }
+    if (ci_contains(input, "first disk") || ci_contains(input, "first drive")) {
+        for (int dev = 0; dev < block_count(); dev++) { block_info_t b; if (block_get_info(dev, &b) == 0) return dev; }
+    }
+    if (ci_contains(input, "second disk") || ci_contains(input, "second drive")) {
+        int seen = 0;
+        for (int dev = 0; dev < block_count(); dev++) { block_info_t b; if (block_get_info(dev, &b) == 0 && ++seen == 2) return dev; }
+    }
+    return -1;
+}
+
+static int disk_volume_resolve(const dm_disk_t *d, const char *want)
+{
+    if (d->scheme == DM_WHOLE && (!want || !want[0] || !strcmp(want, "0"))) return 0;
+    if (!want || !want[0]) return d->nparts == 1 ? d->parts[0].num : -1;
+    const char *p = want;
+    if (!strncmp(p, "partition ", 10)) p += 10;
+    else if (!strncmp(p, "Partition ", 10)) p += 10;
+    else if (!strncmp(p, "volume ", 7)) p += 7;
+    else if (!strncmp(p, "Volume ", 7)) p += 7;
+    if (p[0] >= '0' && p[0] <= '9') {
+        int num = 0;
+        for (; *p >= '0' && *p <= '9'; p++) num = num * 10 + (*p - '0');
+        if (!*p) for (int i = 0; i < d->nparts; i++) if (d->parts[i].num == num) return num;
+    }
+    int match = -1;
+    for (int i = 0; i < d->nparts; i++) {
+        const dm_part_t *v = &d->parts[i];
+        if ((v->label[0] && ci_contains(v->label, want)) || (v->mount[0] && ci_contains(v->mount, want))) {
+            if (match >= 0) return -1;
+            match = v->num;
         }
-        outf(o, "\n");
+    }
+    return match;
+}
+
+static uint64_t disk_largest_gap(const dm_disk_t *d, uint64_t *start_out, uint64_t *end_out)
+{
+    uint64_t pos = d->scheme == DM_GPT ? d->first_usable : d->scheme == DM_MBR ? 2048 : 2048;
+    uint64_t limit = d->scheme == DM_GPT ? d->last_usable + 1 : d->sectors;
+    uint64_t best = 0, best_start = 0, best_end = 0;
+    for (int i = 0; i <= d->nparts; i++) {
+        uint64_t next = i < d->nparts ? d->parts[i].start : limit;
+        uint64_t aligned = (pos + 2047) & ~2047ull;
+        if (next > aligned && next - aligned > best) {
+            best = next - aligned;
+            best_start = pos;
+            best_end = next;
+        }
+        if (i < d->nparts && d->parts[i].start + d->parts[i].sectors > pos)
+            pos = d->parts[i].start + d->parts[i].sectors;
+    }
+    if (start_out) *start_out = best_start;
+    if (end_out) *end_out = best_end;
+    return best;
+}
+
+/* Return a safe FAT data volume that can yield the requested contiguous
+ * space immediately after shrinking. dm_resize checks the actual highest
+ * allocated cluster before it writes anything. */
+static int disk_shrink_candidate(const dm_disk_t *d, uint64_t target_sectors,
+                                 int *volume_out, uint64_t *new_mb_out)
+{
+    if (d->scheme != DM_MBR && d->scheme != DM_GPT) return 0;
+    uint64_t gap_after[DM_MAX_PARTS];
+    for (int i = 0; i < d->nparts; i++) {
+        uint64_t limit = d->scheme == DM_GPT ? d->last_usable + 1 : d->sectors;
+        for (int j = 0; j < d->nparts; j++)
+            if (d->parts[j].start >= d->parts[i].start + d->parts[i].sectors && d->parts[j].start < limit)
+                limit = d->parts[j].start;
+        gap_after[i] = limit > d->parts[i].start + d->parts[i].sectors
+                     ? limit - (d->parts[i].start + d->parts[i].sectors) : 0;
+    }
+    int best = -1;
+    uint64_t best_shrink = UINT64_MAX, best_new_mb = 0;
+    for (int i = 0; i < d->nparts; i++) {
+        const dm_part_t *p = &d->parts[i];
+        if (p->efi_system || strncmp(p->fs, "FAT", 3) || !p->mount[0]) continue;
+        uint64_t cur_mb = p->sectors / 2048;
+        uint64_t existing = gap_after[i];
+        uint64_t need = target_sectors > existing ? target_sectors - existing : 0;
+        uint64_t shrink_mb = (need + 2047) / 2048;
+        uint64_t min_mb = !strcmp(p->fs, "FAT32") ? 33 : 2;
+        if (!shrink_mb || cur_mb <= shrink_mb + min_mb) continue;
+        uint64_t new_mb = cur_mb - shrink_mb;
+        if (shrink_mb < best_shrink) { best = i; best_shrink = shrink_mb; best_new_mb = new_mb; }
+    }
+    if (best < 0) return 0;
+    if (volume_out) *volume_out = d->parts[best].num;
+    if (new_mb_out) *new_mb_out = best_new_mb;
+    return 1;
+}
+
+static void tool_store_file_on_volume(const char *args, out_t *o)
+{
+    static char source_arg[200], source[200], filename[120], text[3072], disk_arg[48], label[24];
+    json_str(args, "path", source_arg, sizeof(source_arg));
+    json_str(args, "filename", filename, sizeof(filename));
+    int has_text = json_str(args, "text", text, sizeof(text));
+    json_str(args, "disk", disk_arg, sizeof(disk_arg));
+    json_str(args, "label", label, sizeof(label));
+    resolve(source_arg, source, sizeof(source));
+    int from_file = source_arg[0] && vfs_exists(source) && !vfs_is_dir(source);
+    if (source_arg[0] && !from_file) { outf(o, "error: %s is not an existing file", source); return; }
+    if (!from_file && !has_text) { outf(o, "error: provide an existing file path, or a filename and text to write"); return; }
+    if (!filename[0] && from_file) {
+        const char *leaf = strrchr(source, '/');
+        snprintf(filename, sizeof(filename), "%s", leaf ? leaf + 1 : source);
+    }
+    if (!filename[0] || strchr(filename, '/') || !strcmp(filename, ".") || !strcmp(filename, "..")) {
+        outf(o, "error: filename must be one name without a folder path"); return;
+    }
+
+    long source_size = from_file ? vfs_size(source) : (long)strlen(text);
+    if (source_size < 0) { outf(o, "error: the source file size could not be read"); return; }
+    uint64_t file_bytes = (uint64_t)source_size;
+    long asked = json_int(args, "size_mb", 0);
+    if (asked < 0) { outf(o, "error: size_mb must be a positive number"); return; }
+    uint64_t file_mb = (file_bytes + ((1u << 20) - 1)) >> 20;
+    uint64_t size_mb = asked ? (uint64_t)asked : file_mb + (file_mb / 4 > 8 ? file_mb / 4 : 8);
+    if (size_mb < 2) size_mb = 2;
+    if (size_mb > 0xFFFFFFFFull / 2048) { outf(o, "error: a FAT volume here cannot exceed 2 TB"); return; }
+    if (size_mb * (1ull << 20) < file_bytes + 65536) {
+        outf(o, "error: the requested %llu MB volume is too small for this file and its file-system metadata",
+             (unsigned long long)size_mb);
+        return;
+    }
+
+    int dev = disk_arg[0] ? disk_resolve(disk_arg) : -1;
+    static dm_disk_t d;
+    if (disk_arg[0] && dev < 0) { outf(o, "error: the requested disk could not be identified"); return; }
+    if (!disk_arg[0]) {
+        uint64_t need = size_mb * 2048;
+        for (int candidate = 0; candidate < block_count(); candidate++) {
+            if (dm_disk_info(candidate, &d) != 0 || d.system || d.removable) continue;
+            if (d.scheme != DM_EMPTY && d.scheme != DM_MBR && d.scheme != DM_GPT) continue;
+            if ((d.scheme == DM_MBR && d.nparts >= 4) || (d.scheme == DM_GPT && d.nparts >= 128)) continue;
+            int vol; uint64_t new_mb;
+            if (disk_largest_gap(&d, NULL, NULL) >= need || disk_shrink_candidate(&d, need, &vol, &new_mb)) { dev = candidate; break; }
+        }
+        if (dev < 0) { outf(o, "error: no non-system hard disk has enough unallocated or safely shrinkable FAT space"); return; }
+    }
+    if (dm_disk_info(dev, &d) != 0 || d.system) { outf(o, "error: the running system disk cannot be repartitioned for this operation"); return; }
+    if (d.removable && !disk_arg[0]) { outf(o, "error: choose the removable disk explicitly before using it for new storage"); return; }
+    if (d.scheme != DM_EMPTY && d.scheme != DM_MBR && d.scheme != DM_GPT) {
+        outf(o, "error: disk %s has no editable MBR or GPT partition table; it was left unchanged", d.name); return;
+    }
+    if ((d.scheme == DM_MBR && d.nparts >= 4) || (d.scheme == DM_GPT && d.nparts >= 128)) {
+        outf(o, "error: disk %s has no free partition-table entry; no existing volume was changed", d.name); return;
+    }
+
+    uint64_t need_sectors = size_mb * 2048;
+    if (disk_largest_gap(&d, NULL, NULL) < need_sectors) {
+        int vol = -1; uint64_t new_mb = 0;
+        if (!disk_shrink_candidate(&d, need_sectors, &vol, &new_mb)) {
+            outf(o, "error: disk %s has no free region this large and no mounted FAT data volume can safely be shrunk", d.name); return;
+        }
+        dm_part_t *p = NULL;
+        for (int i = 0; i < d.nparts; i++) if (d.parts[i].num == vol) p = &d.parts[i];
+        char old_label[16] = "volume";
+        if (p && p->label[0]) snprintf(old_label, sizeof(old_label), "%s", p->label);
+        char err[180] = "";
+        if (dm_resize(dev, vol, new_mb, err, sizeof(err)) != 0) {
+            outf(o, "error: could not safely shrink %s: %s. No new volume was created", old_label, err);
+            return;
+        }
+        outf(o, "Shrank %s to %llu MB after checking the filesystem allocation.\n", old_label, (unsigned long long)new_mb);
+    }
+
+    if (!label[0]) snprintf(label, sizeof(label), "FILE STORE");
+    int partition = 0;
+    char err[180] = "";
+    if (dm_create_partition(dev, size_mb, "auto", label, &partition, err, sizeof(err)) != 0) {
+        outf(o, "error: storage space was prepared but the new volume could not be created: %s", err);
+        return;
+    }
+    if (dm_disk_info(dev, &d) != 0) { outf(o, "error: volume %d was created but its mount point could not be read", partition); return; }
+    dm_part_t *created = NULL;
+    for (int i = 0; i < d.nparts; i++) if (d.parts[i].num == partition) created = &d.parts[i];
+    if (!created || !created->mount[0]) { outf(o, "error: volume %d was created but did not mount as a readable FAT volume", partition); return; }
+    char destination[200];
+    if (snprintf(destination, sizeof(destination), "%s/%s", created->mount, filename) >= (int)sizeof(destination)) {
+        outf(o, "error: the new volume path is too long"); return;
+    }
+    if (vfs_exists(destination)) { outf(o, "error: the destination %s already exists on the new volume", destination); return; }
+    int rc = from_file ? vfs_copy(source, destination) : vfs_write_file(destination, text, strlen(text));
+    if (rc != 0 || (uint64_t)vfs_size(destination) != file_bytes) {
+        outf(o, "error: volume %d is mounted at %s, but %s could not be verified there; the source was kept",
+             partition, created->mount, filename);
+        desktop_files_changed();
+        return;
+    }
+    outf(o, "Created and formatted partition %d on %s (%llu MB), mounted at %s. %s %s at %s; the source remains in place.",
+         partition, d.name, (unsigned long long)size_mb, created->mount,
+         from_file ? "Copied" : "Wrote", filename, destination);
+    desktop_files_changed();
+}
+
+static void tool_disks(out_t *o)
+{
+    for (int dev = 0; dev < block_count(); dev++) {
+        dm_disk_t d;
+        if (dm_disk_info(dev, &d) == 0) tool_disk_detail(dev, o);
     }
     diskfs_check_t ck;
     diskfs_check_status(&ck);
@@ -650,20 +1086,6 @@ static void json_any(const char *args, const char *key, char *out, size_t n)
     out[k] = 0;
 }
 
-/* Words a model may use for a disk: number, name, or "usb" / "second disk". */
-static void disk_word(const char *in, char *out, size_t n)
-{
-    snprintf(out, n, "%s", in[0] ? in : "1");
-    if (ci_contains(in, "usb") || ci_contains(in, "flash") || ci_contains(in, "stick")) {
-        for (int dev = 0; dev < block_count(); dev++) {
-            block_info_t b;
-            if (block_get_info(dev, &b) == 0 && !strncmp(b.name, "usb", 3)) { snprintf(out, n, "%d", dev); return; }
-        }
-    }
-    if (ci_contains(in, "system") || ci_contains(in, "jarvis") || ci_contains(in, "local")) snprintf(out, n, "0");
-}
-
-
 /* ==========================================================================
  * Driving any app: windows, keyboard, reading the screen, clicking
  * ========================================================================== */
@@ -692,9 +1114,9 @@ static wm_window_t *app_window(const char *name, int open, char *label, size_t l
         return NULL;
     }
     desktop_app_t *app = desktop_app_get(i);
-    if (!app->window && open) desktop_app_launch(i);
+    if (!desktop_app_active_window(i) && open) desktop_app_launch(i);
     if (label) snprintf(label, ln, "%s", app->name);
-    return app->window;
+    return desktop_app_active_window(i);
 }
 
 static void bring_front(wm_window_t *w)
@@ -999,12 +1421,29 @@ static void tool_window(const char *args, out_t *o)
     if (!strcmp(act, "open")) {
         int i = desktop_app_find(a);
         if (i < 0) { outf(o, "error: no app called \"%s\". ", a); tool_apps(o); return; }
-        int was = desktop_app_get(i)->window != NULL;
+        int was = desktop_app_window_count(i) != 0;
         desktop_app_launch(i);
-        wm_window_t *w = desktop_app_get(i)->window;
+        wm_window_t *w = desktop_app_active_window(i);
         if (!w) { outf(o, "error: %s did not open", desktop_app_get(i)->name); return; }
         bring_front(w);
         outf(o, was ? "%s was already open; it is now in front." : "Opened %s.", desktop_app_get(i)->name);
+        return;
+    }
+    if (!strcmp(act, "new")) {
+        int i = desktop_app_find(a);
+        if (i < 0) { outf(o, "error: no app called \"%s\". ", a); tool_apps(o); return; }
+        int supports_new = i == desktop_app_find("Notepad") || i == desktop_app_find("Files");
+        if (!supports_new) {
+            if (desktop_app_window_count(i)) { outf(o, "%s uses one window. Its existing window is in front.", desktop_app_get(i)->name); return; }
+            desktop_app_launch(i);
+            outf(o, "Opened %s.", desktop_app_get(i)->name);
+            return;
+        }
+        int before = desktop_app_window_count(i);
+        desktop_app_launch_new(i);
+        if (desktop_app_window_count(i) > before)
+            outf(o, "Opened a separate %s window.", desktop_app_get(i)->name);
+        else outf(o, "error: another %s window could not be opened (the window limit may have been reached)", desktop_app_get(i)->name);
         return;
     }
     if (!strcmp(act, "show_desktop")) { wm_minimize_all(); outf(o, "Minimized every window."); return; }
@@ -1018,6 +1457,210 @@ static void tool_window(const char *args, out_t *o)
     else if (!strcmp(act, "snap_left") || !strcmp(act, "snap_right")) {
         bring_front(w); wm_snap_shortcut(act[5] == 'l' ? 0 : 1); outf(o, "Snapped %s to the %s.", label, act + 5);
     } else outf(o, "error: action is open, close, focus, minimize, maximize, restore, snap_left, snap_right, show_desktop or list");
+}
+
+/* ---- Named desktop workspaces -------------------------------------------
+ * A workspace is a small, inspectable per-user file: one built-in app and
+ * its normal bounds, window state, minimized state and focus. Restoring it
+ * calls the actual app registry and window manager. */
+#define WORKSPACE_DIR "/kryzen/data/Workspaces"
+#define WORKSPACE_MAX 24
+#define WORKSPACE_FILE_MAX 4096
+
+typedef struct {
+    char app[64];
+    int x, y, w, h, state, minimized, focused;
+} workspace_window_t;
+
+static int workspace_path(const char *name, char *out, size_t n)
+{
+    size_t len = name ? strlen(name) : 0;
+    if (!len || len > 32 || name[0] == ' ' || name[len - 1] == ' ') return -1;
+    for (size_t i = 0; i < len; i++) {
+        char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == ' ' || c == '-' || c == '_')) return -1;
+    }
+    return snprintf(out, n, WORKSPACE_DIR "/%s.jws", name) >= (int)n ? -1 : 0;
+}
+
+static int workspace_int(const char *s, int *out)
+{
+    int sign = 1, value = 0, digits = 0;
+    if (*s == '-') { sign = -1; s++; }
+    while (*s >= '0' && *s <= '9') {
+        if (value > 100000) return -1;
+        value = value * 10 + (*s++ - '0');
+        digits++;
+    }
+    if (!digits || *s) return -1;
+    *out = sign * value;
+    return 0;
+}
+
+static int workspace_parse(const char *data, workspace_window_t *items, int max)
+{
+    int count = 0;
+    const char *p = strchr(data, '\n');
+    if (!p || (size_t)(p - data) != 4 || memcmp(data, "JWS1", 4)) return -1;
+    p++;
+    while (*p) {
+        char line[192], *fields[8];
+        size_t len = 0;
+        while (p[len] && p[len] != '\n') len++;
+        if (len >= sizeof(line)) return -1;
+        memcpy(line, p, len);
+        line[len] = 0;
+        p += len + (p[len] == '\n');
+        if (!len) continue;
+        if (count >= max) return -1;
+        int nf = 1;
+        fields[0] = line;
+        for (char *c = line; *c; c++) {
+            if (*c == '|') {
+                *c = 0;
+                if (nf >= 8) return -1;
+                fields[nf++] = c + 1;
+            }
+        }
+        if (nf != 8 || !fields[0][0] || strlen(fields[0]) >= sizeof(items[0].app)) return -1;
+        workspace_window_t *w = &items[count];
+        snprintf(w->app, sizeof(w->app), "%s", fields[0]);
+        if (workspace_int(fields[1], &w->x) || workspace_int(fields[2], &w->y) ||
+            workspace_int(fields[3], &w->w) || workspace_int(fields[4], &w->h) ||
+            workspace_int(fields[5], &w->state) || workspace_int(fields[6], &w->minimized) ||
+            workspace_int(fields[7], &w->focused)) return -1;
+        if (w->w <= 0 || w->h <= 0 || w->w > 10000 || w->h > 10000 ||
+            (w->state != WIN_STATE_NORMAL && w->state != WIN_STATE_MAXIMIZED &&
+             w->state != WIN_STATE_SNAPPED_HALF_LEFT && w->state != WIN_STATE_SNAPPED_HALF_RIGHT) ||
+            (w->minimized != 0 && w->minimized != 1) || (w->focused != 0 && w->focused != 1)) return -1;
+        count++;
+    }
+    return count;
+}
+
+static void tool_workspace(const char *args, out_t *o)
+{
+    char action[24], name[40], path[128];
+    json_any(args, "action", action, sizeof(action));
+    json_str(args, "name", name, sizeof(name));
+
+    if (!strcmp(action, "list")) {
+        static char listing[4096];
+        int n = vfs_list(WORKSPACE_DIR, listing, sizeof(listing));
+        if (n < 0 || !strncmp(listing, "(empty)", 7)) { outf(o, "There are no saved workspaces yet."); return; }
+        const size_t prefix = sizeof(WORKSPACE_DIR);
+        int found = 0;
+        outf(o, "Saved workspaces:");
+        for (char *line = listing; *line;) {
+            char *end = strchr(line, '\n');
+            if (!end) end = line + strlen(line);
+            if (!strncmp(line, "[file] ", 7)) {
+                char *file = line + 7;
+                size_t len = (size_t)(end - file);
+                if (len > prefix && !strncmp(file, WORKSPACE_DIR "/", prefix) &&
+                    len > prefix + 4 && !memchr(file + prefix, '/', len - prefix) &&
+                    !memcmp(file + len - 4, ".jws", 4)) {
+                    outf(o, "%s\n  %.*s", found ? "" : "", (int)(len - prefix - 4), file + prefix);
+                    found++;
+                }
+            }
+            line = *end ? end + 1 : end;
+        }
+        if (!found) outf(o, "\nNo saved workspaces yet.");
+        return;
+    }
+
+    if (workspace_path(name, path, sizeof(path)) != 0) {
+        outf(o, "error: give a workspace name of 1 to 32 letters, numbers, spaces, hyphens or underscores");
+        return;
+    }
+
+    if (!strcmp(action, "save")) {
+        if (!vfs_is_dir(WORKSPACE_DIR) && vfs_mkdir(WORKSPACE_DIR) != 0 && !vfs_is_dir(WORKSPACE_DIR)) {
+            outf(o, "error: could not create the Workspaces folder"); return;
+        }
+        static char data[WORKSPACE_FILE_MAX];
+        size_t used = (size_t)snprintf(data, sizeof(data), "JWS1\n");
+        int saved = 0;
+        for (int i = 0; i < desktop_app_builtin_count(); i++) {
+            desktop_app_t *app = desktop_app_get(i);
+            if (!app || !app->name || app->icon == ICON_JARVIS) continue;
+            for (int wi = 0; wi < desktop_app_window_count(i); wi++) {
+                wm_window_t *w = desktop_app_window_at(i, wi);
+                if (!w) continue;
+                int x = w->state == WIN_STATE_NORMAL ? w->x : w->restore_x;
+                int y = w->state == WIN_STATE_NORMAL ? w->y : w->restore_y;
+                int ww = w->state == WIN_STATE_NORMAL ? w->w : w->restore_w;
+                int wh = w->state == WIN_STATE_NORMAL ? w->h : w->restore_h;
+                int wrote = snprintf(data + used, sizeof(data) - used, "%s|%d|%d|%d|%d|%d|%d|%d\n",
+                                     app->name, x, y, ww, wh, (int)w->state, w->minimized,
+                                     w == g_wm_ctx.focused);
+                if (wrote < 0 || (size_t)wrote >= sizeof(data) - used) {
+                    outf(o, "error: this workspace has too many open windows to save"); return;
+                }
+                used += (size_t)wrote;
+                saved++;
+            }
+        }
+        if (!saved) { outf(o, "error: there are no open app windows to save"); return; }
+        if (vfs_write_file(path, data, used) != 0) { outf(o, "error: could not save workspace %s", name); return; }
+        outf(o, "Saved workspace %s with %d app window%s.", name, saved, saved == 1 ? "" : "s");
+        return;
+    }
+
+    if (!strcmp(action, "delete")) {
+        if (!vfs_exists(path)) { outf(o, "error: there is no saved workspace named %s", name); return; }
+        outf(o, vfs_delete(path) == 0 ? "Deleted workspace %s." : "error: could not delete workspace %s", name);
+        return;
+    }
+
+    if (!strcmp(action, "restore")) {
+        if (!vfs_exists(path)) { outf(o, "error: there is no saved workspace named %s", name); return; }
+        if (vfs_size(path) < 0 || vfs_size(path) >= WORKSPACE_FILE_MAX) { outf(o, "error: workspace file is too large to read"); return; }
+        static char data[WORKSPACE_FILE_MAX];
+        static workspace_window_t items[WORKSPACE_MAX];
+        int len = vfs_read_file(path, data, sizeof(data));
+        int count = len >= 0 ? workspace_parse(data, items, WORKSPACE_MAX) : -1;
+        if (count <= 0) { outf(o, "error: workspace is empty or has an invalid format"); return; }
+
+        int restored = 0, missing = 0;
+        wm_window_t *focus = NULL;
+        for (int i = 0; i < count; i++) {
+            int app_id = desktop_app_find(items[i].app);
+            if (app_id < 0 || app_id >= desktop_app_builtin_count()) { missing++; continue; }
+            if (app_id == desktop_app_find("Notepad") && desktop_app_window_count(app_id)) desktop_app_launch_new(app_id);
+            else desktop_app_launch(app_id);
+            wm_window_t *w = desktop_app_active_window(app_id);
+            if (!w) { missing++; continue; }
+            if (w->state != WIN_STATE_NORMAL) wm_restore_window(w);
+            w->minimized = 0;
+            int ww = items[i].w < w->min_w ? w->min_w : items[i].w;
+            int wh = items[i].h < w->min_h ? w->min_h : items[i].h;
+            if (g_wm_ctx.work_w > 0 && ww > g_wm_ctx.work_w) ww = g_wm_ctx.work_w;
+            if (g_wm_ctx.work_h > 0 && wh > g_wm_ctx.work_h) wh = g_wm_ctx.work_h;
+            int x = items[i].x, y = items[i].y;
+            if (x < g_wm_ctx.work_x) x = g_wm_ctx.work_x;
+            if (y < g_wm_ctx.work_y) y = g_wm_ctx.work_y;
+            if (g_wm_ctx.work_w > 0 && x + ww > g_wm_ctx.work_x + g_wm_ctx.work_w) x = g_wm_ctx.work_x + g_wm_ctx.work_w - ww;
+            if (g_wm_ctx.work_h > 0 && y + wh > g_wm_ctx.work_y + g_wm_ctx.work_h) y = g_wm_ctx.work_y + g_wm_ctx.work_h - wh;
+            wm_move_window(w, x, y);
+            wm_resize_window(w, ww, wh);
+            if (items[i].state == WIN_STATE_MAXIMIZED) wm_set_maximized(w, 1);
+            else if (items[i].state == WIN_STATE_SNAPPED_HALF_LEFT || items[i].state == WIN_STATE_SNAPPED_HALF_RIGHT)
+                wm_snap_window(w, (wm_window_state_t)items[i].state);
+            w->minimized = items[i].minimized;
+            if (items[i].focused) focus = w;
+            restored++;
+        }
+        if (focus && !focus->minimized) wm_set_focused(focus);
+        desktop_invalidate();
+        outf(o, "Restored %d app window%s from %s%s%s. Other open windows remain as they were.",
+             restored, restored == 1 ? "" : "s", name, missing ? "; unavailable apps skipped: " : "", missing ? "yes" : "");
+        return;
+    }
+
+    outf(o, "error: workspace action is save, list, restore or delete");
 }
 
 #define MEM_LIST_MAX 4096
@@ -1063,6 +1706,23 @@ static int tool_dispatch(const char *name, const char *args, out_t *o)
                 "asked/denied = the owner was asked):\n%s", list);
         return 0;
     }
+    if (!strcmp(name, "workspace")) {
+        tool_workspace(args, o);
+        return 0;
+    }
+
+    if (!strcmp(name, "file_operation")) {
+        tool_file_operation(args, o);
+        return 0;
+    }
+    if (!strcmp(name, "environment_variable")) {
+        tool_environment_variable(args, o);
+        return 0;
+    }
+    if (!strcmp(name, "workspace")) {
+        tool_workspace(args, o);
+        return 0;
+    }
 
     if (!strcmp(name, "open_app")) {
         json_str(args, "name", a, sizeof(a));
@@ -1077,10 +1737,10 @@ static int tool_dispatch(const char *name, const char *args, out_t *o)
             if (strstr(r, "command not found")) outf(o, "error: there is no app or installed program called \"%s\"", a);
             else outf(o, "%s", r);
         } else {
-            int was = desktop_app_get(i)->window != NULL;
+            int was = desktop_app_window_count(i) != 0;
             desktop_app_launch(i);
-            bring_front(desktop_app_get(i)->window);
-            outf(o, !desktop_app_get(i)->window ? "error: %s did not open" : was ? "%s was already open; it is now in front." : "Opened %s.",
+            bring_front(desktop_app_active_window(i));
+            outf(o, !desktop_app_active_window(i) ? "error: %s did not open" : was ? "%s was already open; it is now in front." : "Opened %s.",
                  desktop_app_get(i)->name);
         }
     } else if (!strcmp(name, "close_app")) {
@@ -1104,7 +1764,9 @@ static int tool_dispatch(const char *name, const char *args, out_t *o)
         outf(o, vfs_write_file(p1, text, strlen(text)) == 0 ? "Saved %s." : "error: could not write %s", p1);
     } else if (!strcmp(name, "create_folder")) {
         json_str(args, "path", a, sizeof(a)); resolve(a, p1, sizeof(p1));
-        outf(o, vfs_mkdir(p1) == 0 ? "Created %s." : "error: could not create %s", p1);
+        char r[1024];
+        file_explorer_operation("create_folder", p1, NULL, NULL, NULL, r, sizeof(r));
+        outf(o, "%s", r);
     } else if (!strcmp(name, "delete")) {
         json_str(args, "path", a, sizeof(a)); resolve(a, p1, sizeof(p1));
         outf(o, file_explorer_trash_path(p1) == 0 ? "Moved %s to the Recycle Bin." :
@@ -1112,13 +1774,9 @@ static int tool_dispatch(const char *name, const char *args, out_t *o)
     } else if (!strcmp(name, "move") || !strcmp(name, "copy")) {
         json_str(args, "from", a, sizeof(a)); resolve(a, p1, sizeof(p1));
         json_str(args, "to", b, sizeof(b));   resolve(b, p2, sizeof(p2));
-        if (vfs_is_dir(p2)) {                                    /* into a folder */
-            const char *leaf = strrchr(p1, '/');
-            char t[200]; snprintf(t, sizeof(t), "%s%s", p2, leaf ? leaf : "/item");
-            snprintf(p2, sizeof(p2), "%s", t);
-        }
-        int rc = name[0] == 'm' ? vfs_rename(p1, p2) : vfs_copy(p1, p2);
-        outf(o, rc == 0 ? "Done: %s -> %s." : "error: %s -> %s failed (missing source, name taken, or read-only)", p1, p2);
+        char r[1024];
+        file_explorer_operation(name, p1, p2, NULL, NULL, r, sizeof(r));
+        outf(o, "%s", r);
     } else if (!strcmp(name, "open_file")) {
         json_str(args, "path", a, sizeof(a)); resolve(a, p1, sizeof(p1));
         if (vfs_is_dir(p1)) {
@@ -1329,17 +1987,18 @@ static int tool_dispatch(const char *name, const char *args, out_t *o)
         int st = torbrowser_state(msg, sizeof(msg));
         if (!strcmp(a, "status")) {
             outf(o, "Tor Browser: %s.%s%s", st == TB_INSTALLING ? "being installed" : st == TB_RUNNING ? "running"
-                 : st == TB_INSTALLED ? "installed" : st == TB_FAILED ? "the install stopped" : "not installed",
+                 : st == TB_INSTALLED ? "installed" : st == TB_FAILED ? "unavailable in this image" : "not installed",
                  msg[0] ? " " : "", msg);
         } else if (!strcmp(a, "install")) {
             if (st == TB_INSTALLED || st == TB_RUNNING) outf(o, "Tor Browser is already installed.");
             else if (st == TB_INSTALLING) outf(o, "It is already being installed: %s", msg);
-            else outf(o, torbrowser_install() == 0 ? "Installing Tor Browser (about 150 MB). Ask again for progress."
-                                                   : "error: the install could not be started");
+            else if (layers_present() && torbrowser_install() == 0) outf(o, "Preparing Tor Browser from the software bundled with this system.");
+            else outf(o, "Tor Browser is not included in this system's image. Rebuild the ISO with `make iso` to bundle it.");
         } else if (!strcmp(a, "open")) {
             void torbrowser_open_url(const char *u);
             torbrowser_open_url(url);
-            if (!torbrowser_installed()) outf(o, "Tor Browser is not installed yet; its window is open so it can be installed.");
+            if (!torbrowser_installed() && layers_present()) outf(o, "Preparing the bundled Tor Browser. It will open when its included runtime is ready.");
+            else if (!torbrowser_installed()) outf(o, "Tor Browser is missing from this system image. Rebuild the ISO with `make iso` to bundle it.");
             else outf(o, url[0] ? "Opening %s in Tor Browser." : "Opening Tor Browser.", url);
         } else outf(o, "error: action is status, install or open");
     } else if (!strcmp(name, "builtin_layers")) {
@@ -1382,29 +2041,55 @@ static int tool_dispatch(const char *name, const char *args, out_t *o)
             outf(o, "%s%s", b[0] ? b : "(no output)", rc ? "\n(exit status not 0)" : "");
         }
     } else if (!strcmp(name, "disk_action")) {
-        /* action: create|delete|format|label|extend|shrink|init|info|list */
-        static char cmd[300], b[3000];
-        char act[16], disk[24], dw[24], vol[8], size[16], label[24], fs[12];
+        char act[16], disk[48], vol[64], label[24], fs[12], scheme[8], err[200] = "";
         json_any(args, "action", act, sizeof(act));
         json_any(args, "disk", disk, sizeof(disk));
         json_any(args, "volume", vol, sizeof(vol));
-        json_any(args, "size_mb", size, sizeof(size));
         json_any(args, "label", label, sizeof(label));
         json_any(args, "fs", fs, sizeof(fs));
-        disk_word(disk, dw, sizeof(dw));
-        int destructive = !strcmp(act, "format") || !strcmp(act, "delete") || !strcmp(act, "init");
-        if (destructive && !json_bool(args, "confirm", 0))
-            outf(o, "error: %s erases data. Ask the user to confirm, then call disk_action again with confirm true.", act);
-        else if (!act[0] || !strcmp(act, "list")) { shell_run_capture("disk list", b, sizeof(b)); outf(o, "%s", b); }
-        else {
-            if (!strcmp(act, "create")) snprintf(cmd, sizeof(cmd), "disk create %s %s %s \"%s\"", dw, size[0] ? size : "max", fs[0] ? fs : "auto", label);
-            else if (!strcmp(act, "label")) snprintf(cmd, sizeof(cmd), "disk label %s %s \"%s\"", dw, vol[0] ? vol : "1", label);
-            else if (!strcmp(act, "format")) snprintf(cmd, sizeof(cmd), "disk format %s %s %s \"%s\"", dw, vol[0] ? vol : "1", fs[0] ? fs : "auto", label);
-            else if (!strcmp(act, "extend") || !strcmp(act, "shrink")) snprintf(cmd, sizeof(cmd), "disk %s %s %s %s", act, dw, vol[0] ? vol : "1", size[0] ? size : "max");
-            else snprintf(cmd, sizeof(cmd), "disk %s %s %s", act, dw, vol);
-            shell_run_capture(cmd, b, sizeof(b));
-            outf(o, "%s", b);
+        json_any(args, "scheme", scheme, sizeof(scheme));
+        if (!act[0] || !strcmp(act, "list")) { tool_disks(o); return 0; }
+        if (!strcmp(act, "info") && !disk[0]) { tool_disks(o); return 0; }
+        int dev = disk_resolve(disk);
+        if (dev < 0) { outf(o, "error: identify one disk by its number or device name (for example disk 1 or sd1). Use disk_action list to see the available disks."); return 0; }
+        static dm_disk_t d;
+        if (dm_disk_info(dev, &d) != 0) { outf(o, "error: disk %d could not be read", dev); return 0; }
+        if (!strcmp(act, "info")) { tool_disk_detail(dev, o); return 0; }
+
+        uint64_t size_mb = (uint64_t)json_int(args, "size_mb", 0);
+        int rc = -1, volume = -1, created = -1;
+        if (!strcmp(act, "init")) {
+            if (scheme[0] && strcmp(scheme, "mbr") && strcmp(scheme, "gpt")) {
+                outf(o, "error: partition table scheme must be mbr or gpt"); return 0;
+            }
+            if (!scheme[0]) snprintf(scheme, sizeof(scheme), "%s", d.scheme == DM_GPT ? "gpt" : "mbr");
+            rc = !strcmp(scheme, "gpt") ? dm_init_gpt(dev, err, sizeof(err)) : dm_init_mbr(dev, err, sizeof(err));
+        } else if (!strcmp(act, "create")) {
+            rc = dm_create_partition(dev, size_mb, fs[0] ? fs : "auto", label, &created, err, sizeof(err));
+        } else {
+            volume = disk_volume_resolve(&d, vol);
+            if (volume < 0) {
+                outf(o, "error: identify the volume by partition number, label, or mount path. Disk %d has %d partition(s).", dev, d.nparts);
+                return 0;
+            }
+            if (!strcmp(act, "format")) rc = dm_format(dev, volume, fs[0] ? fs : "auto", label, err, sizeof(err));
+            else if (!strcmp(act, "label")) rc = dm_set_label(dev, volume, label, err, sizeof(err));
+            else if (!strcmp(act, "extend")) rc = dm_resize(dev, volume, size_mb, err, sizeof(err));
+            else if (!strcmp(act, "shrink")) {
+                if (!size_mb) { outf(o, "error: shrink needs the target size in size_mb"); return 0; }
+                rc = dm_resize(dev, volume, size_mb, err, sizeof(err));
+            } else if (!strcmp(act, "delete")) rc = dm_delete_partition(dev, volume, err, sizeof(err));
+            else { outf(o, "error: action must be list, info, create, format, label, extend, shrink, delete, or init"); return 0; }
         }
+        if (rc) { outf(o, "error: %s", err[0] ? err : "the disk operation failed"); return 0; }
+        if (created > 0) outf(o, "Created and formatted partition %d on disk %d.\n", created, dev);
+        else if (!strcmp(act, "init")) outf(o, "Initialized disk %d with an empty %s partition table.\n", dev, scheme);
+        else if (!strcmp(act, "create")) outf(o, "Created the requested volume on disk %d.\n", dev);
+        else outf(o, "Completed %s on disk %d, partition %d.\n", act, dev, volume);
+        tool_disk_detail(dev, o);
+        desktop_files_changed();
+    } else if (!strcmp(name, "store_file_on_new_volume")) {
+        tool_store_file_on_volume(args, o);
     } else if (!strcmp(name, "device_action")) {
         static char cmd[200], b[3000];
         char act[16], dev[64];
@@ -1502,7 +2187,8 @@ const char *ai_tool_names(void)
 {
     return "  apps:      open_app close_app list_apps window read_screen click type_text press_keys\n"
            "             notepad terminal open_settings\n"
-           "  files:     list_files find_files read_file write_file create_folder delete move copy open_file\n"
+           "  files:     list_files find_files read_file write_file create_folder delete move copy open_file file_operation\n"
+           "  shell:     environment_variable (list/get/set/unset/reload)\n"
            "  system:    system_status list_processes kill_process suspend_process resume_process set_priority\n"
            "             run_command change_setting get_settings screenshot\n"
            "  devices:   list_devices device_details set_device_enabled device_action\n"
@@ -1563,14 +2249,8 @@ void ai_tools_run(const char *id, const char *name, const char *args)
 static int needs_confirm(const char *name, const char *args, char *why, size_t n)
 {
     char a[160], b[160], path[200];
-    if (!strcmp(name, "delete")) {
-        json_str(args, "path", a, sizeof(a)); resolve(a, path, sizeof(path));
-        snprintf(why, n, "move %s to the Recycle Bin", path); return 1;
-    }
     if (!strcmp(name, "write_file")) {
-        json_str(args, "path", a, sizeof(a)); resolve(a, path, sizeof(path));
-        if (!vfs_exists(path)) return 0;
-        snprintf(why, n, "overwrite %s", path); return 1;
+        return 0;
     }
     if (!strcmp(name, "kill_process")) {
         snprintf(why, n, "end process %ld", json_int(args, "pid", 0)); return 1;
@@ -1584,12 +2264,79 @@ static int needs_confirm(const char *name, const char *args, char *why, size_t n
     if (!strcmp(name, "run_program")) {
         json_str(args, "path", a, sizeof(a)); snprintf(why, n, "run the program %s", a); return 1;
     }
-    if (!strcmp(name, "run_command")) {
+    if (!strcmp(name, "run_command") || !strcmp(name, "terminal")) {
         json_str(args, "command", a, sizeof(a));
-        static const char *const risky[] = { "rm ", "del ", "rmdir", "format", "disk ", "diskpart", "kill", "shutdown", "reboot",
-                                             "uninstall", "mv ", "move ", "device ", "> ", "eject" };
-        for (size_t i = 0; i < sizeof(risky) / sizeof(risky[0]); i++)
-            if (strstr(a, risky[i])) { snprintf(why, n, "run the command: %s", a); return 1; }
+        snprintf(why, n, "run the command: %.120s", a[0] ? a : "(empty command)"); return 1;
+    }
+    if (!strcmp(name, "linux_software")) {
+        json_str(args, "action", a, sizeof(a)); json_str(args, "name", b, sizeof(b));
+        if (!strcmp(a, "install") || !strcmp(a, "remove") || !strcmp(a, "run")) {
+            snprintf(why, n, "%s Linux software%s%.100s", a, b[0] ? ": " : "", b); return 1;
+        }
+        return 0;
+    }
+    if (!strcmp(name, "windows_software")) {
+        json_str(args, "action", a, sizeof(a)); json_str(args, "name", b, sizeof(b));
+        if (!strcmp(a, "install") || !strcmp(a, "run")) {
+            snprintf(why, n, "%s Windows software%s%.100s", a, b[0] ? ": " : "", b); return 1;
+        }
+        return 0;
+    }
+    if (!strcmp(name, "tor_browser")) {
+        json_str(args, "action", a, sizeof(a));
+        if (!strcmp(a, "install")) { snprintf(why, n, "install Tor Browser"); return 1; }
+        return 0;
+    }
+    if (!strcmp(name, "builtin_layers")) {
+        json_str(args, "action", a, sizeof(a));
+        if (!strcmp(a, "install")) { snprintf(why, n, "install the built-in software layers"); return 1; }
+        return 0;
+    }
+    if (!strcmp(name, "print")) {
+        json_str(args, "path", a, sizeof(a));
+        snprintf(why, n, "send %s to the connected printer", a[0] ? a : "the provided text"); return 1;
+    }
+    if (!strcmp(name, "check_disk") && json_bool(args, "repair", 0)) {
+        snprintf(why, n, "check and repair disk errors"); return 1;
+    }
+    if (!strcmp(name, "set_device_enabled")) {
+        json_str(args, "name", a, sizeof(a));
+        snprintf(why, n, "%s the device %s", json_bool(args, "enabled", 1) ? "enable" : "disable", a); return 1;
+    }
+    if (!strcmp(name, "change_setting")) {
+        json_str(args, "name", a, sizeof(a));
+        static const char *const SENSITIVE[] = {
+            "ai_enabled", "voice_input", "ai_online", "ai_local", "ai_web", "ai_memory",
+            "airplane", "dev_audio_off", "dev_net_off", "lock_after_min", "screen_off_min",
+        };
+        for (size_t i = 0; i < sizeof(SENSITIVE) / sizeof(SENSITIVE[0]); i++) {
+            if (!strcmp(a, SENSITIVE[i])) {
+                snprintf(why, n, "change the privacy or security setting %s", a); return 1;
+            }
+        }
+        return 0;
+    }
+    if (!strcmp(name, "notepad")) {
+        json_str(args, "action", a, sizeof(a)); json_str(args, "path", b, sizeof(b));
+        if (!strcmp(a, "write") || !strcmp(a, "clear")) {
+            snprintf(why, n, "%s the current Notepad document", !strcmp(a, "clear") ? "clear" : "replace"); return 1;
+        }
+        if (!strcmp(a, "new") && json_bool(args, "discard", 0)) {
+            snprintf(why, n, "discard the unsaved Notepad document"); return 1;
+        }
+        if (!strcmp(a, "save") || !strcmp(a, "save_as")) {
+            snprintf(why, n, "save the Notepad document%s%.100s", b[0] ? " to " : "", b); return 1;
+        }
+        return 0;
+    }
+    if (!strcmp(name, "workspace")) {
+        json_str(args, "action", a, sizeof(a)); json_str(args, "name", b, sizeof(b));
+        if (!strcmp(a, "delete") && workspace_path(b, path, sizeof(path)) == 0 && vfs_exists(path)) {
+            snprintf(why, n, "permanently delete the saved workspace %s", b); return 1;
+        }
+        if (!strcmp(a, "save") && workspace_path(b, path, sizeof(path)) == 0 && vfs_exists(path)) {
+            snprintf(why, n, "replace the saved workspace %s", b); return 1;
+        }
         return 0;
     }
     if (!strcmp(name, "disk_action")) {
@@ -1597,15 +2344,80 @@ static int needs_confirm(const char *name, const char *args, char *why, size_t n
         if (strcmp(a, "list") && strcmp(a, "info")) { snprintf(why, n, "change the disks (%s)", a); return 1; }
         return 0;
     }
+    if (!strcmp(name, "store_file_on_new_volume")) {
+        json_str(args, "path", a, sizeof(a));
+        if (!a[0]) json_str(args, "filename", a, sizeof(a));
+        json_str(args, "disk", b, sizeof(b));
+        if (b[0]) snprintf(why, n, "create a new volume on %s and store %s there, shrinking an eligible FAT data volume if needed", b, a[0] ? a : "the requested file");
+        else snprintf(why, n, "create a new volume on a non-system hard disk and store %s there, shrinking an eligible FAT data volume if needed", a[0] ? a : "the requested file");
+        return 1;
+    }
     if (!strcmp(name, "device_action")) {
         json_str(args, "action", a, sizeof(a)); json_str(args, "name", b, sizeof(b));
-        if (!strcmp(a, "uninstall") || !strcmp(a, "disable")) { snprintf(why, n, "%s the device %s", a, b); return 1; }
+        if (!strcmp(a, "uninstall") || !strcmp(a, "disable") || !strcmp(a, "restart")) {
+            snprintf(why, n, "%s the device %s", a, b); return 1;
+        }
         return 0;
     }
     if (!strcmp(name, "power")) {
         json_str(args, "action", b, sizeof(b)); snprintf(why, n, "%s the computer", !strcmp(b, "restart") ? "restart" : "shut down"); return 1;
     }
     return 0;
+}
+
+/* Read-only calls do not trigger the optional "confirm every change" mode. */
+static int tool_changes_state(const char *name, const char *args)
+{
+    char action[32];
+    if (!strcmp(name, "window")) {
+        json_str(args, "action", action, sizeof(action));
+        return strcmp(action, "list") != 0;
+    }
+    if (!strcmp(name, "file_operation")) {
+        json_str(args, "operation", action, sizeof(action));
+        return strcmp(action, "properties") && strcmp(action, "search") && strcmp(action, "list");
+    }
+    if (!strcmp(name, "environment_variable")) {
+        json_str(args, "action", action, sizeof(action));
+        return strcmp(action, "list") && strcmp(action, "get");
+    }
+    if (!strcmp(name, "workspace")) {
+        json_str(args, "action", action, sizeof(action));
+        return strcmp(action, "list") != 0;
+    }
+    if (!strcmp(name, "notepad")) {
+        json_str(args, "action", action, sizeof(action));
+        return strcmp(action, "read") && strcmp(action, "status");
+    }
+    if (!strcmp(name, "bluetooth")) {
+        json_str(args, "action", action, sizeof(action));
+        return strcmp(action, "status") && strcmp(action, "list");
+    }
+    if (!strcmp(name, "disk_action")) {
+        json_str(args, "action", action, sizeof(action));
+        return strcmp(action, "list") && strcmp(action, "info");
+    }
+    if (!strcmp(name, "linux_software")) {
+        json_str(args, "action", action, sizeof(action));
+        return strcmp(action, "status") && strcmp(action, "search");
+    }
+    if (!strcmp(name, "windows_software")) {
+        json_str(args, "action", action, sizeof(action));
+        return strcmp(action, "status") && strcmp(action, "list");
+    }
+    if (!strcmp(name, "tor_browser") || !strcmp(name, "builtin_layers")) {
+        json_str(args, "action", action, sizeof(action));
+        return strcmp(action, "status") != 0;
+    }
+    static const char *const READ_ONLY[] = {
+        "recall", "my_actions", "list_apps", "list_files", "find_files", "read_file",
+        "system_status", "list_processes", "list_devices", "device_details", "list_disks",
+        "disk_check_status", "network_info", "get_settings", "terminal_status", "read_screen",
+        "list_packages", "list_drives", "web_search", "read_webpage", "research",
+    };
+    for (size_t i = 0; i < sizeof(READ_ONLY) / sizeof(READ_ONLY[0]); i++)
+        if (!strcmp(name, READ_ONLY[i])) return 0;
+    return 1;
 }
 
 /* A short description of a tool call for the action history: the argument
@@ -1657,7 +2469,14 @@ static void run_tool(const char *id, const char *name, const char *args, int con
     char detail[160];
     act_detail(name, args, detail, sizeof(detail));
 
-    if (!confirmed && g_ask_first && needs_confirm(name, args, why, sizeof(why))) {
+    why[0] = 0;
+    int must_ask = needs_confirm(name, args, why, sizeof(why));
+    if (!must_ask && g_ask_first && tool_changes_state(name, args)) {
+        if (detail[0]) snprintf(why, sizeof(why), "make this change: %.120s", detail);
+        else snprintf(why, sizeof(why), "run %s", name);
+        must_ask = 1;
+    }
+    if (!confirmed && must_ask) {
         /* Suggested, not done: the owner has not answered yet. */
         ai_history_record(name, why, AI_ACT_ASKED);
         g_pending.active = 1;

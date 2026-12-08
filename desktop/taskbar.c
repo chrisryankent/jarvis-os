@@ -149,7 +149,7 @@ static void taskbar_layout(void)
         if (taskbar_is_pinned(i) && (assistant_enabled() || strcmp(desktop_app_key(i), "JARVIS")))
             g_tb.app_idx[n++] = i;                          /* AI off: its pin waits */
     for (int i = 0; i < desktop_app_builtin_count() && n < TB_MAX_APPS; i++)
-        if (!taskbar_is_pinned(i) && desktop_app_get(i)->window) g_tb.app_idx[n++] = i;
+        if (!taskbar_is_pinned(i) && desktop_app_window_count(i)) g_tb.app_idx[n++] = i;
 
     /* orb, search and apps share what is left between the logo and the tray */
     int left_edge = g_tb.start.x + g_tb.start.w + 12;
@@ -289,10 +289,12 @@ void taskbar_draw(void)
 
     /* apps */
     for (int i = 0; i < g_tb.app_count; i++) {
-        desktop_app_t *app = desktop_app_get(g_tb.app_idx[i]);
+        int index = g_tb.app_idx[i];
+        desktop_app_t *app = desktop_app_get(index);
+        wm_window_t *active = desktop_app_active_window(index);
         rect_t *r = &g_tb.apps[i];
-        int running = app->window != NULL;
-        int focused = running && app->window == g_wm_ctx.focused;
+        int running = desktop_app_window_count(index) != 0;
+        int focused = active && active == g_wm_ctx.focused;
         tb_hover_bg(r, TBH_APP0 + i, focused);
         icon_draw(app->icon, r->x + 8, r->y + 6, 30);
         if (focused) fb_fill_rounded_rect(r->x + 15, r->y + 41, 16, 3, 1, UI_NEON_CYAN);
@@ -322,10 +324,11 @@ static void taskbar_menu_action(int id, void *ctx)
     desktop_app_t *a = idx >= 0 ? desktop_app_get(idx) : NULL;
     switch (id) {
     case 1: if (a) desktop_app_launch(idx); break;
-    case 2: if (a && a->window) wm_request_close(a->window); break;
+    case 2: if (a && desktop_app_active_window(idx)) wm_request_close(desktop_app_active_window(idx)); break;
     case 3: taskbar_set_pinned(idx, !taskbar_is_pinned(idx)); break;
     case 4: desktop_app_launch(desktop_app_find("Tasks")); break;
     case 5: desktop_app_launch(desktop_app_find("Settings")); settings_show_page("personalization"); break;
+    case 6: desktop_app_launch_new(idx); break;
     }
 }
 
@@ -343,13 +346,14 @@ int taskbar_handle_right_click(int x, int y)
     int hit = taskbar_hit(x, y);
     if (hit >= TBH_APP0) {
         g_tb_menu_app = g_tb.app_idx[hit - TBH_APP0];
-        desktop_app_t *a = desktop_app_get(g_tb_menu_app);
-        ui_menu_item_t items[3] = {
-            { a->window ? "Bring to front" : "Open", 1, 0, 0 },
-            { taskbar_is_pinned(g_tb_menu_app) ? "Unpin from taskbar" : "Pin to taskbar", 3, 0, 1 },
-            { "Close window", 2, !a->window, 0 },
-        };
-        ui_menu_open(x, taskbar_y() - 3 * 30 - 16, items, 3, taskbar_menu_action, NULL);
+        ui_menu_item_t items[4];
+        int count = 0, running = desktop_app_window_count(g_tb_menu_app) != 0;
+        items[count++] = (ui_menu_item_t){ running ? "Bring to front" : "Open", 1, 0, 0 };
+        if (g_tb_menu_app == desktop_app_find("Notepad"))
+            items[count++] = (ui_menu_item_t){ "New window", 6, 0, 0 };
+        items[count++] = (ui_menu_item_t){ taskbar_is_pinned(g_tb_menu_app) ? "Unpin from taskbar" : "Pin to taskbar", 3, 0, 1 };
+        items[count++] = (ui_menu_item_t){ "Close window", 2, !running, 0 };
+        ui_menu_open(x, taskbar_y() - count * 30 - 16, items, count, taskbar_menu_action, NULL);
     } else {
         ui_menu_item_t items[2] = { { "Task Manager", 4, 0, 0 }, { "Taskbar settings", 5, 0, 0 } };
         ui_menu_open(x, taskbar_y() - 2 * 30 - 16, items, 2, taskbar_menu_action, NULL);
@@ -560,7 +564,7 @@ void start_menu_draw(void)
             fb_blend_rounded_rect(r.x + 2, r.y, r.w - 4, r.h, 8, 0x00FFFFFF, 30);
         icon_draw(app->icon, r.x + (r.w - 36) / 2, r.y + 8, 36);
         ui_text_center(r.x, r.y + 54, r.w, app->name, T(TEXT));
-        if (app->window)
+        if (desktop_app_window_count(m[k]))
             fb_fill_rounded_rect(r.x + r.w / 2 - 4, r.y + r.h - 6, 8, 3, 1, T(ACCENT));
     }
 

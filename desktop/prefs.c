@@ -32,7 +32,7 @@ static const char *const PO_FIT[] = { "fill", "fit", "stretch", "center", "tile"
 static const char *const PO_ALIGN[] = { "center", "left" };
 static const char *const PO_MOUSE[] = { "slow", "normal", "fast", "fastest" };
 static const char *const PO_VOICE[] = { "male", "female" };
-static const char *const PO_PROVIDER[] = { "openai", "google", "custom", "groq" };
+static const char *const PO_PROVIDER[] = { "openai", "google", "custom", "groq", "ollama" };
 void desktop_assistant_changed(int announce);   /* desktop_init.c */
 
 static const pref_t g_prefs[] = {
@@ -76,13 +76,17 @@ static const pref_t g_prefs[] = {
     { "ai_voice",         PK_ENUM, 0, 0, 0, PO_VOICE, 2, "The AI's voice" },
     { "voice_input",      PK_BOOL, 0, 1, 0, NULL, 0, "Voice commands: the AI listens to the microphone" },
     { "ai_online",        PK_BOOL, 0, 1, 0, NULL, 0, "Use an online model when this PC is connected (the built-in model answers otherwise)" },
-    { "ai_online_provider", PK_ENUM, 0, 0, 0, PO_PROVIDER, 4, "Online model provider: openai, google (Gemini), groq, or custom (OpenAI-compatible address)" },
+    { "ai_online_provider", PK_ENUM, 0, 0, 0, PO_PROVIDER, 5, "Model provider: openai, google (Gemini), groq, custom (OpenAI-compatible address) or ollama (a model on this PC)" },
     { "ai_online_voice",  PK_TEXT, 0, 0, 0, NULL, 0, "Online voice name (empty = chosen from the male/female setting)" },
     { "ai_online_model",  PK_TEXT, 0, 0, 0, NULL, 0, "Online model name (empty = chosen from the provider's model list)" },
     { "ai_online_url",    PK_TEXT, 0, 0, 0, NULL, 0, "Service address for a custom OpenAI-compatible provider, e.g. https://host/v1" },
     { "ai_online_speech", PK_BOOL, 0, 1, 0, NULL, 0, "The AI hears and speaks with the online provider's voice" },
     { "ai_online_voice_model", PK_TEXT, 0, 0, 0, NULL, 0, "Online voice model (empty = chosen automatically)" },
-    { "ai_ask_first",     PK_BOOL, 0, 1, 0, NULL, 0, "The AI asks before risky actions" },
+    { "ai_local",         PK_BOOL, 0, 1, 0, NULL, 0, "Use a local model (Ollama) when no online model can answer, e.g. offline" },
+    { "ai_local_url",     PK_TEXT, 0, 0, 0, NULL, 0, "Address of the local model server (empty = http://127.0.0.1:11434/v1, Ollama on this PC)" },
+    { "ai_local_model",   PK_TEXT, 0, 0, 0, NULL, 0, "Local model name (empty = the best installed one; kryzen if it is there)" },
+    { "ai_memory",        PK_BOOL, 0, 1, 0, NULL, 0, "The AI may remember things about you for next time (see: memory)" },
+    { "ai_ask_first",     PK_BOOL, 0, 1, 0, NULL, 0, "The AI asks before every change, including routine changes" },
     { "ai_web",           PK_BOOL, 0, 1, 1, NULL, 0, "The AI may search the internet" },
 };
 #define PREF_COUNT ((int)(sizeof(g_prefs) / sizeof(g_prefs[0])))

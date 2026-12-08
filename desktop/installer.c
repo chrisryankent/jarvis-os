@@ -40,7 +40,7 @@ typedef struct {
 } installer_lang_t;
 
 static const installer_lang_t installer_langs[] = {
-    { "English (United States)", "en_US.UTF-8", "us", 5 },
+    { "English (United States)", "en_US.UTF-8", "us", 4 },
     { "English (United Kingdom)", "en_GB.UTF-8", "uk", 8 },
     { "Deutsch (German)",        "de_DE.UTF-8", "de", 9 },
     { "Francais (French)",       "fr_FR.UTF-8", "fr", 9 },
@@ -83,6 +83,7 @@ static struct {
     int kbd;                   /* kbd_layout_* index */
     int zone;                  /* installer_zones index */
     int zone_top;              /* first visible row of the zone list */
+    int zone_chosen;           /* the owner picked a zone: no more guessing */
     int accepted;              /* the terms were accepted */
     char kbd_try[48];          /* the try-the-layout box on the language page */
     int disk_count;
@@ -641,18 +642,44 @@ static void installer_draw(void)
 
 /* Picking a language preselects the keyboard and zone that usually go with
  * it; both stay changeable on their own pages. */
+/* The zone this PC is really in, when the OS has measured it: at boot it
+ * compares the hardware clock with internet time (kernel timesync ->
+ * HKLM\System\Kryzen OS\Time ClockAheadOfUtc). A PC that ran Windows, and
+ * QEMU with -rtc base=localtime, keeps local time in that clock, so the
+ * difference IS the local offset -- far better than guessing from the
+ * language: English (US) used to preselect UTC-04:00, and an installer in
+ * Kampala then set the clock 7 hours wrong. -1 when nothing was measured
+ * or no row matches. */
+static int installer_zone_measured(void)
+{
+    char v[16];
+    if (reg_get_text("HKLM\\System\\Kryzen OS\\Time", "ClockAheadOfUtc", v, sizeof(v)) < 0 || !v[0]) return -1;
+    int32_t off = sys_utc_offset();
+    for (int z = 0; z < INSTALLER_ZONE_COUNT; z++)
+        if (installer_zones[z].offset == off) return z;
+    return -1;
+}
+
+static void installer_zone_scroll(void)
+{
+    ins.zone_top = ins.zone - INSTALLER_LIST_ROWS / 2;
+    if (ins.zone_top > INSTALLER_ZONE_COUNT - INSTALLER_LIST_ROWS)
+        ins.zone_top = INSTALLER_ZONE_COUNT - INSTALLER_LIST_ROWS;
+    if (ins.zone_top < 0) ins.zone_top = 0;
+}
+
 static void installer_pick_language(int i)
 {
     if (i < 0 || i >= INSTALLER_LANG_COUNT) return;
     ins.lang = i;
     ins.kbd = kbd_layout_by_id(installer_langs[i].kbd);
     kbd_layout_set(ins.kbd);
-    ins.zone = installer_langs[i].tz;
-    if (ins.zone >= INSTALLER_ZONE_COUNT) ins.zone = 0;
-    ins.zone_top = ins.zone - INSTALLER_LIST_ROWS / 2;
-    if (ins.zone_top > INSTALLER_ZONE_COUNT - INSTALLER_LIST_ROWS)
-        ins.zone_top = INSTALLER_ZONE_COUNT - INSTALLER_LIST_ROWS;
-    if (ins.zone_top < 0) ins.zone_top = 0;
+    if (!ins.zone_chosen) {                      /* the owner's own pick always wins */
+        int measured = installer_zone_measured();
+        ins.zone = measured >= 0 ? measured : installer_langs[i].tz;
+        if (ins.zone >= INSTALLER_ZONE_COUNT) ins.zone = 0;
+        installer_zone_scroll();
+    }
     ins.kbd_try[0] = 0;
 }
 
@@ -731,7 +758,11 @@ static void installer_input(uint32_t key, char ch)
         else if (key == 0x103) { installer_pick_language(ins.lang + 1 < INSTALLER_LANG_COUNT ? ins.lang + 1 : ins.lang); }
         else if (key == 0x104) { installer_pick_keyboard(ins.kbd > 0 ? ins.kbd - 1 : 0); }
         else if (key == 0x105) { installer_pick_keyboard(ins.kbd + 1 < kbd_layout_count() ? ins.kbd + 1 : ins.kbd); }
-        else if (key == 10) ins.page = INST_TIMEZONE;
+        else if (key == 10) {
+            int measured = installer_zone_measured();
+            if (!ins.zone_chosen && measured >= 0) { ins.zone = measured; installer_zone_scroll(); }
+            ins.page = INST_TIMEZONE;
+        }
         else if (key == 0x101) ins.page = INST_LICENSE;
         else if (key == '\b') { size_t n = strlen(ins.kbd_try); if (n) ins.kbd_try[n - 1] = 0; }
         else if (ch >= ' ' && ch < 127) {       /* the try-the-layout box */
@@ -742,8 +773,8 @@ static void installer_input(uint32_t key, char ch)
         return;
     }
     if (ins.page == INST_TIMEZONE) {
-        if (key == 0x102 && ins.zone > 0) ins.zone--;
-        else if (key == 0x103 && ins.zone + 1 < INSTALLER_ZONE_COUNT) ins.zone++;
+        if (key == 0x102 && ins.zone > 0) { ins.zone--; ins.zone_chosen = 1; }
+        else if (key == 0x103 && ins.zone + 1 < INSTALLER_ZONE_COUNT) { ins.zone++; ins.zone_chosen = 1; }
         else if (key == 10) { installer_save_choices(); ins.page = INST_CHECKS; }
         else if (key == 0x101) ins.page = INST_LANGUAGE;
         if (ins.zone < ins.zone_top) ins.zone_top = ins.zone;
@@ -777,6 +808,7 @@ static void installer_input(uint32_t key, char ch)
                                installer_guided_data_mb(ins.selected >= 0 ? &ins.disks[ins.selected] : NULL) >= 1024))
             ins.page = INST_REVIEW;
         else if (ins.page == INST_REVIEW) installer_run_selected();
+        else if (ins.page == INST_COMPLETE || ins.page == INST_ERROR) desktop_system_restart();
     } else if (key == 0x101) {
         if (ins.page == INST_CHECKS) ins.page = INST_TIMEZONE;
         else if (ins.page == INST_DISKS) ins.page = INST_CHECKS;
@@ -820,6 +852,7 @@ static void installer_click(int mx, int my)
             int i = ins.zone_top + r;
             if (i < INSTALLER_ZONE_COUNT && ui_hit(mx, my, x + 42, y + 110 + r * 34, w - 84, 30)) {
                 ins.zone = i;
+                ins.zone_chosen = 1;
                 hit = 1;
             }
         }

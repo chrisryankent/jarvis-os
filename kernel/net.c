@@ -656,6 +656,10 @@ int dns_resolve(const char *hostname, uint32_t *out_ip)
     uint8_t q[300];
 
     if (parse_ip(hostname, out_ip)) return 0;
+    /* "localhost" is this PC: a server the Linux layer runs (Ollama on
+     * localhost:11434, Tor's SOCKS port). It must not depend on DNS, which
+     * is not there when the PC is offline -- the very case it matters. */
+    if (!strcmp(hostname, "localhost")) { *out_ip = (127u << 24) | 1u; return 0; }
     if (g_lock < 0 || !g_ip || !g_dns || strlen(hostname) > 250) return -1;
 
     net_lock();
@@ -835,6 +839,22 @@ int tcp_recv(int id, void *buf, size_t max, int timeout_ms)
     }
     net_unlock();
     return n;
+}
+
+/* Interrupt a client request without waiting for its read timeout. The
+ * receiver wakes on the next scheduler tick, observes reset/cancelled state,
+ * and closes the socket on its own thread. Local Ollama connections use the
+ * same cancellation path through the Linux-layer pipe pair. */
+void tcp_abort(int id)
+{
+    if (id >= TCP_LOCAL_BASE) { linux_local_cancel(id - TCP_LOCAL_BASE); return; }
+    if (id < 0 || id >= TCP_SOCKS || g_lock < 0) return;
+    net_lock();
+    if (g_tcp[id].used) {
+        g_tcp[id].reset = 1;
+        g_tcp[id].peer_fin = 1;
+    }
+    net_unlock();
 }
 
 /* What a Linux program's poll() needs: bit 1 = data to read, 2 = the peer

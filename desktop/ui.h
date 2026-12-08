@@ -180,7 +180,11 @@ int            desktop_app_count(void);          /* built-in + installed apps */
 int            desktop_app_builtin_count(void);  /* the taskbar shows these */
 desktop_app_t *desktop_app_get(int index);
 void           desktop_app_launch(int index);      /* open, or focus if open  */
+void           desktop_app_launch_new(int index);  /* request a separate app window where supported */
 void           desktop_app_activate(int index);    /* taskbar click behaviour */
+struct wm_window *desktop_app_active_window(int index);
+struct wm_window *desktop_app_window_at(int index, int ordinal);
+int            desktop_app_window_count(int index);
 int            desktop_app_find(const char *name); /* -1 if unknown           */
 const char    *desktop_app_key(int index);         /* stable settings key (pins, startup) */
 void           desktop_assistant_changed(int announce); /* Settings > Assistant changed */

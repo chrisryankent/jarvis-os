@@ -48,7 +48,7 @@ typedef struct { char *buf; size_t len, cap; int overflow; } sh_sink_t;
 
 static struct {
     char cwd[256], oldpwd[256];
-    struct { char name[32]; char value[160]; } env[32];
+    struct { char name[64]; char value[512]; } env[64];
     int nenv;
     struct { char name[24]; char value[160]; } alias[24];
     int nalias;
@@ -145,7 +145,7 @@ static void sh_setenv(const char *name, const char *value)
 {
     for (int i = 0; i < sh.nenv; i++)
         if (!strcmp(sh.env[i].name, name)) { snprintf(sh.env[i].value, sizeof(sh.env[i].value), "%s", value); return; }
-    if (sh.nenv >= 32) return;
+    if (sh.nenv >= 64) return;
     snprintf(sh.env[sh.nenv].name, sizeof(sh.env[0].name), "%s", name);
     snprintf(sh.env[sh.nenv].value, sizeof(sh.env[0].value), "%s", value);
     sh.nenv++;
@@ -157,6 +157,52 @@ static void sh_unsetenv(const char *name)
         if (!strcmp(sh.env[i].name, name)) { sh.env[i] = sh.env[--sh.nenv]; return; }
 }
 
+#define SH_LINUX_ENV_MAX 64
+static char sh_linux_env_buf[SH_LINUX_ENV_MAX][512];
+static const char *sh_linux_envv[SH_LINUX_ENV_MAX];
+
+static void sh_linux_env_put(int *count, const char *name, const char *value)
+{
+    if (!name || !name[0] || !value) return;
+    for (const char *p = name; *p; p++)
+        if (!( (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+               (*p >= '0' && *p <= '9') || *p == '_')) return;
+    size_t nl = strlen(name);
+    for (int i = 0; i < *count; i++)
+        if (!strncmp(sh_linux_env_buf[i], name, nl) && sh_linux_env_buf[i][nl] == '=') {
+            snprintf(sh_linux_env_buf[i], sizeof(sh_linux_env_buf[i]), "%s=%s", name, value);
+            return;
+        }
+    if (*count >= SH_LINUX_ENV_MAX) return;
+    snprintf(sh_linux_env_buf[*count], sizeof(sh_linux_env_buf[0]), "%s=%s", name, value);
+    sh_linux_envv[*count] = sh_linux_env_buf[*count];
+    (*count)++;
+}
+
+static int sh_linux_environment(const char *const **env_out)
+{
+    static const struct { const char *name, *value; } defaults[] = {
+        { "PATH", "/home/owner/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/usr/lib/jvm/default-java/bin:/usr/local/go/bin:/opt/android-sdk/platform-tools:/opt/android-sdk/cmdline-tools/latest/bin" },
+        { "HOME", "/home/owner" }, { "USER", "owner" }, { "LOGNAME", "owner" }, { "SHELL", "/bin/sh" },
+        { "LANG", "C.UTF-8" }, { "JAVA_HOME", "/usr/lib/jvm/default-java" },
+        { "GOPATH", "/home/owner/go" }, { "GOBIN", "/home/owner/go/bin" },
+    };
+    int count = 0;
+    for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++)
+        sh_linux_env_put(&count, defaults[i].name, defaults[i].value);
+    for (int i = 0; i < sh.nenv; i++) {
+        const char *name = sh.env[i].name, *value = sh.env[i].value;
+        if (!strcmp(name, "USERPROFILE") || !strcmp(name, "OS") ||
+            !strcmp(name, "DESKTOP") || !strcmp(name, "DOWNLOADS") ||
+            (!strcmp(name, "HOME") && !strcmp(value, SH_HOME)) ||
+            (!strcmp(name, "SHELL") && !strcmp(value, "jsh"))) continue;
+        sh_linux_env_put(&count, name, value);
+    }
+    sh_linux_env_put(&count, "PWD", sh.cwd);
+    *env_out = sh_linux_envv;
+    return count;
+}
+
 static void sh_init(void)
 {
     if (sh.inited) return;
@@ -165,15 +211,18 @@ static void sh_init(void)
     snprintf(sh.oldpwd, sizeof(sh.oldpwd), "%s", SH_HOME);
     sh_setenv("HOME", SH_HOME);
     sh_setenv("USERPROFILE", SH_HOME);
-    sh_setenv("PATH", "/kryzen/bin");
+    sh_setenv("PATH", "/kryzen/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/home/owner/.local/bin:/usr/lib/jvm/default-java/bin:/usr/local/go/bin:/opt/android-sdk/platform-tools:/opt/android-sdk/cmdline-tools/latest/bin");
     sh_setenv("SHELL", "jsh");
     sh_setenv("OS", "Kryzen OS");
+    sh_setenv("JAVA_HOME", "/usr/lib/jvm/default-java");
+    sh_setenv("GOPATH", "/home/owner/go");
+    sh_setenv("GOBIN", "/home/owner/go/bin");
     sh_setenv("DESKTOP", "/kryzen/desktop");
     sh_setenv("DOWNLOADS", "/kryzen/data/Downloads");
     /* variables saved with setx (HKCU\Environment) */
     {
         int k = reg_open_key("HKCU\\Environment", 0);
-        char nm[64], val[160];
+        char nm[64], val[384];
         int type;
         for (int i = 0; k >= 0 && reg_value_at(k, i, nm, sizeof(nm), &type, val, sizeof(val), NULL) == 0; i++)
             if (nm[0]) sh_setenv(nm, val);
@@ -191,7 +240,21 @@ static void sh_init(void)
     }
 }
 
+static void sh_path(const char *in, char *out, size_t n);
+static int sh_isdir(const char *p);
 const char *shell_cwd(void) { sh_init(); return sh.cwd; }
+
+int shell_change_directory(const char *path)
+{
+    sh_init();
+    char full[256];
+    if (!path || !*path) snprintf(full, sizeof(full), "%s", SH_HOME);
+    else sh_path(path, full, sizeof(full));
+    if (!sh_isdir(full)) return -1;
+    snprintf(sh.oldpwd, sizeof(sh.oldpwd), "%s", sh.cwd);
+    snprintf(sh.cwd, sizeof(sh.cwd), "%s", full);
+    return 0;
+}
 
 /* ---- paths ---------------------------------------------------------------- */
 /* Turns any spelling (relative, ~, C:\..., D:, backslashes, . and ..) into a
@@ -246,6 +309,219 @@ static void sh_path(const char *arg, char *out, size_t n)
     }
     if (!o) { out[0] = '/'; o = 1; }
     out[o] = 0;
+}
+
+static void sh_path_merge(const char *first, const char *second, char *out, size_t n)
+{
+    out[0] = 0;
+    const char *inputs[2] = { first ? first : "", second ? second : "" };
+    for (int k = 0; k < 2; k++) {
+        const char *p = inputs[k];
+        while (*p) {
+            const char *end = p;
+            while (*end && *end != ':' && *end != ';') end++;
+            size_t len = (size_t)(end - p);
+            if (len && len < 256) {
+                char part[256];
+                memcpy(part, p, len);
+                part[len] = 0;
+                int seen = 0;
+                const char *q = out;
+                while (*q && !seen) {
+                    const char *qe = q;
+                    while (*qe && *qe != ':') qe++;
+                    seen = (size_t)(qe - q) == len && !memcmp(q, part, len);
+                    q = *qe ? qe + 1 : qe;
+                }
+                if (!seen && strlen(out) + len + (out[0] ? 2 : 1) < n) {
+                    if (out[0]) strcat(out, ":");
+                    strcat(out, part);
+                }
+            }
+            p = *end ? end + 1 : end;
+        }
+    }
+}
+
+#define SH_PROFILE_DUMP "/kryzen/data/.jsh-env-transfer"
+
+static int sh_profile_path(const char *input, char *linux_path, size_t n)
+{
+    if (!input || !input[0]) return -1;
+    if (!strncmp(input, "/kryzen/linux/", 14)) {
+        snprintf(linux_path, n, "%s", input + 13);
+        return 0;
+    }
+    if (input[0] == '/' && strncmp(input, "/kryzen/", 8)) {
+        char p[512];
+        snprintf(p, sizeof(p), "/kryzen/linux%s", input);
+        if (vfs_exists(p)) { snprintf(linux_path, n, "%s", input); return 0; }
+    }
+    char host[512];
+    sh_path(input, host, sizeof(host));
+    if (!strncmp(host, "/kryzen/linux/", 14)) {
+        snprintf(linux_path, n, "%s", host + 13);
+        return 0;
+    }
+    if (vfs_exists(host)) { snprintf(linux_path, n, "%s", host); return 0; }
+    return -1;
+}
+
+/* Import the exported environment after the real Linux shell has sourced a
+ * profile. This is the same mechanism for PATH, SDK variables and user-defined
+ * exports; variables stay scoped to this user's Kryzen Terminal. */
+static void sh_profile_import(void)
+{
+    static char data[8192];
+    int len = vfs_read_file(SH_PROFILE_DUMP, data, sizeof(data) - 1);
+    vfs_delete(SH_PROFILE_DUMP);
+    if (len <= 0) return;
+    data[len] = 0;
+    char linux_path[512] = "";
+    for (char *p = data; *p;) {
+        char *eol = strchr(p, '\n');
+        if (eol) *eol = 0;
+        char *eq = strchr(p, '=');
+        if (eq) {
+            *eq++ = 0;
+            int valid = *p != 0;
+            for (const char *q = p; *q; q++)
+                if (!( (*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z') ||
+                       (*q >= '0' && *q <= '9') || *q == '_')) valid = 0;
+            if (valid && !strcmp(p, "PATH")) snprintf(linux_path, sizeof(linux_path), "%s", eq);
+            else if (valid && *eq && strcmp(p, "PWD") && strcmp(p, "OLDPWD") && strcmp(p, "SHLVL") && strcmp(p, "_") && strcmp(p, "HOSTNAME"))
+                sh_setenv(p, eq);
+        }
+        p = eol ? eol + 1 : p + strlen(p);
+    }
+    if (linux_path[0]) {
+        char merged[384];
+        sh_path_merge("/kryzen/bin", linux_path, merged, sizeof(merged));
+        sh_setenv("PATH", merged);
+    }
+}
+
+static int sh_source_one(const char *input)
+{
+    char lp[512], shbin[256], quoted[600], command[1400];
+    lp[0] = 0;
+    if (sh_profile_path(input, lp, sizeof(lp)) != 0) return -1;
+    char actual[512];
+    if (lp[0] == '/' && strncmp(lp, "/kryzen/", 8)) snprintf(actual, sizeof(actual), "/kryzen/linux%s", lp);
+    else snprintf(actual, sizeof(actual), "%s", lp);
+    if (!lp[0] || !vfs_exists(actual) || vfs_is_dir(actual)) return -1;
+    if (!linux_find_command("sh", shbin, sizeof(shbin))) return -2;
+
+    size_t o = 0;
+    quoted[o++] = '\'';
+    for (const char *p = lp; *p && o + 5 < sizeof(quoted); p++) {
+        if (*p == '\'') { memcpy(quoted + o, "'\\''", 4); o += 4; }
+        else quoted[o++] = *p;
+    }
+    quoted[o++] = '\'';
+    quoted[o] = 0;
+    snprintf(command, sizeof(command),
+             "set -a; . %s; for n in PATH JAVA_HOME JDK_HOME ANDROID_HOME ANDROID_SDK_ROOT SDKROOT GOPATH GOBIN CARGO_HOME RUSTUP_HOME PKG_CONFIG_PATH CC CXX CFLAGS CPPFLAGS LDFLAGS MAVEN_HOME GRADLE_HOME DOTNET_ROOT NVM_DIR VIRTUAL_ENV PIPX_BIN_DIR PYTHONPATH PYTHONHOME NODE_PATH LD_LIBRARY_PATH; do eval \"v=\\$$n\"; printf '%%s=%%s\\n' \"$n\" \"$v\"; done > '%s'",
+             quoted, SH_PROFILE_DUMP);
+    char *argv[] = { (char *)"sh", (char *)"-c", command, NULL };
+    const char *const *env = NULL;
+    int envc = sh_linux_environment(&env);
+    vfs_delete(SH_PROFILE_DUMP);
+    uint32_t me = kthread_current_pid();
+    uint32_t pid = linux_exec_as(LINUX_OWNER_UID, LINUX_OWNER_UID, shbin, 3, argv,
+                                 "/kryzen/linux", env, envc);
+    if (!pid) return -1;
+    int code = 0, done = 0;
+    uint64_t deadline = g_kstate.uptime_ticks + 3000;
+    while (g_kstate.uptime_ticks < deadline) {
+        int r = proc_wait_child(me, (int32_t)pid, 1, NULL, &code);
+        if (r == 1) { done = 1; break; }
+        if (r < 0) { done = 1; break; }
+        kthread_sleep(1);
+    }
+    if (!done) { proc_kill(pid); vfs_delete(SH_PROFILE_DUMP); return -1; }
+    sh_profile_import();
+    return code ? -1 : 0;
+}
+
+static int sh_source_profiles(void)
+{
+    int loaded = 0;
+    static char listing[8192];
+    if (vfs_exists("/kryzen/linux/etc/environment"))
+        loaded += sh_source_one("/etc/environment") == 0;
+    if (vfs_exists("/kryzen/linux/etc/profile"))
+        loaded += sh_source_one("/etc/profile") == 0;
+    if (vfs_list("/kryzen/linux/etc/profile.d", listing, sizeof(listing)) >= 0) {
+        for (char *p = listing; *p;) {
+            char *eol = strchr(p, '\n');
+            if (!eol) eol = p + strlen(p);
+            char *full = strchr(p, '/');
+            if (!strncmp(p, "[file]", 6) && full && full < eol && eol - full > 3 && !strncmp(eol - 3, ".sh", 3)) {
+                char file[320];
+                snprintf(file, sizeof(file), "%.*s", (int)(eol - full), full);
+                char linux_file[340];
+                snprintf(linux_file, sizeof(linux_file), "%s", file + strlen("/kryzen/linux"));
+                loaded += sh_source_one(linux_file) == 0;
+            }
+            p = *eol ? eol + 1 : eol;
+        }
+    }
+    if (vfs_exists("/kryzen/linux/home/owner/.profile"))
+        loaded += sh_source_one("/home/owner/.profile") == 0;
+    if (vfs_exists("/kryzen/data/.profile"))
+        loaded += sh_source_one("/kryzen/data/.profile") == 0;
+    return loaded;
+}
+
+static void sh_profiles_ensure(void)
+{
+    static int loaded;
+    char shbin[256];
+    if (loaded || !linux_find_command("sh", shbin, sizeof(shbin))) return;
+    loaded = 1;
+    sh_source_profiles();
+}
+
+/* Public hooks used by the Environment Variables window. Persistent values
+ * are kept in HKCU; these update the live Terminal environment immediately. */
+void shell_environment_set(const char *name, const char *value)
+{
+    sh_init();
+    sh_setenv(name, value);
+}
+
+void shell_environment_unset(const char *name)
+{
+    sh_init();
+    sh_unsetenv(name);
+}
+
+int shell_environment_count(void)
+{
+    sh_init(); sh_profiles_ensure();
+    return sh.nenv;
+}
+
+int shell_environment_at(int index, char *name, size_t nn, char *value, size_t vn)
+{
+    sh_init(); sh_profiles_ensure();
+    if (index < 0 || index >= sh.nenv) return -1;
+    if (name && nn) snprintf(name, nn, "%s", sh.env[index].name);
+    if (value && vn) snprintf(value, vn, "%s", sh.env[index].value);
+    return 0;
+}
+
+int shell_environment_reload(void)
+{
+    char cwd[sizeof(sh.cwd)], oldpwd[sizeof(sh.oldpwd)];
+    snprintf(cwd, sizeof(cwd), "%s", sh.cwd);
+    snprintf(oldpwd, sizeof(oldpwd), "%s", sh.oldpwd);
+    sh.inited = 0;
+    sh_init();
+    snprintf(sh.cwd, sizeof(sh.cwd), "%s", cwd);
+    snprintf(sh.oldpwd, sizeof(sh.oldpwd), "%s", oldpwd);
+    return sh_source_profiles();
 }
 
 static const char *sh_basename(const char *p)
@@ -451,6 +727,8 @@ typedef int (*sh_fn)(int argc, char **argv);
 typedef struct { const char *name; sh_fn fn; const char *usage; const char *help; const char *group; } sh_cmd_t;
 static const sh_cmd_t *sh_find(const char *name);
 static int sh_exec_line(const char *line);
+static int c_which(int argc, char **argv);
+static int c_source(int argc, char **argv);
 
 /* ---- navigation ---- */
 static int c_pwd(int argc, char **argv) { (void)argc; (void)argv; sh_printf("%s\n", sh.cwd); return 0; }
@@ -1332,7 +1610,9 @@ static int c_run(int argc, char **argv)
         lav[lac++] = (char *)(sh_next_argv0 ? sh_next_argv0 : sh_basename(p));
         sh_next_argv0 = NULL;
         for (int i = 2; i < argc && lac < 63; i++) lav[lac++] = argv[i];
-        pid = linux_exec(p, lac, lav, sh.cwd);
+        const char *const *envv = NULL;
+        int envc = sh_linux_environment(&envv);
+        pid = linux_exec_as(LINUX_OWNER_UID, LINUX_OWNER_UID, p, lac, lav, sh.cwd, envv, envc);
     } else pid = user_exec(p);
     if (!pid) { sh_err("run: could not start %s\n", argv[1]); return 1; }
     if (sh_background || sh.root) sh_printf("[%u] %s started in the background\n", pid, sh_basename(p));
@@ -1380,34 +1660,92 @@ static int sh_run_with(const char *p, int argc, char **argv)
     return c_run(n, a);
 }
 
-/* Looks a name up on the Linux PATH inside /kryzen/linux. */
+/* Search the configured shell PATH. Linux paths are rooted in the Debian
+ * filesystem; Kryzen paths such as /kryzen/bin already name real VFS paths. */
+static int sh_linux_try_path(const char *dir, const char *name, char *out, size_t n)
+{
+    char candidate[512];
+    if (!strncmp(dir, "/kryzen/linux", 13)) {
+        const char *lp = dir + 13;
+        if (!*lp) lp = "/";
+        snprintf(candidate, sizeof(candidate), "%s/%s", lp, name);
+        char resolved[512];
+        if (linux_resolve_path(candidate, resolved, sizeof(resolved)) != 0) return 0;
+        snprintf(candidate, sizeof(candidate), "/kryzen/linux%s", resolved);
+    } else if (!strncmp(dir, "/kryzen/", 8)) {
+        snprintf(candidate, sizeof(candidate), "%s/%s", dir, name);
+    } else if (dir[0] == '/') {
+        char lp[512], resolved[512];
+        snprintf(lp, sizeof(lp), "%s/%s", dir, name);
+        if (linux_resolve_path(lp, resolved, sizeof(resolved)) != 0) return 0;
+        snprintf(candidate, sizeof(candidate), "/kryzen/linux%s", resolved);
+    } else return 0;
+
+    if (!vfs_exists(candidate) || vfs_is_dir(candidate) ||
+        (!linux_is_program(candidate) && !linux_is_script(candidate))) return 0;
+    snprintf(out, n, "%s", candidate);
+    return 1;
+}
+
+static int sh_linux_find_path(const char *name, char *out, size_t n)
+{
+    const char *path = sh_getenv("PATH");
+    if (!path || strchr(name, '/')) return 0;
+    for (const char *p = path; *p;) {
+        const char *end = p;
+        while (*end && *end != ':' && *end != ';') end++;
+        if (end > p && (size_t)(end - p) < 384) {
+            char dir[384];
+            memcpy(dir, p, (size_t)(end - p));
+            dir[end - p] = 0;
+            if (sh_linux_try_path(dir, name, out, n)) return 1;
+        }
+        p = *end ? end + 1 : end;
+    }
+    return 0;
+}
+
+static int sh_linux_find_jdk_tool(const char *name, char *out, size_t n)
+{
+    static char listing[4096];
+    if (vfs_list("/kryzen/linux/usr/lib/jvm", listing, sizeof(listing)) < 0) return 0;
+    for (char *p = listing; *p;) {
+        char *eol = strchr(p, '\n');
+        if (!eol) eol = p + strlen(p);
+        char *full = strchr(p, '/');
+        if (!strncmp(p, "[dir]", 5) && full && full < eol) {
+            char dir[256], bin[320];
+            snprintf(dir, sizeof(dir), "%.*s", (int)(eol - full), full);
+            snprintf(bin, sizeof(bin), "%s/bin", dir);
+            if (sh_linux_try_path(bin, name, out, n)) return 1;
+        }
+        p = *eol ? eol + 1 : eol;
+    }
+    return 0;
+}
+
+/* Looks up a command in configured PATH and resolves Debian's selected
+ * compiler/JDK alternatives when maintainer scripts could not create links. */
 static int sh_linux_find(const char *name, char *out, size_t n)
 {
-    static const char *const dirs[] = { "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin" };
     if (strchr(name, '/')) return 0;
-    /* programs, scripts and symbolic links (python3 -> python3.11) */
-    if (linux_find_command(name, out, n)) return 1;
-    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
-        snprintf(out, n, "/kryzen/linux%s/%s", dirs[i], name);
-        if (user_is_program(out)) return 1;
-    }
-    /* Debian names like vim, editor, vi or awk are links that the package's
-     * setup script (update-alternatives) makes; those scripts cannot run
-     * here yet, so look for the program the link would point to */
-    static const struct { const char *name, *alt[3]; } alternatives[] = {
-        { "vim",  { "vim.basic", "vim.tiny", NULL } },   { "vi",     { "vim.basic", "vim.tiny", "nvi" } },
-        { "view", { "vim.basic", "vim.tiny", NULL } },   { "editor", { "nano", "vim.basic", "vim.tiny" } },
+    if (sh_linux_find_path(name, out, n)) return 1;
+    static const struct { const char *name, *alt[4]; } alternatives[] = {
+        { "vim",  { "vim.basic", "vim.tiny", NULL } },   { "vi",     { "vim.basic", "vim.tiny", "nvi", NULL } },
+        { "view", { "vim.basic", "vim.tiny", NULL } },   { "editor", { "nano", "vim.basic", "vim.tiny", NULL } },
         { "awk",  { "mawk", "gawk", NULL } },            { "nawk",   { "mawk", "gawk", NULL } },
-        { "pager", { "less", "more", NULL } },           { "python", { "python3.11", "python3", NULL } },
+        { "pager", { "less", "more", NULL } },           { "python", { "python3", "python3.11", NULL } },
+        { "cc", { "gcc", "gcc-12", "gcc-13", NULL } }, { "gcc", { "gcc-12", "gcc-13", NULL } },
+        { "c++", { "g++", "g++-12", "g++-13", NULL } }, { "g++", { "g++-12", "g++-13", NULL } },
     };
     for (size_t a = 0; a < sizeof(alternatives) / sizeof(alternatives[0]); a++) {
         if (strcmp(name, alternatives[a].name)) continue;
-        for (int k = 0; k < 3 && alternatives[a].alt[k]; k++)
-            for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
-                snprintf(out, n, "/kryzen/linux%s/%s", dirs[i], alternatives[a].alt[k]);
-                if (user_is_program(out)) return 1;
-            }
+        for (int k = 0; k < 4 && alternatives[a].alt[k]; k++)
+            if (sh_linux_find_path(alternatives[a].alt[k], out, n)) return 1;
     }
+    static const char *const jdk_tools[] = { "java", "javac", "jar", "javadoc", "jshell", "jlink", "jmod", "keytool" };
+    for (size_t i = 0; i < sizeof(jdk_tools) / sizeof(jdk_tools[0]); i++)
+        if (!strcmp(name, jdk_tools[i])) return sh_linux_find_jdk_tool(name, out, n);
     return 0;
 }
 
@@ -1754,14 +2092,37 @@ static int c_export(int argc, char **argv)
     if (argc < 2) return c_env(argc, argv);
     for (int i = 1; i < argc; i++) {
         char *eq = strchr(argv[i], '=');
-        if (!eq) continue;
-        *eq = 0;
-        sh_setenv(argv[i], eq + 1);
+        if (eq) {
+            *eq = 0;
+            sh_setenv(argv[i], eq + 1);
+        } else if (!sh_getenv(argv[i])) {
+            sh_err("export: %s is not set\n", argv[i]);
+            return 1;
+        }
     }
     return 0;
 }
 
 static int c_unset(int argc, char **argv) { for (int i = 1; i < argc; i++) sh_unsetenv(argv[i]); return 0; }
+
+static int c_source(int argc, char **argv)
+{
+    if (argc < 2) {
+        int n = sh_source_profiles();
+        if (!n) { sh_err("source: no Linux profile files could be loaded\n"); return 1; }
+        sh_printf("Loaded %d Linux environment profile(s).\n", n);
+        return 0;
+    }
+    int failed = 0;
+    for (int i = 1; i < argc; i++) {
+        char path[512];
+        if (sh_source_one(argv[i]) == 0) continue;
+        sh_path(argv[i], path, sizeof(path));
+        sh_err("source: could not source %s (check that the Linux runtime and file are available)\n", path);
+        failed = 1;
+    }
+    return failed;
+}
 
 /* set NAME VALUE: a system setting (brightness, wallpaper ...);
  * set NAME=VALUE: a shell variable (Windows style); set: list both. */
@@ -2647,8 +3008,11 @@ static const sh_cmd_t g_cmds[] = {
     { "reg",       c_reg,       "reg query|add|delete|export|import <key> ...", "Read and change the registry (reg /?)", "Settings" },
     { "regedit",   c_regedit,   "regedit [key | file.reg]", "Open the Registry Editor, or import a .reg file", "Settings" },
     { "printenv",  c_env,       "printenv", "Shell variables", "Shell" },
+    { "which",     c_which,     "which <command>...", "Show the executable or app that a command name resolves to", "Shell" },
     { "export",    c_export,    "export NAME=value", "Set a variable", "Shell" },
     { "unset",     c_unset,     "unset NAME", "Remove a variable", "Shell" },
+    { "source",    c_source,    "source <file>...", "Run a Linux shell profile in the current Terminal environment", "Shell" },
+    { ".",         c_source,    ". <file>...", "Source a Linux shell profile into the current Terminal", "Shell" },
     { "set",       c_set,       "set <setting> <value> | set NAME=value", "Change a system setting (see: settings)", "Settings" },
     { "settings",  c_settings,  "settings [name [value]]", "All system settings and their values", "Settings" },
     { "brightness", c_pref_shortcut, "brightness <10-100|up|down>", "Screen brightness", "Settings" },
@@ -2742,6 +3106,53 @@ static const sh_cmd_t *sh_find(const char *name)
     for (size_t i = 0; i <= l; i++) low[i] = name[i] >= 'A' && name[i] <= 'Z' ? (char)(name[i] + 32) : name[i];
     if (strcmp(low, name)) return sh_find(low);
     return NULL;
+}
+
+static int c_which(int argc, char **argv)
+{
+    if (argc < 2) { sh_err("usage: which <command>...\n"); return 2; }
+    int rc = 0;
+    for (int a = 1; a < argc; a++) {
+        const char *name = argv[a];
+        int found = 0;
+        if (sh_find(name)) {
+            sh_printf("%s: shell builtin\n", name);
+            found = 1;
+        }
+        for (int i = 0; !found && i < sh.nalias; i++) if (!strcmp(sh.alias[i].name, name)) {
+            sh_printf("%s: alias for %s\n", name, sh.alias[i].value);
+            found = 1;
+        }
+        char path[384];
+        if (!found) {
+            snprintf(path, sizeof(path), "/kryzen/bin/%s", name);
+            if (user_is_program(path)) { sh_printf("%s\n", path); found = 1; }
+        }
+        if (!found) {
+            pkg_info_t packages[32];
+            int count = pkg_list(packages, 32);
+            for (int i = 0; i < count; i++) if (!strcmp(packages[i].name, name)) {
+                sh_printf("/kryzen/apps/%s/%s\n", packages[i].name, packages[i].exec);
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            int app = desktop_app_find(name);
+            if (app >= 0) {
+                desktop_app_t *entry = desktop_app_get(app);
+                sh_printf("%s: Kryzen app\n", entry ? entry->name : name);
+                found = 1;
+            }
+        }
+        if (!found && sh_linux_find(name, path, sizeof(path))) {
+            if (!strncmp(path, "/kryzen/linux", 13)) sh_printf("%s\n", path + 13);
+            else sh_printf("%s\n", path);
+            found = 1;
+        }
+        if (!found) { sh_err("%s: not found in PATH\n", name); rc = 1; }
+    }
+    return rc;
 }
 
 /* Command names starting with prefix, for Tab completion. */
@@ -3193,6 +3604,7 @@ static int sh_exec_line(const char *line)
 int shell_execute(const char *line)
 {
     sh_init();
+    sh_profiles_ensure();
     sh.root = NULL;
     sh.out = NULL;
     int rc = sh_exec_line(line);
@@ -3206,6 +3618,7 @@ void terminal_pipeline_note(const char *cmd, int rc, int by_ai);   /* apps/termi
 int shell_run_capture(const char *line, char *out, size_t n)
 {
     sh_init();
+    sh_profiles_ensure();
     static sh_sink_t cap;
     cap.buf = out; cap.cap = n; cap.len = 0; cap.overflow = 0;
     out[0] = 0;

@@ -52,6 +52,7 @@ static struct {
     int          dlg, dlg_field;
     char         dlg_size[16], dlg_label[16];
     int          dlg_fs;        /* 0 auto, 1 fat32, 2 fat16 */
+    int          dlg_table;     /* initialize as MBR or GPT */
     uint64_t     dlg_min_mb, dlg_max_mb;
 } dk;
 
@@ -86,17 +87,19 @@ static void dk_build_segments(void)
     dk.nsegs = 0;
     if (!dk.count) return;
     dm_disk_t *d = &dk.disks[dk.sel];
-    uint64_t pos = d->scheme == DM_MBR ? 2048 : 0;
+    uint64_t pos = d->scheme == DM_GPT ? d->first_usable : d->scheme == DM_MBR ? 2048 : 0;
+    uint64_t limit = d->scheme == DM_GPT ? d->last_usable + 1 : d->sectors;
     for (int i = 0; i <= d->nparts; i++) {
-        uint64_t next = i < d->nparts ? d->parts[i].start : d->sectors;
-        if (next > pos + 4096 && d->scheme != DM_GPT) {
+        uint64_t next = i < d->nparts ? d->parts[i].start : limit;
+        if (next > pos && next - pos >= 4096) {
             dk_seg_t *s = &dk.segs[dk.nsegs++];
             s->kind = 1; s->part = -1; s->start = pos; s->sectors = next - pos;
         }
         if (i < d->nparts) {
             dk_seg_t *s = &dk.segs[dk.nsegs++];
             s->kind = 0; s->part = i; s->start = d->parts[i].start; s->sectors = d->parts[i].sectors;
-            pos = d->parts[i].start + d->parts[i].sectors;
+            uint64_t part_end = d->parts[i].start + d->parts[i].sectors;
+            if (part_end > pos) pos = part_end;
         }
     }
     if (dk.seg >= dk.nsegs) dk.seg = 0;
@@ -192,7 +195,8 @@ static int dk_buttons(dk_btn_t *b)
         } else {
             ADD("Format...", DKA_FORMAT, 0);
             if (!strncmp(p->fs, "FAT", 3)) ADD("Change label...", DKA_LABEL, 0);
-            if (d->scheme != DM_GPT) { ADD("Extend...", DKA_EXTEND, 0); ADD("Shrink...", DKA_SHRINK, 0); }
+            ADD("Extend...", DKA_EXTEND, 0);
+            ADD("Shrink...", DKA_SHRINK, 0);
             ADD("Delete volume", DKA_DELETE, 2);
         }
     }
@@ -396,8 +400,9 @@ static void dk_draw_dialog(int x, int y, int w, int h)
         warn = "Everything stored on it will be lost.";
         break;
     case DKD_INIT:
-        snprintf(buf, sizeof(buf), "Create a new, empty MBR partition table on %s (%s)?", d->name, d->model);
+        snprintf(buf, sizeof(buf), "Create a new, empty %s partition table on %s (%s)?", dk.dlg_table ? "GPT" : "MBR", d->name, d->model);
         ui_text_fit(dx + 20, fy, dw - 40, buf, T(TEXT));
+        fb_draw_text(dx + 20, fy + 34, dk.dlg_table ? "Partition table: GPT  (click to use MBR)" : "Partition table: MBR  (click to use GPT)", T(TEXT_DIM));
         warn = "Every volume and file on this disk will be erased.";
         break;
     }
@@ -471,7 +476,10 @@ static void dk_run_dialog(void)
     case DKD_NEW: {
         if (mb < 2 || (uint64_t)mb > dk.dlg_max_mb) { dk_say(T(DANGER), "Give a size from 2 to %u MB.", (unsigned)dk.dlg_max_mb); return; }
         int pn = 0;
-        rc = dm_create_partition(dev, (uint64_t)mb == dk.dlg_max_mb ? 0 : (uint64_t)mb, fs, dk.dlg_label, &pn, err, sizeof(err));
+        dk_seg_t *gap = &dk.segs[dk.seg];
+        rc = dm_create_partition_in_gap(dev, gap->start, gap->start + gap->sectors,
+                                        (uint64_t)mb == dk.dlg_max_mb ? 0 : (uint64_t)mb,
+                                        fs, dk.dlg_label, &pn, err, sizeof(err));
         if (!rc) dk_say(T(OK), "New %u MB volume created and formatted.", (unsigned)mb);
         break;
     }
@@ -493,8 +501,8 @@ static void dk_run_dialog(void)
         if (!rc) dk_say(T(OK), "Volume deleted; its space is unallocated.");
         break;
     case DKD_INIT:
-        rc = dm_init_mbr(dev, err, sizeof(err));
-        if (!rc) dk_say(T(OK), "The disk is initialized with an empty MBR partition table.");
+        rc = dk.dlg_table ? dm_init_gpt(dev, err, sizeof(err)) : dm_init_mbr(dev, err, sizeof(err));
+        if (!rc) dk_say(T(OK), "The disk is initialized with an empty %s partition table.", dk.dlg_table ? "GPT" : "MBR");
         break;
     }
     if (rc) dk_say(T(DANGER), "Could not do it: %s", err);
@@ -527,7 +535,7 @@ static void dk_action(int id)
     case DKA_EXTEND: dk_open_dialog(DKD_EXTEND); break;
     case DKA_SHRINK: dk_open_dialog(DKD_SHRINK); break;
     case DKA_DELETE: dk_open_dialog(DKD_DELETE); break;
-    case DKA_INIT: dk_open_dialog(DKD_INIT); break;
+    case DKA_INIT: dk.dlg_table = d->scheme == DM_GPT; dk_open_dialog(DKD_INIT); break;
     case DKA_EJECT: dk_eject(d); break;
     case DKA_CHECK: diskfs_check_start(0, 0); break;
     case DKA_REPAIR: diskfs_check_start(0, 1); break;
@@ -568,6 +576,8 @@ static void dk_dialog_event(wm_input_event_t *event, int w, int h)
         else if (ui_hit(mx, my, dx + 20, dy + 138, dw - 40, 28)) dk.dlg_fs = (dk.dlg_fs + 1) % 3;
     } else if (dk.dlg == DKD_FORMAT && ui_hit(mx, my, dx + 20, dy + 100, dw - 40, 28)) {
         dk.dlg_fs = (dk.dlg_fs + 1) % 3;
+    } else if (dk.dlg == DKD_INIT && ui_hit(mx, my, dx + 20, dy + 96, dw - 40, 28)) {
+        dk.dlg_table ^= 1;
     }
 }
 
@@ -653,15 +663,16 @@ static void dk_print_disk(int dev)
     char a[16];
     dk_size(d.sectors * 512, a, sizeof(a));
     sh_printf("Disk %d (%s) %s  %s  table: %s%s\n", d.dev, d.name, d.model, a, dk_scheme(d.scheme), d.system ? "  [system disk]" : "");
-    uint64_t pos = d.scheme == DM_MBR ? 2048 : 0;
+    uint64_t pos = d.scheme == DM_GPT ? d.first_usable : d.scheme == DM_MBR ? 2048 : 0;
+    uint64_t limit = d.scheme == DM_GPT ? d.last_usable + 1 : d.sectors;
     for (int i = 0; i <= d.nparts; i++) {
-        uint64_t next = i < d.nparts ? d.parts[i].start : d.sectors;
-        if (next > pos + 4096 && d.scheme != DM_GPT) { dk_size((next - pos) * 512, a, sizeof(a)); sh_printf("    -   unallocated     %10s\n", a); }
+        uint64_t next = i < d.nparts ? d.parts[i].start : limit;
+        if (next > pos && next - pos >= 4096) { dk_size((next - pos) * 512, a, sizeof(a)); sh_printf("    -   unallocated     %10s\n", a); }
         if (i < d.nparts) {
             dm_part_t *p = &d.parts[i];
             dk_size(p->sectors * 512, a, sizeof(a));
             sh_printf("    %d   %-11s %-13s %10s  %s\n", p->num, p->fs, p->label[0] ? p->label : "-", a, p->mount[0] ? p->mount : "(not mounted)");
-            pos = p->start + p->sectors;
+            if (p->start + p->sectors > pos) pos = p->start + p->sectors;
         }
     }
 }
@@ -683,7 +694,7 @@ void shell_disk_command(int argc, char **argv)
     if (!strcmp(act, "help") || !strcmp(act, "/?")) {
         sh_out("disk list                                      every disk and its volumes\n"
                "disk info <disk>                               one disk in detail\n"
-               "disk init <disk>                               new empty MBR table (ERASES the disk)\n"
+               "disk init <disk> [mbr|gpt]                     new empty partition table (ERASES the disk)\n"
                "disk create <disk> <MB|max> [fat32|fat16|none] [label]   new volume in free space\n"
                "disk format <disk> [vol] [fat32|fat16] [label] format a volume (ERASES it)\n"
                "disk label <disk> <vol> <name>                 rename a volume\n"
@@ -707,8 +718,10 @@ void shell_disk_command(int argc, char **argv)
     int vol = argc > 3 && argv[3][0] >= '0' && argv[3][0] <= '9' && strlen(argv[3]) < 3 ? (int)sh_num(argv[3], 0) : (d.scheme == DM_WHOLE || d.scheme == DM_EMPTY ? 0 : 1);
     int argi = argc > 3 && argv[3][0] >= '0' && argv[3][0] <= '9' && strlen(argv[3]) < 3 ? 4 : 3;
     if (!strcmp(act, "init") || !strcmp(act, "clean")) {
-        rc = dm_init_mbr(dev, err, sizeof(err));
-        if (!rc) sh_printf("Disk %d now has an empty MBR partition table.\n", dev);
+        const char *scheme = argc > 3 ? argv[3] : "mbr";
+        if (strcmp(scheme, "mbr") && strcmp(scheme, "gpt")) { sh_err("disk init: scheme is mbr or gpt\n"); return; }
+        rc = !strcmp(scheme, "gpt") ? dm_init_gpt(dev, err, sizeof(err)) : dm_init_mbr(dev, err, sizeof(err));
+        if (!rc) sh_printf("Disk %d now has an empty %s partition table.\n", dev, !strcmp(scheme, "gpt") ? "GPT" : "MBR");
     } else if (!strcmp(act, "create") || !strcmp(act, "new")) {
         if (argc < 4) { sh_err("usage: disk create <disk> <MB|max> [fat32|fat16|none] [label]\n"); return; }
         uint64_t mb = !strcmp(argv[3], "max") ? 0 : (uint64_t)sh_num(argv[3], 0);

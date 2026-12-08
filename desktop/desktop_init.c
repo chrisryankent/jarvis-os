@@ -46,6 +46,7 @@ void ui_shell_login_click(int x, int y);
 #include "../apps/devices.c"
 #include "../apps/photos.c"
 #include "../apps/clock.c"
+#include "../apps/environment.c"
 #include "../apps/regedit.c"
 #include "../apps/linuxdisplay.c"
 #include "../apps/torbrowser.c"
@@ -77,11 +78,16 @@ static app_entry_t g_apps[] = {
     { { "Clock",      ICON_CLOCK,    NULL }, clock_app_open,      520, 460, "clock alarm alarms timer stopwatch" },
     { { "Run",        ICON_TERMINAL, NULL }, run_app_open,        480, 170, "run" },
     { { "Registry Editor", ICON_REGEDIT, NULL }, regedit_app_open, 1000, 600, "regedit registry editor reg" },
+    { { "Environment Variables", ICON_GEAR, NULL }, environment_app_open, 820, 560, "environment variables env vars path toolchain sdk compiler java python" },
     { { "Tor Browser", ICON_BROWSER, NULL }, torbrowser_app_open, 620, 300, "tor browser web internet firefox chrome edge www" },
     { { "Linux display", ICON_TERMINAL, NULL }, linuxdisplay_app_open, 1040, 680, "linux display x11 xorg x server gui vnc desktop" },
     { { "Windows programs", ICON_PROGRAM, NULL }, winapps_app_open, 700, 460, "windows exe msi wine word office program software install" },
 };
 #define APP_COUNT ((int)(sizeof(g_apps) / sizeof(g_apps[0])))
+#define APP_WINDOW_MAX 128
+static struct { app_entry_t *app; wm_window_t *window; } g_app_windows[APP_WINDOW_MAX];
+
+void notepad_window_closed(wm_window_t *win);
 
 /* ---- Desktop state ------------------------------------------------------- */
 static struct {
@@ -200,10 +206,84 @@ int desktop_app_find(const char *name)
 
 static void app_closed(void *ctx)
 {
-    ((app_entry_t *)ctx)->pub.window = NULL;
+    int slot = -1;
+    for (int i = 0; i < APP_WINDOW_MAX; i++)
+        if (&g_app_windows[i] == ctx) { slot = i; break; }
+    if (slot < 0) return;
+    app_entry_t *app = g_app_windows[slot].app;
+    wm_window_t *closed = g_app_windows[slot].window;
+    if (app == &g_apps[desktop_app_find("Notepad")]) notepad_window_closed(closed);
+    if (app == &g_apps[desktop_app_find("Files")]) file_explorer_window_closed(closed);
+    if (app && app->pub.window == closed) {
+        app->pub.window = NULL;
+        for (int i = 0; i < APP_WINDOW_MAX; i++)
+            if (i != slot && g_app_windows[i].app == app && g_app_windows[i].window) {
+                app->pub.window = g_app_windows[i].window;
+                break;
+            }
+    }
+    g_app_windows[slot].app = NULL;
+    g_app_windows[slot].window = NULL;
 }
 
-void desktop_app_launch(int index)
+wm_window_t *desktop_app_active_window(int index)
+{
+    if (index < 0 || index >= APP_COUNT) return NULL;
+    for (wm_window_t *w = g_wm_ctx.windows_head; w; w = w->next)
+        for (int i = 0; i < APP_WINDOW_MAX; i++)
+            if (g_app_windows[i].app == &g_apps[index] && g_app_windows[i].window == w) return w;
+    return NULL;
+}
+
+int desktop_app_window_count(int index)
+{
+    if (index < 0 || index >= APP_COUNT) return 0;
+    int count = 0;
+    for (int i = 0; i < APP_WINDOW_MAX; i++) if (g_app_windows[i].app == &g_apps[index] && g_app_windows[i].window) count++;
+    return count;
+}
+
+wm_window_t *desktop_app_window_at(int index, int ordinal)
+{
+    if (index < 0 || index >= APP_COUNT || ordinal < 0) return NULL;
+    for (wm_window_t *w = g_wm_ctx.windows_head; w; w = w->next)
+        for (int i = 0; i < APP_WINDOW_MAX; i++)
+            if (g_app_windows[i].app == &g_apps[index] && g_app_windows[i].window == w) {
+                if (ordinal-- == 0) return w;
+                break;
+            }
+    return NULL;
+}
+
+static wm_window_t *desktop_app_open_builtin(int index)
+{
+    app_entry_t *app = &g_apps[index];
+    int slot = -1;
+    for (int i = 0; i < APP_WINDOW_MAX; i++) if (!g_app_windows[i].window) { slot = i; break; }
+    if (slot < 0) {
+        notification_show("Desktop", "The open-window limit has been reached.", NOTIF_WARNING, 4000);
+        return NULL;
+    }
+    /* Cascade new windows from the top-left of the work area. */
+    int step = g_ds.launch_count++ % 6;
+    int x = desktop_panel_right() + 26 + step * 34;
+    int y = TOPBAR_H + 14 + step * 30;
+    if (x + app->w > (int)fb_get_width() - 8) x = (int)fb_get_width() - 8 - app->w;
+    if (x < 0) x = 0;
+    if (y + app->h > (int)fb_get_height() - TASKBAR_H) y = (int)fb_get_height() - TASKBAR_H - app->h;
+    if (y < TOPBAR_H) y = TOPBAR_H;
+
+    wm_window_t *win = app->open(x, y, app->w, app->h);
+    if (!win) return NULL;
+    g_app_windows[slot].app = app;
+    g_app_windows[slot].window = win;
+    wm_set_close_callback(win, app_closed, &g_app_windows[slot]);
+    app->pub.window = win;
+    desktop_invalidate();
+    return win;
+}
+
+static void desktop_app_launch_impl(int index, int force_new)
 {
     if (index >= APP_COUNT && index < APP_COUNT + g_pkg_app_count && g_ds.initialized) {
         /* installed package: a console program, shown in the Terminal */
@@ -214,27 +294,28 @@ void desktop_app_launch(int index)
         return;
     }
     if (index < 0 || index >= APP_COUNT || !g_ds.initialized) return;
-    app_entry_t *app = &g_apps[index];
 
-    if (app->pub.window) {
-        wm_set_focused(app->pub.window);
+    wm_window_t *existing = desktop_app_active_window(index);
+    if (existing && !force_new) {
+        wm_set_focused(existing);
         return;
     }
+    desktop_app_open_builtin(index);
+}
 
-    /* Cascade new windows from the top-left of the work area. */
-    int step = g_ds.launch_count++ % 6;
-    int x = desktop_panel_right() + 26 + step * 34;
-    int y = TOPBAR_H + 14 + step * 30;
-    /* keep the new window on the screen */
-    if (x + app->w > (int)fb_get_width() - 8) x = (int)fb_get_width() - 8 - app->w;
-    if (x < 0) x = 0;
-    if (y + app->h > (int)fb_get_height() - TASKBAR_H) y = (int)fb_get_height() - TASKBAR_H - app->h;
-    if (y < TOPBAR_H) y = TOPBAR_H;
+void desktop_app_launch(int index)
+{
+    desktop_app_launch_impl(index, 0);
+}
 
-    app->pub.window = app->open(x, y, app->w, app->h);
-    if (app->pub.window)
-        wm_set_close_callback(app->pub.window, app_closed, app);
-    desktop_invalidate();
+void desktop_app_launch_new(int index)
+{
+    if (index < 0 || index >= APP_COUNT ||
+        (strcmp(g_apps[index].pub.name, "Notepad") && strcmp(g_apps[index].pub.name, "Files"))) {
+        desktop_app_launch(index);
+        return;
+    }
+    desktop_app_launch_impl(index, 1);
 }
 
 /* Taskbar icon behaviour: launch, bring forward, or minimize if already
@@ -243,7 +324,7 @@ void desktop_app_activate(int index)
 {
     if (index >= APP_COUNT) { desktop_app_launch(index); return; }
     if (index < 0) return;
-    wm_window_t *win = g_apps[index].pub.window;
+    wm_window_t *win = desktop_app_active_window(index);
 
     if (!win)
         desktop_app_launch(index);

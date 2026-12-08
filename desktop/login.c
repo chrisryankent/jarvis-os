@@ -249,9 +249,20 @@ static void login_draw_lock(void)
     fb_draw_arc(ax, oy, 28, 3, 150, 200, listening ? UI_NEON_CYAN : 0x00607090, 255);
     fb_draw_arc(ax, oy, 28, 3, 350, 150, listening ? UI_NEON_VIOLET : 0x00607090, 255);
     glyph_draw(GLYPH_MIC, ax - 12, oy - 12, 24, listening ? 0x00C8F4FF : 0x008C98B8, 0x000B1830);
-    fs_text_center(x, y + h - 54, w,
-                   listening ? "Kryzen AI online" : voice ? "Kryzen AI: microphone bridge not connected" : "Kryzen AI",
-                   FS_WHITE, FONT_MEDIUM);
+    /* The AI's own name, given by the owner -- never a product name. Before
+     * it has one there is no AI to speak of yet: say so plainly. */
+    {
+        char line[96];
+        if (!assistant_has_name())
+            snprintf(line, sizeof(line), "AI not configured");
+        else if (listening)
+            snprintf(line, sizeof(line), "%s is listening", assistant_name());
+        else if (voice)
+            snprintf(line, sizeof(line), "%s: microphone bridge not connected", assistant_name());
+        else
+            snprintf(line, sizeof(line), "%s", assistant_name());
+        fs_text_center(x, y + h - 54, w, line, FS_WHITE, FONT_MEDIUM);
+    }
     fs_text_center(x, y + h - 30, w,
                    listening ? "Listening for your passphrase" :
                    voice ? "Type to sign in, or start with make run-voice" : "Voice sign-in is not set up",
@@ -264,8 +275,18 @@ static void lg_submit_typed(void)
     if (!lg.entry_len) return;
     if (auth_wait_seconds()) return;
     if (auth_check_typed(lg.entry)) { lg_unlock(); return; }
+    /* Say what is actually wrong. An account made with only a PIN has no
+     * password at all, so letters can never match -- and "That PIN is
+     * incorrect" for "chris" read like a rejected password. */
+    int digits = 1;
+    for (int i = 0; i < lg.entry_len; i++) if (lg.entry[i] < '0' || lg.entry[i] > '9') digits = 0;
     lg.entry_len = 0; lg.entry[0] = 0;
-    lg_set_message(lg.pin_mode ? "That PIN is incorrect." : "That password is incorrect.", T(DANGER));
+    if (!account_has_password() && account_has_pin() && !digits)
+        lg_set_message("This account has no password, only a PIN: type its digits.", T(DANGER));
+    else if (!account_has_pin() && account_has_password() && lg.pin_mode)
+        lg_set_message("This account has no PIN: type its password.", T(DANGER));
+    else
+        lg_set_message(lg.pin_mode ? "That PIN is incorrect." : "That password is incorrect.", T(DANGER));
 }
 
 static void lg_toggle_pin_mode(void)

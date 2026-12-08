@@ -29,10 +29,9 @@ INSTALLER_EFI := build/boot/BOOTX64.EFI
 BIOS_CORE     := build/boot/core.img
 BIOS_BOOT     := /usr/lib/grub/i386-pc/boot.img
 BOOT_BUNDLE   := build/kryzen-boot.tar
-# The Linux, Windows and Tor Browser software built into the media:
-# Debian packages (the command line, compilers and languages), Wine and the
-# Tor Browser release, collected on this machine by `make layers`. The ISO
-# includes it when it exists, so a plain `make iso` stays small.
+# The Linux, Windows and Tor Browser software built into the media. `make iso`
+# builds this archive when it is missing so a released ISO always carries the
+# browser and the runtimes it needs.
 LAYERS_TAR    := build/kryzen-layers.tar
 LAYERS_FLAGS  ?=
 THEME_SRC     := configs/grub-theme
@@ -131,7 +130,7 @@ VOICE_SOCKET := /tmp/jarvis-voice.sock
 GRUB_MKRESCUE_FLAGS := --compress=xz --locales= --themes= --fonts=unicode
 GRUB_THEME_DIR := $(ISO_DIR)/boot/grub/themes/kryzen
 
-.PHONY: all clean check iso iso-models layers run qemu run-disk run-uefi run-disk-uefi run-headless run-voice art voice-install online-install voice-enroll voice-setup voice-render usb-list usb-attach usb-image usb-detach FORCE
+.PHONY: all clean check iso iso-models layers check-layers run qemu run-disk run-uefi run-disk-uefi run-headless run-voice art voice-install online-install voice-enroll voice-setup voice-render usb-list usb-attach usb-image usb-detach FORCE
 
 all: kernel.elf
 
@@ -299,7 +298,7 @@ kernel/syscall_entry.o: kernel/syscall_entry.S
 check:
 	$(MAKE) -C kernel check
 
-iso: kernel.elf $(BOOT_BUNDLE)
+iso: kernel.elf $(BOOT_BUNDLE) check-layers
 	$(PYTHON) scripts/sync_models.py --no-iso-sync
 	rm -rf $(ISO_DIR)
 	mkdir -p $(ISO_DIR)/boot/grub build
@@ -323,12 +322,19 @@ iso: kernel.elf $(BOOT_BUNDLE)
 
 # Collect the software that ships inside the OS: the Debian command line,
 # compilers and languages, the X server, Wine and the Tor Browser release.
-# Needs this machine's internet connection and about 1 GB of disk. Run it
-# once, then `make iso`. Smaller: make layers LAYERS_FLAGS=--no-wine
+# Needs this machine's internet connection and about 1 GB of disk. `make iso`
+# also invokes this rule automatically. Smaller: make layers LAYERS_FLAGS=--no-wine
 layers:
 	$(PYTHON) tools/build_layers.py -o $(LAYERS_TAR) $(LAYERS_FLAGS)
 
-iso-models: kernel.elf $(BOOT_BUNDLE)
+$(LAYERS_TAR): tools/build_layers.py
+	@mkdir -p $(dir $@)
+	$(PYTHON) tools/build_layers.py -o $@ $(LAYERS_FLAGS)
+
+check-layers: $(LAYERS_TAR)
+	$(PYTHON) tools/verify_layers.py $(LAYERS_TAR)
+
+iso-models: kernel.elf $(BOOT_BUNDLE) check-layers
 	$(PYTHON) scripts/sync_models.py
 	mkdir -p $(ISO_DIR)/boot/grub build
 	cp configs/grub.cfg $(ISO_DIR)/boot/grub/grub.cfg
