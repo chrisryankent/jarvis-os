@@ -26,7 +26,14 @@
  * segments that separate kernel and user privilege arrive with user mode.
  *
  * Layout of every address space:
- *   PML4[0]      identity map of the first 4 GiB (kernel only)
+ *   PML4[0]      identity map of the first 4 GiB (kernel only), except
+ *                the low user window [4 MB, 64 MB) of a space that asks for
+ *                it: there the space gets private copies of the PML4[0]
+ *                PDPT and first PD, and the window is ordinary user memory.
+ *                Linux programs linked at a fixed address (non-PIE, e.g.
+ *                python3 at 0x400000) live there. Safe because the kernel
+ *                only reaches physical [4 MB, 64 MB) - its own image -
+ *                through its higher-half addresses, never the identity map.
  *   PML4[1..255] private to the address space (VM_USER_BASE upwards)
  *   PML4[511]    kernel image (kernel only)
  *
@@ -45,11 +52,12 @@
 #define PTE_U         0x004ULL
 #define PTE_A         0x020ULL
 #define PTE_SWAPPED   0x200ULL          /* not present: bits 12+ hold a swap slot */
+#define PTE_SHARED    0x400ULL          /* present: shared memory (pmm_ref_frame); fork shares it, swap leaves it */
 #define PTE_NX        (1ULL << 63)
 #define PTE_ADDR      0x000FFFFFFFFFF000ULL
 
-#define VM_MAX_SPACES   32
-#define VM_MAX_REGIONS  256             /* Linux programs map many pieces (kernel/linux.c) */
+#define VM_MAX_SPACES   128             /* every Linux process has one */
+#define VM_MAX_REGIONS  1024            /* Linux programs map many pieces (a browser: hundreds of libraries) */
 #define VM_USER_END     0x0000800000000000ULL
 #define SWAP_SLOTS      2048
 
@@ -69,6 +77,7 @@ typedef struct {
     uint32_t    resident;           /* pages currently in RAM   */
     uint32_t    swapped;            /* pages currently in swap  */
     uint32_t    faults;
+    uint64_t    low_pdpt, low_pd;   /* private low tables (low user window), or 0 */
 } vm_space_t;
 
 typedef struct {
@@ -140,11 +149,64 @@ void vmm_init(uint64_t model_pool_phys)
         g_kernel_pml4, g_nx_enabled ? "on" : "unavailable");
 }
 
+/* Device memory (PCI registers, framebuffers) for the kernel. Below 4 GiB the
+ * boot identity map already covers it. Above 4 GiB, where UEFI firmware puts
+ * 64-bit BARs (NVMe or xHCI registers on some boards, a GPU framebuffer with
+ * Resizable BAR), it is mapped with 2 MB pages into a window of the kernel's
+ * PML4[511], which every address space shares. VMM_PROT_NOCACHE maps it
+ * uncached: device registers must never sit in the CPU cache. */
+#define MMIO_WINDOW_BASE 0xFFFFFFC000000000ULL      /* PDPT entry 256 of PML4[511] */
+#define MMIO_WINDOW_END  0xFFFFFFFE00000000ULL      /* below the kernel image (entries 510, 511) */
+#define PTE_PWT          0x008ULL
+#define PTE_PCD          0x010ULL
+#define PTE_PS           0x080ULL
+static uint64_t frame_alloc_zeroed(void);
+static uint64_t g_mmio_next = MMIO_WINDOW_BASE;
+static struct { uint64_t phys, len, virt; } g_mmio[16];
+static int g_mmio_count;
+
 void *vmm_map_range(uint64_t phys, uint64_t size, uint32_t flags)
 {
-    (void)size; (void)flags;
-    /* Device memory below 4 GiB is covered by the boot identity map. */
-    return (void *)phys;
+    if (!size) size = 1;
+    if (phys + size <= 0x100000000ULL)
+        return (void *)phys;
+
+    for (int i = 0; i < g_mmio_count; i++)                  /* already mapped (a driver restarting) */
+        if (phys >= g_mmio[i].phys && phys + size <= g_mmio[i].phys + g_mmio[i].len)
+            return (void *)(g_mmio[i].virt + (phys - g_mmio[i].phys));
+
+    uint64_t start = phys & ~0x1FFFFFULL;
+    uint64_t end = (phys + size + 0x1FFFFF) & ~0x1FFFFFULL;
+    uint64_t va = g_mmio_next;
+    if (end - start > MMIO_WINDOW_END - va || g_mmio_count >= (int)(sizeof(g_mmio) / sizeof(g_mmio[0]))) {
+        terminal_printf("[VMM] Cannot map device memory at 0x%llx (%llu KB): window full\n",
+                        (unsigned long long)phys, (unsigned long long)(size >> 10));
+        return NULL;
+    }
+    uint64_t *pml4 = (uint64_t *)(g_kernel_pml4 ? g_kernel_pml4 : (read_cr3() & PTE_ADDR));
+    uint64_t *pdpt = (uint64_t *)(pml4[511] & PTE_ADDR);
+    uint64_t cache = (flags & VMM_PROT_NOCACHE) ? (PTE_PCD | PTE_PWT) : 0;
+    for (uint64_t off = 0; off < end - start; off += 0x200000) {
+        uint64_t v = va + off;
+        uint64_t pi = (v >> 30) & 511, di = (v >> 21) & 511;
+        if (!(pdpt[pi] & PTE_P)) {
+            uint64_t f = frame_alloc_zeroed();
+            if (!f) return NULL;
+            g_stats.table_frames++;
+            pdpt[pi] = f | PTE_P | PTE_W;
+        }
+        uint64_t *pd = (uint64_t *)(pdpt[pi] & PTE_ADDR);
+        pd[di] = (start + off) | PTE_P | PTE_W | PTE_PS | cache | (g_nx_enabled ? PTE_NX : 0);
+        invlpg(v);
+    }
+    g_mmio[g_mmio_count].phys = start;
+    g_mmio[g_mmio_count].len = end - start;
+    g_mmio[g_mmio_count].virt = va;
+    g_mmio_count++;
+    g_mmio_next = va + (end - start);
+    terminal_printf("[VMM] Device memory 0x%llx (%llu KB) mapped above 4 GiB at 0x%llx\n",
+                    (unsigned long long)phys, (unsigned long long)(size >> 10), (unsigned long long)(va + (phys - start)));
+    return (void *)(va + (phys - start));
 }
 
 uint64_t vmm_kernel_cr3(void)
@@ -177,7 +239,13 @@ static uint64_t frame_alloc_zeroed(void)
 /* ---- Page table walk ----------------------------------------------------- */
 static int vm_user_addr(uint64_t virt)
 {
-    return virt >= VM_USER_BASE && virt < VM_USER_END;
+    return (virt >= VM_USER_BASE && virt < VM_USER_END) ||
+           (virt >= VM_LOW_USER_START && virt < VM_LOW_USER_END);
+}
+
+static int vm_low_addr(uint64_t virt)
+{
+    return virt >= VM_LOW_USER_START && virt < VM_LOW_USER_END;
 }
 
 static uint64_t *pte_walk(uint64_t pml4, uint64_t virt, int create)
@@ -186,6 +254,7 @@ static uint64_t *pte_walk(uint64_t pml4, uint64_t virt, int create)
 
     for (int shift = 39; shift > 12; shift -= 9) {
         uint64_t idx = (virt >> shift) & 511;
+        if ((table[idx] & PTE_P) && (table[idx] & 0x80) && shift > 12) return NULL;   /* a 2 MB/1 GB page */
         if (!(table[idx] & PTE_P)) {
             if (!create) return NULL;
             uint64_t f = frame_alloc_zeroed();
@@ -252,6 +321,7 @@ int vm_space_create(uint32_t owner_pid)
 }
 
 static void swap_free(uint32_t slot);
+static void swap_load(uint32_t slot, uint8_t *page);
 
 /* Free one page-table level and everything below it. */
 static void free_table(uint64_t table_phys, int level, vm_space_t *s)
@@ -285,6 +355,14 @@ void vm_space_destroy(int id)
         for (int i = 1; i < 256; i++)
             if (top[i] & PTE_P)
                 free_table(top[i] & PTE_ADDR, 3, s);
+        if (s->low_pd) {                                      /* the low window's page tables */
+            uint64_t *pd = (uint64_t *)s->low_pd;
+            for (uint64_t v = VM_LOW_USER_START; v < VM_LOW_USER_END; v += 0x200000)
+                if (pd[(v >> 21) & 511] & PTE_P) free_table(pd[(v >> 21) & 511] & PTE_ADDR, 1, s);
+            pmm_free_frame(s->low_pd);
+            pmm_free_frame(s->low_pdpt);
+            if (g_stats.table_frames >= 2) g_stats.table_frames -= 2;
+        }
         pmm_free_frame(s->pml4);
 
         if (g_stats.swapped_pages >= s->swapped) g_stats.swapped_pages -= s->swapped;
@@ -303,14 +381,43 @@ uint64_t vm_space_cr3(int id)
 /* ---- Regions and mappings ------------------------------------------------ */
 /* Reserve a range of virtual addresses. No memory is used until a page is
  * touched (demand paging). */
+/* Gives space s its own copies of the identity map's PDPT and first PD,
+ * with the low user window emptied, so user pages can be mapped there
+ * without touching the kernel's shared tables. */
+static int low_prepare(vm_space_t *s)
+{
+    if (s->low_pd) return 0;
+    uint64_t *top = (uint64_t *)s->pml4;
+    uint64_t kpdpt = top[0] & PTE_ADDR;
+    if (!kpdpt) return -1;
+    uint64_t kpd0 = ((uint64_t *)kpdpt)[0];
+    if (!(kpd0 & PTE_P) || (kpd0 & 0x80)) return -1;      /* first GB must be a PD of 2 MB pages */
+    uint64_t pdpt = frame_alloc_zeroed(), pd = pdpt ? frame_alloc_zeroed() : 0;
+    if (!pdpt || !pd) { if (pdpt) pmm_free_frame(pdpt); return -1; }
+    memcpy((void *)pdpt, (void *)kpdpt, PAGE_SIZE);
+    memcpy((void *)pd, (void *)(kpd0 & PTE_ADDR), PAGE_SIZE);
+    for (uint64_t v = VM_LOW_USER_START; v < VM_LOW_USER_END; v += 0x200000)
+        ((uint64_t *)pd)[(v >> 21) & 511] = 0;
+    ((uint64_t *)pdpt)[0] = pd | PTE_P | PTE_W | PTE_U;
+    s->low_pdpt = pdpt;
+    s->low_pd = pd;
+    g_stats.table_frames += 2;
+    top[0] = pdpt | PTE_P | PTE_W | PTE_U;            /* identity leaves stay kernel-only (no U) */
+    if ((read_cr3() & PTE_ADDR) == s->pml4)
+        __asm__ volatile ("mov %0, %%cr3" : : "r"(s->pml4) : "memory");
+    return 0;
+}
+
 int vm_region_add(int id, uint64_t start, uint32_t pages, uint32_t flags, const char *name)
 {
     uint64_t irq = vm_irq_save();
     vm_space_t *s = space_get(id);
     int rc = -1;
 
-    if (s && pages && !(start & (PAGE_SIZE - 1)) && vm_user_addr(start) &&
-        vm_user_addr(start + (uint64_t)pages * PAGE_SIZE - 1)) {
+    uint64_t last = start + (uint64_t)pages * PAGE_SIZE - 1;
+    if (s && pages && !(start & (PAGE_SIZE - 1)) && vm_user_addr(start) && vm_user_addr(last) &&
+        vm_low_addr(start) == vm_low_addr(last) &&           /* one zone: never across the kernel's range */
+        (!vm_low_addr(start) || low_prepare(s) == 0)) {
         for (int i = 0; i < VM_MAX_REGIONS; i++) {
             if (s->regions[i].used) continue;
             vm_region_t *r = &s->regions[i];
@@ -339,6 +446,97 @@ static vm_region_t *region_find(vm_space_t *s, uint64_t virt)
 }
 
 /* Map one page to a specific physical frame. */
+/* ---- Copying a whole address space (Linux fork) ---------------------------
+ * The child gets the same regions and its own copy of every page that
+ * exists, whether in RAM or in swap. Pages never touched stay unallocated
+ * in both. The copy is eager (no copy-on-write yet): a forked child that
+ * calls exec soon after (the usual case) frees it again. */
+static int clone_page(vm_space_t *src, vm_space_t *dst, uint64_t virt)
+{
+    {   /* shared memory: the child maps the same page (MAP_SHARED survives fork) */
+        uint64_t *sp = pte_walk(src->pml4, virt, 0);
+        if (sp && (*sp & PTE_P) && (*sp & PTE_SHARED)) {
+            uint64_t *dp = pte_walk(dst->pml4, virt, 1);
+            if (!dp || pmm_ref_frame(*sp & PTE_ADDR) != 0) return -1;
+            *dp = *sp & ~PTE_A;
+            dst->resident++;
+            return 0;
+        }
+    }
+    uint64_t f = frame_alloc_zeroed();          /* may evict pages, even src's: read src after */
+    if (!f) return -1;
+    uint64_t pte_bits = 0;
+    uint64_t irq;
+    __asm__ volatile ("pushfq; pop %0; cli" : "=r"(irq) :: "memory");
+    uint64_t *sp = pte_walk(src->pml4, virt, 0);
+    uint64_t e = sp ? *sp : 0;
+    if (e & PTE_P) {
+        memcpy((void *)f, (const void *)(e & PTE_ADDR), PAGE_SIZE);
+        pte_bits = (e & (PTE_W | PTE_U | PTE_NX)) | PTE_P;
+    } else if (e & PTE_SWAPPED) {
+        swap_load((uint32_t)((e & PTE_ADDR) >> 12), (uint8_t *)f);
+        vm_region_t *r = region_find(src, virt);
+        pte_bits = r ? pte_flags(r->flags) : (PTE_P | PTE_W | PTE_U | (g_nx_enabled ? PTE_NX : 0));
+    }
+    if (irq & 0x200) __asm__ volatile ("sti");
+    if (!pte_bits) { pmm_free_frame(f); return 0; }     /* it went away meanwhile (munmap) */
+
+    uint64_t *dp = pte_walk(dst->pml4, virt, 1);
+    if (!dp) { pmm_free_frame(f); return -1; }
+    *dp = f | pte_bits;
+    dst->resident++;
+    return 0;
+}
+
+static int clone_pt(vm_space_t *src, vm_space_t *dst, uint64_t pt_phys, uint64_t base)
+{
+    const uint64_t *pt = (const uint64_t *)pt_phys;
+    for (int l = 0; l < 512; l++)
+        if ((pt[l] & (PTE_P | PTE_SWAPPED)) && clone_page(src, dst, base + ((uint64_t)l << 12)) != 0)
+            return -1;
+    return 0;
+}
+
+int vm_space_clone(int src_id, uint32_t owner_pid)
+{
+    vm_space_t *src = space_get(src_id);
+    if (!src) return -1;
+    int id = vm_space_create(owner_pid);
+    if (id < 0) return -1;
+    vm_space_t *d = &g_spaces[id];
+    memcpy(d->regions, src->regions, sizeof(d->regions));
+    int bad = src->low_pd && low_prepare(d) != 0;
+
+    /* the private area: PML4 entries 1..255 (entry 0 is the shared identity map) */
+    const uint64_t *top = (const uint64_t *)src->pml4;
+    for (int i = 1; i < 256 && !bad; i++) {
+        if (!(top[i] & PTE_P)) continue;
+        const uint64_t *pdpt = (const uint64_t *)(top[i] & PTE_ADDR);
+        for (int j = 0; j < 512 && !bad; j++) {
+            if (!(pdpt[j] & PTE_P) || (pdpt[j] & 0x80)) continue;
+            const uint64_t *pd = (const uint64_t *)(pdpt[j] & PTE_ADDR);
+            for (int k = 0; k < 512 && !bad; k++) {
+                if (!(pd[k] & PTE_P) || (pd[k] & 0x80)) continue;
+                uint64_t base = ((uint64_t)i << 39) | ((uint64_t)j << 30) | ((uint64_t)k << 21);
+                bad = clone_pt(src, d, pd[k] & PTE_ADDR, base) != 0;
+            }
+        }
+    }
+    /* the low window of a fixed-address program: its own page directory */
+    if (src->low_pd && !bad) {
+        const uint64_t *pd = (const uint64_t *)src->low_pd;
+        for (uint64_t v = VM_LOW_USER_START; v < VM_LOW_USER_END && !bad; v += 0x200000) {
+            uint64_t e = pd[(v >> 21) & 511];
+            if ((e & PTE_P) && !(e & 0x80)) bad = clone_pt(src, d, e & PTE_ADDR, v) != 0;
+        }
+    }
+    if (bad) {
+        vm_space_destroy(id);
+        return -1;
+    }
+    return id;
+}
+
 int vm_map_page(int id, uint64_t virt, uint64_t phys, uint32_t flags)
 {
     uint64_t irq = vm_irq_save();
@@ -355,6 +553,27 @@ int vm_map_page(int id, uint64_t virt, uint64_t phys, uint32_t flags)
         }
     }
     vm_irq_restore(irq);
+    return rc;
+}
+
+/* Maps a page of shared memory (it gains an owner: pmm_ref_frame). */
+int vm_map_shared_page(int id, uint64_t virt, uint64_t phys, uint32_t flags)
+{
+    if (pmm_ref_frame(phys) != 0) return -1;
+    uint64_t irq = vm_irq_save();
+    vm_space_t *s = space_get(id);
+    int rc = -1;
+    if (s && vm_user_addr(virt)) {
+        uint64_t *pte = pte_walk(s->pml4, virt & ~(PAGE_SIZE - 1), 1);
+        if (pte && !(*pte & (PTE_P | PTE_SWAPPED))) {
+            *pte = (phys & PTE_ADDR) | pte_flags(flags) | PTE_SHARED;
+            s->resident++;
+            flush_if_current(s, virt);
+            rc = 0;
+        }
+    }
+    vm_irq_restore(irq);
+    if (rc) pmm_free_frame(phys);       /* undo the reference */
     return rc;
 }
 
@@ -428,6 +647,35 @@ int vm_region_unmap(int id, uint64_t virt, uint32_t pages)
     return 0;
 }
 
+/* Throws away the contents of [virt, virt+pages) but keeps the region:
+ * the next touch gets a fresh zeroed page, as Linux gives after brk
+ * shrinks and grows again, or after madvise(MADV_DONTNEED). glibc's
+ * calloc relies on that memory being zero. */
+int vm_discard(int id, uint64_t virt, uint32_t pages)
+{
+    uint64_t irq = vm_irq_save();
+    vm_space_t *s = space_get(id);
+    if (!s || (virt & (PAGE_SIZE - 1))) { vm_irq_restore(irq); return -1; }
+    uint64_t end = virt + (uint64_t)pages * PAGE_SIZE;
+    for (uint64_t v = virt; v < end; v += PAGE_SIZE) {
+        if (!vm_user_addr(v)) continue;
+        uint64_t *pte = pte_walk(s->pml4, v, 0);
+        if (!pte || (*pte & PTE_SHARED)) continue;          /* shared memory keeps its contents, as on Linux */
+        if (*pte & PTE_P) {
+            pmm_free_frame(*pte & PTE_ADDR);
+            if (s->resident) s->resident--;
+            flush_if_current(s, v);
+        } else if (*pte & PTE_SWAPPED) {
+            swap_free((uint32_t)((*pte & PTE_ADDR) >> 12));
+            if (s->swapped) s->swapped--;
+            if (g_stats.swapped_pages) g_stats.swapped_pages--;
+        } else continue;
+        *pte = 0;
+    }
+    vm_irq_restore(irq);
+    return 0;
+}
+
 /* Sets the protection of [virt, virt+pages), splitting regions as needed;
  * pages not mapped by any region are left alone. */
 int vm_region_protect(int id, uint64_t virt, uint32_t pages, uint32_t flags)
@@ -447,7 +695,7 @@ int vm_region_protect(int id, uint64_t virt, uint32_t pages, uint32_t flags)
         if (!region_find(s, v)) continue;
         uint64_t *pte = pte_walk(s->pml4, v, 0);
         if (pte && (*pte & PTE_P)) {
-            *pte = (*pte & PTE_ADDR) | pte_flags(flags) | (*pte & PTE_A);
+            *pte = (*pte & PTE_ADDR) | pte_flags(flags) | (*pte & (PTE_A | PTE_SHARED));
             flush_if_current(s, v);
         }
     }
@@ -485,7 +733,7 @@ int vm_protect(int id, uint64_t virt, uint32_t pages, uint32_t flags)
             uint64_t v = (virt & ~(PAGE_SIZE - 1)) + (uint64_t)i * PAGE_SIZE;
             uint64_t *pte = pte_walk(s->pml4, v, 0);
             if (pte && (*pte & PTE_P)) {
-                *pte = (*pte & PTE_ADDR) | pte_flags(flags) | (*pte & PTE_A);
+                *pte = (*pte & PTE_ADDR) | pte_flags(flags) | (*pte & (PTE_A | PTE_SHARED));
                 flush_if_current(s, v);
             }
         }
@@ -614,7 +862,7 @@ static int vm_reclaim_locked(int id, int max_pages, int force)
             for (uint32_t p = 0; p < r->pages && evicted < max_pages; p++) {
                 uint64_t virt = r->start + (uint64_t)p * PAGE_SIZE;
                 uint64_t *pte = pte_walk(s->pml4, virt, 0);
-                if (!pte || !(*pte & PTE_P)) continue;
+                if (!pte || !(*pte & PTE_P) || (*pte & PTE_SHARED)) continue;   /* shared: other processes see it */
 
                 if ((*pte & PTE_A) && !force) {
                     *pte &= ~PTE_A;
@@ -693,6 +941,25 @@ int vm_handle_fault(int id, uint64_t addr, uint64_t error_code)
 /* 1 if [addr, addr+len) lies entirely inside user-accessible regions of the
  * address space (and, for a write, writable ones). Used to check every
  * pointer a program hands to a system call. */
+/* A space's regions, lowest address first (for /proc/self/maps). Returns how many. */
+int vm_region_list(int id, vm_region_info_t *out, int max)
+{
+    uint64_t irq = vm_irq_save();
+    vm_space_t *s = space_get(id);
+    int n = 0;
+    for (int i = 0; s && i < VM_MAX_REGIONS && n < max; i++) {
+        vm_region_t *r = &s->regions[i];
+        if (!r->used) continue;
+        vm_region_info_t v = { r->start, (uint64_t)r->pages * PAGE_SIZE, r->flags, "" };
+        memcpy(v.name, r->name, sizeof(v.name));
+        int k = n++;
+        while (k > 0 && out[k - 1].start > v.start) { out[k] = out[k - 1]; k--; }   /* insertion: kept in order */
+        out[k] = v;
+    }
+    vm_irq_restore(irq);
+    return n;
+}
+
 int vm_user_range_ok(int id, uint64_t addr, uint64_t len, int write)
 {
     uint64_t irq = vm_irq_save();

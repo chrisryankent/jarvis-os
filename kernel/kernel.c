@@ -56,7 +56,7 @@ static char g_boot_cmdline[256];
 static int  g_boot_mode = KBOOT_NORMAL;
 static int  g_boot_uefi;
 static int  g_boot_captured;
-static struct { uint32_t start, end; } g_boot_payload[2];
+static struct { uint32_t start, end; } g_boot_payload[3];
 
 int kernel_boot_option(const char *key, char *out, size_t n)
 {
@@ -91,7 +91,7 @@ static void boot_params_capture(void)
     g_boot_cmdline[i] = 0;
     g_boot_uefi = (*(volatile uint32_t *)0x7B10 & 1) != 0;
     volatile uint32_t *range = (volatile uint32_t *)0x7B14;
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < 3; k++) {
         g_boot_payload[k].start = range[k * 2];
         g_boot_payload[k].end = range[k * 2 + 1];
     }
@@ -110,11 +110,12 @@ int kernel_safe_mode(void)           { return kernel_boot_mode() == KBOOT_SAFE; 
 int kernel_tty_mode(void)            { return kernel_boot_mode() == KBOOT_TTY; }
 int kernel_booted_uefi(void)         { boot_params_capture(); return g_boot_uefi; }
 
-/* which: 1 = kernel image, 2 = boot bundle (tar: boot loaders, menu, theme) */
+/* which: 1 = kernel image, 2 = boot bundle (tar: boot loaders, menu, theme),
+ * 3 = the built-in software layers (kernel/layers.c) */
 int kernel_installer_payload(int which, const void **data, size_t *size)
 {
     boot_params_capture();
-    if (!data || !size || (which != 1 && which != 2)) return -1;
+    if (!data || !size || which < 1 || which > 3) return -1;
     uint32_t start = g_boot_payload[which - 1].start, end = g_boot_payload[which - 1].end;
     if (!start || end <= start) return -1;
     *data = (const void *)(uintptr_t)start;
@@ -199,6 +200,13 @@ void jarvis_kernel_main(void)
     usb_start_hotplug();           /* notice drives plugged in / removed later */
     usermode_install_programs();   /* bundled user programs -> /kryzen/bin */
     linux_install_root();          /* /kryzen/linux: the Linux programs' root */
+    /* The built-in Linux, Windows and Tor Browser software. Not in the live
+     * installer session: there is no data volume yet, so its file system is
+     * in RAM and the 150 MB Tor Browser archive does not fit. The installer
+     * puts the archive on the EFI System Partition, and the installed system
+     * unpacks it at its first boot, with the screen to itself. */
+    if (!kernel_installer_boot_mode())
+        layers_boot();
     pkg_place_samples();           /* sample .jpk packages -> Downloads */
     accounts_init();               /* the owner's account and settings (from disk) */
     desktop_apply_settings();      /* theme, clock, mouse, network ... */
@@ -219,12 +227,11 @@ void jarvis_kernel_main(void)
     first_boot_setup();
 
     terminal_puts("[JARVIS] Boot complete. Running desktop loop.\n");
-    terminal_puts("[JARVIS] Foreground runtime active until preemptive IDT scheduling is complete.\n");
 
     /* The assistant loads now and stays quiet: it greets whoever signs in
      * (kernel_session_started). Safe Mode runs without the AI services. */
     if (!kernel_safe_mode()) ai_brain_start();
-    else terminal_puts("[AI] Safe Mode: assistant not started\n");
+    else terminal_puts("[AI] Safe Mode: the AI was not started\n");
     kernel_desktop_loop();
 }
 
@@ -287,7 +294,7 @@ static void memory_init(void)
     /* GRUB modules remain live until the installer has copied the boot
      * payloads. Keep those physical pages out of the allocator in the live
      * environment, where they are needed by the install wizard. */
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         uint32_t start = g_boot_payload[i].start, end = g_boot_payload[i].end;
         if (start && end > start) {
             pmm_reserve_range(start, (uint64_t)end - start);
@@ -399,7 +406,11 @@ static void ipc_dispatch(ipc_message_t *msg)
             ui_shell_voice_attempt((const char *)msg->payload);
             break;
         }
-        if (!setting_get_int("voice_input", 1)) {        /* Settings: JARVIS does not listen */
+        if (!assistant_enabled()) {                       /* the OS runs on its own */
+            terminal_printf("[VOICE] Ignored: the AI is switched off (%s)\n", ai_settings_where());
+            break;
+        }
+        if (msg->sender_pid != IPC_SENDER_KEYBOARD && !assistant_listening()) {
             terminal_puts("[VOICE] Ignored: voice commands are switched off in Settings\n");
             break;
         }
@@ -411,6 +422,9 @@ static void ipc_dispatch(ipc_message_t *msg)
         {
             int r = kernel_try_voice_command((const char *)msg->payload);
             if (r == 2) { ui_shell_set_status("READY"); break; }   /* done, and already answered */
+            /* The online model, when it is on and reachable, runs the PC;
+             * otherwise the built-in model on the host, or the built-in replies. */
+            if (!r && ai_online_ask((const char *)msg->payload) == 0) break;
             if (r || !ai_host_online())
                 ai_core_infer((const char *)msg->payload, msg->payload_len);
             else
@@ -459,7 +473,8 @@ static void device_init(void)
     terminal_puts("[DEV] PCI enumeration...\n");
     pci_enumerate();          /* fills g_kstate.pci_devices[]        */
 
-    ahci_init();              /* NVMe/SATA — disk R/W for model files */
+    ahci_init();              /* SATA disks                            */
+    nvme_init();              /* NVMe SSDs (most PCs since ~2018)      */
     usb_init();               /* USB HID (keyboard, mouse)            */
     input_init();             /* PS/2 mouse cursor path for QEMU       */
     nic_init();               /* network stack (TCP/IP)               */
@@ -478,6 +493,11 @@ static void first_boot_setup(void)
     if (kernel_installer_boot_mode()) {
         terminal_puts("[INSTALL] Live installer mode: persistent storage is not mounted yet\n");
         ui_shell_show_installer_wizard();
+    } else if (ui_shell_show_first_setup()) {
+        /* First boot of an installed system: the built-in Linux, Windows and
+         * Tor Browser software is going in. That gets the screen until it is
+         * done, then the shell moves on to setup or sign-in by itself. */
+        terminal_puts("[JARVIS] First boot: installing the built-in software\n");
     } else if (!account_exists()) {
         terminal_puts("[JARVIS] First run: account setup\n");
         ui_shell_show_setup_wizard();
@@ -497,9 +517,10 @@ void kernel_session_started(void)
 {
     desktop_send_host_prefs();
     if (kernel_safe_mode()) return;
-    if (!setting_get_int("voice_input", 1)) {
+    if (!assistant_listening()) {
         ui_shell_set_status("READY");
-        terminal_puts("[AI] Session started: assistant is switched off for this user\n");
+        terminal_puts(assistant_enabled() ? "[AI] Session started: voice commands are off for this user\n"
+                                          : "[AI] Session started: the AI is switched off for this user\n");
         return;
     }
     ai_brain_greet_user();
@@ -640,13 +661,93 @@ static int kernel_try_app_command(const char *cmd_in)
     return 2;
 }
 
+/* A whole word (or words) of the normalised command: "no" in "no thanks",
+ * not in "notepad". */
+static int kernel_voice_word(const char *text, const char *w)
+{
+    size_t l = strlen(w);
+    for (const char *p = strstr(text, w); p; p = strstr(p + 1, w))
+        if ((p == text || p[-1] == ' ') && (p[l] == ' ' || p[l] == 0)) return 1;
+    return 0;
+}
+
+static void kernel_say(const char *said)
+{
+    terminal_printf("[VOICE] Instant command: %s\n", said);
+    ui_shell_display(said);
+    tts_speak(said, strlen(said));
+}
+
+/* "Shut down", "restart", "lock". Shutting down and restarting ask first and
+ * need a "yes" within 20 seconds, so a misheard phrase (or a line from a TV)
+ * cannot turn the computer off. Open apps are closed as their X button would:
+ * one with unsaved work stops it and asks Save / Don't save. Returns 2 when
+ * handled (and answered). */
+static int kernel_try_power_command(const char *cmd)
+{
+    static int pending;                     /* 1 = shut down, 2 = restart */
+    static uint64_t pending_until;
+
+    if (pending) {
+        int what = pending;
+        int live = g_kstate.uptime_ticks < pending_until;
+        pending = 0;
+        if (live && (kernel_voice_word(cmd, "yes") || kernel_voice_word(cmd, "yeah") || kernel_voice_word(cmd, "yep") ||
+                     kernel_voice_word(cmd, "confirm") || kernel_voice_word(cmd, "do it") || kernel_voice_word(cmd, "go ahead") ||
+                     kernel_voice_word(cmd, "sure"))) {
+            if (!desktop_close_windows_for_power(what == 1 ? "shut down" : "restart")) return 2;
+            kernel_say(what == 1 ? "Shutting down. Goodbye." : "Restarting.");
+            for (int i = 0; i < 150; i++) kthread_sleep(1);   /* let the words reach the speaker */
+            if (what == 1) desktop_system_shutdown(); else desktop_system_restart();
+            return 2;
+        }
+        if (live && (kernel_voice_word(cmd, "no") || kernel_voice_word(cmd, "cancel") || kernel_voice_word(cmd, "don t") ||
+                     kernel_voice_word(cmd, "stop") || kernel_voice_word(cmd, "never mind"))) {
+            kernel_say(what == 1 ? "Okay, I will not shut down." : "Okay, I will not restart.");
+            return 2;
+        }
+        /* anything else: the question is dropped and this is a new request */
+    }
+
+    int off = kernel_voice_has(cmd, "shut down") || kernel_voice_word(cmd, "shutdown") ||
+              kernel_voice_has(cmd, "power off") || kernel_voice_has(cmd, "turn off the computer") ||
+              kernel_voice_has(cmd, "turn off computer") || kernel_voice_has(cmd, "switch off the computer");
+    int again = !strcmp(cmd, "restart") || !strcmp(cmd, "reboot") || !strcmp(cmd, "jarvis restart") ||
+                kernel_voice_has(cmd, "restart the computer") || kernel_voice_has(cmd, "restart computer") ||
+                kernel_voice_has(cmd, "reboot the computer") || kernel_voice_has(cmd, "restart the system");
+    if (off || again) {
+        pending = off ? 1 : 2;
+        pending_until = g_kstate.uptime_ticks + 2000;      /* 20 s */
+        kernel_say(off ? "Shut down the computer? Say yes to confirm." : "Restart the computer? Say yes to confirm.");
+        return 2;
+    }
+    if (!strcmp(cmd, "lock") || !strcmp(cmd, "jarvis lock") || kernel_voice_has(cmd, "lock the screen") ||
+        kernel_voice_has(cmd, "lock screen") || kernel_voice_has(cmd, "lock the computer") || kernel_voice_has(cmd, "lock computer")) {
+        kernel_say("Locked.");
+        desktop_lock();
+        return 2;
+    }
+    return 0;
+}
+
 static int kernel_try_voice_command(const char *text)
 {
     char cmd[192];
 
     kernel_normalize_voice_text(text, cmd, sizeof(cmd));
+    {   /* "Friday, open notepad": the assistant's own name is not part of the command */
+        char name[48];
+        kernel_normalize_voice_text(assistant_name(), name, sizeof(name));
+        size_t nl = strlen(name);
+        if (nl && !strncmp(cmd, name, nl) && (cmd[nl] == ' ' || cmd[nl] == 0))
+            memmove(cmd, cmd + nl + (cmd[nl] == ' '), strlen(cmd + nl + (cmd[nl] == ' ')) + 1);
+    }
     if (cmd[0] == '\0')
         return 0;
+    {
+        int r = kernel_try_power_command(cmd);
+        if (r) return r;
+    }
     {
         int r = kernel_try_app_command(cmd);
         if (r) return r;
@@ -801,7 +902,7 @@ static void kernel_handle_command(const char *cmd)
     char buf[512];
 
     if (strcmp(cmd, "help") == 0) {
-        ui_shell_display("Commands: help, apps, cursor, click, status, devices, files, terminal, network, camera, settings, security, models, shutdown.");
+        ui_shell_display("Commands: help, apps, cursor, click, status, devices, files, terminal, network, camera, settings, security, models, ai-test, shutdown.");
     } else if (strcmp(cmd, "apps") == 0 || strcmp(cmd, "desktop") == 0) {
         ui_shell_display("Apps: Files, Terminal, Web, Guard, Models, Voice, Settings, Network, Camera.");
     } else if (strcmp(cmd, "cursor") == 0) {
@@ -834,6 +935,80 @@ static void kernel_handle_command(const char *cmd)
             ui_shell_display("Voice test: speech service is listening for microphone PCM; serial text is debug only.");
         else
             ui_shell_display("Voice test: microphone capture is not wired yet; serial text is debug only.");
+    } else if (strcmp(cmd, "usb-test") == 0) {
+        void usb_debug(void);
+        usb_debug();
+    } else if (strcmp(cmd, "ai-test") == 0) {
+        /* Memory and the action record, end to end, with no model and no
+         * GUI: the same calls the AI's remember/forget/recall tools make. */
+        static char out[4096];
+        char err[96];
+        int was = ai_memory_enabled();
+        setting_set_int("ai_memory", 1);
+        terminal_printf("[AITEST] memory starts with %d line(s)\n", ai_memory_count());
+        terminal_printf("[AITEST] add 1: %s\n",
+            ai_memory_add("prefers Times New Roman at 12 point", err, sizeof(err)) == 0 ? "ok" : err);
+        terminal_printf("[AITEST] add 2: %s\n",
+            ai_memory_add("the university folder is Documents/university", err, sizeof(err)) == 0 ? "ok" : err);
+        terminal_printf("[AITEST] duplicate refused: %s\n",
+            ai_memory_add("prefers Times New Roman at 12 point", err, sizeof(err)) != 0 ? err : "NO - it was accepted");
+        terminal_printf("[AITEST] a newline cannot forge a line: %s\n",
+            ai_memory_add("harmless\nsecond line injected", err, sizeof(err)) == 0 ? "stored as one line" : err);
+        ai_memory_list(out, sizeof(out));
+        terminal_printf("[AITEST] %d line(s):\n%s", ai_memory_count(), out);
+        ai_memory_prompt(out, sizeof(out));
+        terminal_printf("[AITEST] prompt block is %u bytes\n", (unsigned)strlen(out));
+        terminal_printf("[AITEST] forget line 1: %s\n",
+            ai_memory_forget(1, err, sizeof(err)) == 0 ? "ok" : err);
+        terminal_printf("[AITEST] forget line 99: %s\n",
+            ai_memory_forget(99, err, sizeof(err)) != 0 ? err : "NO - it was accepted");
+        terminal_printf("[AITEST] %d line(s) left; survives a reload: ", ai_memory_count());
+        ai_memory_reload();
+        terminal_printf("%d\n", ai_memory_count());
+        terminal_printf("[AITEST] clear: %s, now %d\n",
+            ai_memory_forget(0, err, sizeof(err)) == 0 ? "ok" : err, ai_memory_count());
+        setting_set_int("ai_memory", 0);
+        terminal_printf("[AITEST] with memory off, add: %s\n",
+            ai_memory_add("should not be kept", err, sizeof(err)) != 0 ? err : "NO - it was accepted");
+        ai_memory_prompt(out, sizeof(out));
+        terminal_printf("[AITEST] with memory off, prompt block is %u bytes (0 expected)\n", (unsigned)strlen(out));
+        setting_set_int("ai_memory", was);
+
+        ai_history_record("open_app", "Notepad", AI_ACT_DONE);
+        ai_history_record("write_file", "Documents/letter.txt", AI_ACT_DONE);
+        ai_history_record("delete", "move Documents/old.txt to the Recycle Bin", AI_ACT_ASKED);
+        ai_history_record("delete", "move Documents/old.txt to the Recycle Bin", AI_ACT_DENIED);
+        ai_history_record("read_file", "the protected system folder", AI_ACT_BLOCKED);
+        ai_history_record("terminal", "apt install nonexistent-package", AI_ACT_FAILED);
+        ai_history_list(out, sizeof(out), 10);
+        terminal_printf("[AITEST] action record:\n%s", out);
+        {
+            int d = 0, f = 0, r = 0;
+            ai_history_counts(&d, &f, &r);
+            terminal_printf("[AITEST] counts: %d done, %d failed, %d refused\n", d, f, r);
+        }
+        terminal_puts("[AITEST] done\n");
+    } else if (strcmp(cmd, "online-test") == 0) {
+        void ai_online_selftest(void);
+        ai_online_selftest();
+    } else if (strcmp(cmd, "mic-test") == 0) {
+        /* one second from the microphone: how much arrived, and how loud */
+        static int16_t buf[1600];
+        size_t total = 0;
+        int peak = 0;
+        uint64_t until = g_kstate.uptime_ticks + 100;
+        audio_flush_input();
+        while (g_kstate.uptime_ticks < until) {
+            size_t got = audio_read_frames(buf, 1600);
+            for (size_t i = 0; i < got; i++) { int v = buf[i] < 0 ? -buf[i] : buf[i]; if (v > peak) peak = v; }
+            total += got;
+            audio_playback_poll();
+            cpu_relax();
+        }
+        terminal_printf("[AUDIO] Mic test: %u samples in 1 s (16000 expected), peak %d\n", (unsigned)total, peak);
+    } else if (strcmp(cmd, "speaker-test long") == 0) {
+        int audio_tone_test(int seconds);
+        terminal_printf("[AUDIO] Long tone test: %s\n", audio_tone_test(6) == 0 ? "6 s queued" : "no streaming output");
     } else if (strcmp(cmd, "speaker-test") == 0) {
         if (audio_self_test() == 0)
             ui_shell_display("Speaker test: tone queued to playback ring.");
@@ -903,18 +1078,18 @@ static void kernel_handle_command(const char *cmd)
     } else if (strcmp(cmd, "terminal") == 0 || strcmp(cmd, "term") == 0) {
         desktop_system_open_app("Terminal");
     } else if (strcmp(cmd, "network") == 0 || strcmp(cmd, "net") == 0) {
-        ui_shell_display(g_kstate.network_ready ? "Network app: e1000 online; DHCP/TCP stack is staged." : "Network app: adapter not ready.");
+        ui_shell_display(g_kstate.network_ready ? "Network: Ethernet adapter online." : "Network app: adapter not ready.");
     } else if (strcmp(cmd, "camera") == 0) {
         ui_shell_display(g_kstate.camera_ready ? "Camera app: camera ready." : "Camera app: UVC camera driver is not implemented yet.");
     } else if (strcmp(cmd, "voice") == 0) {
         ui_shell_display("Voice app: host bridge, wake word, microphone level, and TTS controls.");
     } else if (strcmp(cmd, "web") == 0 || strcmp(cmd, "browser") == 0) {
-        desktop_system_open_app("Browser");
+        desktop_system_open_app("Tor Browser");
     } else if (strcmp(cmd, "settings") == 0) {
         desktop_system_open_app("Settings");
     } else if (strcmp(cmd, "security") == 0) {
         ui_shell_set_security("SAFE", 0);
-        ui_shell_display("Security center: audit, network monitor, disk encryption hooks active.");
+        ui_shell_display("Security center: system call audit and network monitor active. Disk encryption is not available yet.");
     } else if (strcmp(cmd, "clear") == 0) {
         desktop_system_close_all();
         ui_shell_display("Desktop cleared.");
@@ -950,7 +1125,22 @@ static void kernel_deliver_voice_text(const char *text)
         terminal_printf("[VOICE] Host bridge transcript: %s\n", (const char *)msg.payload);
     else
         terminal_puts("[VOICE] Host bridge transcript (hidden: signed out)\n");
-    ui_shell_set_status("LISTENED");
+    if (assistant_mic_wanted()) ui_shell_set_status("LISTENED");
+}
+
+/* Tells the voice bridge whether the sign-in screen is up: there, speech is
+ * a passphrase (no wake word, nothing dropped as unsure); on the desktop,
+ * the bridge waits for "Jarvis" so other talk in the room is left alone. */
+static int g_sent_locked = -1;
+
+static void kernel_sync_lock_state(void)
+{
+    if (!host_voice_bridge_active) return;
+    int locked = !ui_shell_is_desktop();
+    if (locked == g_sent_locked) return;
+    g_sent_locked = locked;
+    desktop_send_host_prefs();          /* whose settings apply changes with the screen */
+    ai_host_pref(locked ? "locked=1" : "locked=0");
 }
 
 static void kernel_handle_voice_serial_line(const char *line)
@@ -968,6 +1158,7 @@ static void kernel_handle_voice_serial_line(const char *line)
         if (host_voice_bridge_active)
             return;
         host_voice_bridge_active = 1;
+        g_sent_locked = -1;
         terminal_puts("[VOICE] Host voice bridge connected; COM2 transcripts enabled\n");
         ui_shell_display("Host voice bridge connected.");
         ui_shell_voice_prompt();            /* signed out: ask for the passphrase now */
@@ -1067,11 +1258,14 @@ static void kernel_desktop_loop(void)
         input_poll();
         input_process_queue();
         kernel_service_voice_serial();
+        kernel_sync_lock_state();
         speech_service_stt_once();
         kernel_service_ipc();
         speech_service_tts_once();
+        ai_online_poll();                   /* online model: replies, tool calls, voice */
 
         /* Draws only when something changed (see desktop_system_render). */
+        ui_shell_first_setup_poll();        /* first boot: the setup screen ticks */
         desktop_system_render();
 
         /*
@@ -1131,10 +1325,6 @@ static void ai_core_init(void)
 static void speech_daemon_init(void)
 {
     terminal_puts("[SPEECH] Initialising speech pipeline...\n");
-
-    /* Ring buffer for raw PCM (16-bit, 16 kHz mono — Whisper native) */
-    g_kstate.audio_in_buf  = kmalloc(AUDIO_RING_SIZE);
-    g_kstate.audio_out_buf = kmalloc(AUDIO_RING_SIZE);
 
     /* Thread: mic capture → VAD → STT */
     proc_spawn("speech_stt", speech_stt_thread, PRIO_REALTIME, PROC_FLAG_SERVICE);

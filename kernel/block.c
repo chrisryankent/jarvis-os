@@ -44,12 +44,21 @@ int block_register(const char *name, const char *model, uint64_t sectors,
     strncpy(b->info.name, name, sizeof(b->info.name) - 1);
     strncpy(b->info.model, model ? model : "", sizeof(b->info.model) - 1);
     b->info.sectors = sectors;
+    b->info.native_sector = 512;
     b->read = read; b->write = write; b->flush = flush; b->ctx = ctx;
     g_storage_generation++;
     return idx;
 }
 
 int block_count(void) { return g_block_count; }
+
+/* The layer always counts 512-byte sectors; a drive formatted with 4096-byte
+ * sectors (4Kn) is converted by its driver. Partition tables on such a drive
+ * must use its own sector size, so the installer checks this. */
+void block_set_native_sector(int dev, uint32_t bytes)
+{
+    if (dev >= 0 && dev < g_block_count) g_block[dev].info.native_sector = bytes;
+}
 
 /* Bumped whenever a disk or drive appears or disappears; the file manager
  * and device manager watch it to refresh themselves. */

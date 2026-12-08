@@ -133,8 +133,10 @@ int installer_media_check(int *kernel_ok, int *uefi_ok, int *bios_ok)
 }
 
 /* ---- Files on the EFI System Partition ------------------------------------- */
-static int installer_verify_file(const char *path, const void *source,
-                                 size_t size, char *err, size_t n)
+/* pct_to > pct_from reports progress while reading a large file back. */
+static int installer_verify_range(const char *path, const void *source, size_t size,
+                                  const char *what, int pct_from, int pct_to,
+                                  char *err, size_t n)
 {
     const uint8_t *src = (const uint8_t *)source;
     size_t offset = 0;
@@ -153,8 +155,21 @@ static int installer_verify_file(const char *path, const void *source,
             return -1;
         }
         offset += want;
+        if (pct_to > pct_from && size) {
+            char line[96];
+            snprintf(line, sizeof(line), "Checking %s: %u of %u MB",
+                     what, (unsigned)(offset >> 20), (unsigned)(size >> 20));
+            installer_progress(INSTALLER_PHASE_VERIFY,
+                               pct_from + (int)((uint64_t)(pct_to - pct_from) * offset / size), line);
+        }
     }
     return 0;
+}
+
+static int installer_verify_file(const char *path, const void *source,
+                                 size_t size, char *err, size_t n)
+{
+    return installer_verify_range(path, source, size, "", 0, 0, err, n);
 }
 
 /* Creates every folder on the way to a file. */
@@ -189,6 +204,34 @@ static int installer_put_file(const char *mount, const char *path, const void *d
         return -1;
     }
     return installer_verify_file(path, data, size, err, n);
+}
+
+/* The built-in software archive is hundreds of megabytes. Writing it in one
+ * call leaves the progress bar still for minutes, so it goes out in pieces
+ * and each piece moves the bar. */
+static int installer_put_large(const char *mount, const char *path, const void *data,
+                               size_t size, const char *what, int pct_from, int pct_to,
+                               char *err, size_t n)
+{
+    enum { PUT_CHUNK = 4u << 20 };
+    if (installer_make_parents(mount, path) != 0) {
+        snprintf(err, n, "could not create the folder for %s", what);
+        return -1;
+    }
+    const uint8_t *p = (const uint8_t *)data;
+    int half = pct_from + (pct_to - pct_from) / 2;
+    for (size_t done = 0; done < size;) {
+        size_t k = size - done < PUT_CHUNK ? size - done : PUT_CHUNK;
+        int rc = done ? fatfs_append(path, p + done, k) : fatfs_write_file(path, p, k);
+        if (rc != 0) { snprintf(err, n, "could not write %s", what); return -1; }
+        done += k;
+        char line[96];
+        snprintf(line, sizeof(line), "Copying %s: %u of %u MB",
+                 what, (unsigned)(done >> 20), (unsigned)(size >> 20));
+        installer_progress(INSTALLER_PHASE_KERNEL,
+                           pct_from + (int)((uint64_t)(half - pct_from) * done / size), line);
+    }
+    return installer_verify_range(path, data, size, what, half, pct_to, err, n);
 }
 
 /* Reusing somebody else's EFI System Partition: it must be FAT, have room,
@@ -355,6 +398,14 @@ int installer_install_disk(int dev, int manual, uint64_t gap_start,
         goto fail;
     }
     installer_media_check(&kernel_ok, &uefi_ok, &bios_ok);
+    if (block_get_info(dev, &info) == 0 && info.native_sector > 512) {
+        /* GPT and the boot loaders would be laid out for 512-byte sectors;
+         * firmware reads a 4Kn drive in 4096-byte sectors and would not find
+         * them, so the system would install fine and then never start. */
+        snprintf(err, n, "%s uses %u-byte sectors, which the installer does not support yet. "
+                 "Most SSDs can be switched to 512-byte sectors with their maker's tool", info.name, info.native_sector);
+        goto fail;
+    }
     if (block_get_info(dev, &info) != 0 || !kernel_ok || !uefi_ok ||
         kernel_installer_payload(1, &kernel_image, &kernel_size) != 0 ||
         bundle_find("efi/BOOTX64.EFI", &efi_image, &efi_size) != 0) {
@@ -417,6 +468,24 @@ int installer_install_disk(int dev, int manual, uint64_t gap_start,
     snprintf(path, sizeof(path), "%s/EFI/Kryzen/boot/kernel.elf", mount);
     if (installer_put_file(mount, path, kernel_image, kernel_size, "the Kryzen kernel", err, n) != 0)
         goto fail;
+
+    /* The Linux, Windows and Tor Browser software built into this media
+     * (kernel/layers.c). It goes next to the kernel on the EFI System
+     * Partition, where the installed system finds it at its first boot and
+     * installs it with no download. A small build carries none: the
+     * installed system then fetches what it needs itself. */
+    {
+        const void *layers = NULL;
+        size_t layers_size = 0;
+        if (kernel_installer_payload(3, &layers, &layers_size) == 0 && layers_size > 1024) {
+            installer_progress(INSTALLER_PHASE_KERNEL, 44,
+                               "Installing the built-in Linux, Windows and Tor Browser software");
+            snprintf(path, sizeof(path), "%s/EFI/Kryzen/layers.tar", mount);
+            if (installer_put_large(mount, path, layers, layers_size,
+                                    "the built-in software", 44, 58, err, n) != 0)
+                goto fail;
+        }
+    }
 
     /* boot menu, theme, fonts, marker */
     size_t pos = 0;

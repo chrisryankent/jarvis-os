@@ -1,12 +1,21 @@
 /*
  * =============================================================================
- * Kryzen OS — Terminal (apps/terminal.c)
+ * Kryzen OS — Kryzen AI Command Console (apps/terminal.c)
  * Language: C17
  *
- * The window around the shell (apps/shell.c): scrollback with a coloured
- * prompt, line editing (arrows, Home/End, Ctrl+A/E/U/K/W, Delete), Tab
- * completion, history kept across sessions, scrolling (wheel, PgUp/PgDn),
- * mouse selection with copy, and paste.
+ * Three parts, all showing live state:
+ *   Conversation stream (left)   the JARVIS transcript as chat bubbles, an
+ *                                "Ask JARVIS" box, the microphone level, and
+ *                                Allow / Deny when JARVIS asks permission
+ *   Execution pipeline (top)     every command run here or by JARVIS, with
+ *                                its host environment and how it ended
+ *   Shell (bottom)               the shell (apps/shell.c): scrollback with a
+ *                                coloured prompt, line editing (arrows,
+ *                                Home/End, Ctrl+A/E/U/K/W, Delete), Tab
+ *                                completion, history kept across sessions,
+ *                                scrolling, mouse selection, copy and paste
+ * Narrow windows drop the conversation, short ones the pipeline; the shell
+ * pane can also be expanded to fill the window.
  * =============================================================================
  */
 
@@ -19,12 +28,15 @@
 #define TERM_LINES      600
 #define TERM_COLS_MAX   200
 #define HISTORY_MAX     200
-#define TERM_BG         0x000A0E14
-#define TERM_FG         0x00DFE2EB
-#define TERM_ERR        0x00FF5F56
-#define TERM_USER       0x004CD7F6
-#define TERM_PATH       0x008083FF
-#define TERM_SEL        0x00182352
+#define TERM_BG         0x00080B16
+#define TERM_FG         0x00DFE6F5
+#define TERM_ERR        0x00FF6B6B
+#define TERM_USER       0x0046E08C
+#define TERM_PATH       0x0070C8FF
+#define TERM_SEL        0x00203A6A
+#define TERM_OK         0x0046E08C
+#define PIPE_MAX        48
+#define CHAT_INPUT_MAX  160
 #define HISTORY_FILE    "/kryzen/data/.jsh_history"
 
 int  shell_execute(const char *line);
@@ -45,17 +57,42 @@ typedef struct {
     int cur_kind;               /* kind of text being written now       */
     int scroll;                 /* lines scrolled back from the bottom  */
 
-    char input[256];
+    char input[1024];               /* long apt / pip / python -c lines */
     int input_len, cursor;
 
-    char history[HISTORY_MAX][256];
+    char history[HISTORY_MAX][1024];
     int history_count, history_pos;
-    char saved_input[256];
+    char saved_input[1024];
 
     int sel_active, sel_dragging;
     int sel_a_line, sel_a_col, sel_b_line, sel_b_col;   /* absolute line index (0 = oldest) */
     int rows_shown, top_line;   /* layout of the last frame, for mouse hits */
+
+    /* console layout of the last frame (client coordinates) */
+    int sh_x, sh_y, sh_w, sh_h;         /* shell text area */
+    int chat_x, chat_y, chat_w, chat_h; /* conversation card; chat_w 0 = hidden */
+    int in_x, in_y, in_w, in_h;         /* "Ask JARVIS" box */
+    int exp_x, exp_y;                   /* expand / restore button of the shell pane */
+    int allow_x, allow_y, deny_x;       /* permission buttons (allow_y < 0: none) */
+    int shell_full;                     /* shell pane fills the window */
+    int chat_focus;                     /* keys go to the Ask JARVIS box */
+    int chat_scroll;                    /* messages scrolled back */
+    char chat_input[CHAT_INPUT_MAX];
+    int chat_len;
+    int ai_next;                        /* the next command is typed by JARVIS */
+    int sh_x0, sh_y0;                   /* client origin of the last frame */
 } terminal_context_t;
+
+/* One command in the execution pipeline. */
+typedef struct {
+    char cmd[96];
+    int  rc;                            /* exit status */
+    uint8_t by_ai;
+    uint32_t running;                   /* PID of the program it started, 0 = finished */
+    char fault[40];
+} pipe_entry_t;
+
+static struct { pipe_entry_t e[PIPE_MAX]; int count; } g_cpipe;
 
 static terminal_context_t g_terminal;
 
@@ -131,7 +168,7 @@ static void history_push(const char *cmd, int save)
     if (g_terminal.history_count > 0 &&
         !strcmp(g_terminal.history[(g_terminal.history_count - 1) % HISTORY_MAX], cmd))
         return;
-    snprintf(g_terminal.history[g_terminal.history_count % HISTORY_MAX], 256, "%s", cmd);
+    snprintf(g_terminal.history[g_terminal.history_count % HISTORY_MAX], sizeof(g_terminal.history[0]), "%s", cmd);
     g_terminal.history_count++;
     if (save) {
         vfs_append(HISTORY_FILE, cmd, strlen(cmd));
@@ -225,19 +262,358 @@ static void draw_line(int x, int y, int abs_line, const char *s, int kind, int p
     }
 }
 
-void terminal_app_draw_callback(wm_window_t *win, uint32_t *framebuffer)
+/* The program running in the Terminal crashed: say so, instead of the
+ * prompt simply coming back. Called when drawing and when JARVIS reads. */
+void terminal_poll_crash(void)
 {
-    (void)framebuffer;
-    int x, y, w, h;
-    wm_get_client(win, &x, &y, &w, &h);
-    fb_fill_rect(x, y, w, h, TERM_BG);
+    static uint32_t watched;
+    uint32_t fgpid = user_foreground();
+    if (fgpid) { watched = fgpid; return; }
+    if (!watched) return;
+    char why[96];
+    if (proc_last_fault(watched, why, sizeof(why))) {
+        char line[140];
+        snprintf(line, sizeof(line), "\n%s\n", why);
+        g_terminal.cur_kind = LK_ERR;
+        terminal_app_write(line);
+        g_terminal.cur_kind = LK_OUT;
+    }
+    watched = 0;
+}
 
-    g_terminal.cols = (w - 24) / 8;
+/* ---- Execution pipeline ---------------------------------------------------- */
+static int word_in(const char *w, size_t wl, const char *const *list, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (strlen(list[i]) == wl && !strncmp(w, list[i], wl)) return 1;
+    return 0;
+}
+
+/* Which host environment a command line belongs to. */
+static const char *term_env(const char *cmd)
+{
+    static const char *const nt[] = {
+        "dir", "type", "copy", "xcopy", "move", "ren", "rename", "del", "erase", "md", "rd", "cls", "findstr",
+        "tasklist", "taskkill", "ipconfig", "systeminfo", "ver", "where", "reg", "regedit", "diskpart", "chkdsk",
+        "setx", "runas", "logoff", "start", "notepad", "netstat", "tracert", "nslookup",
+    };
+    static const char *const lx[] = {
+        "apt", "apt-get", "apt-cache", "dpkg", "dpkg-query", "dpkg-deb", "linux", "ls", "cat", "grep", "find",
+        "rm", "cp", "mv", "mkdir", "rmdir", "touch", "chmod", "ps", "kill", "killall", "pkill", "top", "free",
+        "df", "du", "uname", "ip", "ping", "curl", "wget", "sudo", "su", "useradd", "adduser", "userdel",
+        "deluser", "usermod", "passwd", "id", "groups", "head", "tail", "wc", "sort", "uniq", "tee", "nano",
+        "lsblk", "mount", "umount", "fsck", "lscpu", "lspci", "lsusb", "dmesg", "env", "export", "pwd", "cd",
+    };
+    while (*cmd == ' ') cmd++;
+    if (!strncmp(cmd, "sudo ", 5)) { cmd += 5; while (*cmd == ' ') cmd++; }
+    size_t l = 0;
+    while (cmd[l] && cmd[l] != ' ') l++;
+    if (word_in(cmd, l, nt, sizeof(nt) / sizeof(nt[0]))) return "Windows NT";
+    if (word_in(cmd, l, lx, sizeof(lx) / sizeof(lx[0])) || cmd[0] == '/' || cmd[0] == '.') return "Debian Linux";
+    return "Kryzen";
+}
+
+/* Records a finished (or started) command. Also used by JARVIS's run_command. */
+void terminal_pipeline_note(const char *cmd, int rc, int by_ai)
+{
+    while (*cmd == ' ') cmd++;
+    if (!*cmd) return;
+    if (!strncmp(cmd, "passwd", 6) || !strncmp(cmd, "useradd", 7) || !strncmp(cmd, "adduser", 7)) {
+        /* the line carries a password: keep only the command name */
+        static char safe[16];
+        size_t l = 0;
+        while (cmd[l] && cmd[l] != ' ' && l < sizeof(safe) - 5) { safe[l] = cmd[l]; l++; }
+        memcpy(safe + l, " ...", 5);
+        cmd = safe;
+    }
+    if (g_cpipe.count == PIPE_MAX) { memmove(g_cpipe.e, g_cpipe.e + 1, sizeof(g_cpipe.e[0]) * (PIPE_MAX - 1)); g_cpipe.count--; }
+    pipe_entry_t *e = &g_cpipe.e[g_cpipe.count++];
+    memset(e, 0, sizeof(*e));
+    snprintf(e->cmd, sizeof(e->cmd), "%s", cmd);
+    e->rc = rc;
+    e->by_ai = (uint8_t)(by_ai ? 1 : 0);
+    e->running = by_ai ? 0 : user_foreground();
+    desktop_invalidate();
+}
+
+/* A program started from the pipeline ended: record how. */
+static void pipe_poll(void)
+{
+    uint32_t fg = user_foreground();
+    for (int i = 0; i < g_cpipe.count; i++) {
+        pipe_entry_t *e = &g_cpipe.e[i];
+        if (!e->running || e->running == fg) continue;
+        char why[96];
+        if (proc_last_fault(e->running, why, sizeof(why))) {
+            snprintf(e->fault, sizeof(e->fault), "%s", why);
+            e->rc = 139;
+        }
+        e->running = 0;
+    }
+}
+
+/* ---- Small drawing helpers ------------------------------------------------- */
+/* Word wrap: draws (draw = 1) or only counts the lines of `text`. */
+static int wrap_text(int x, int y, int max_w, const char *text, uint32_t col, int font, int line_h, int draw)
+{
+    int lines = 0;
+    const char *p = text;
+    if (!*p) return 1;
+    while (*p) {
+        int n = 0, last_space = -1;
+        while (p[n] && p[n] != '\n') {
+            if (p[n] == ' ') last_space = n;
+            if (fb_text_width_n_font(p, n + 1, font) > max_w) break;
+            n++;
+        }
+        if (p[n] && p[n] != '\n' && last_space > 0) n = last_space;
+        if (n == 0 && p[0] && p[0] != '\n') n = 1;
+        if (draw) fb_text_n(x, y + lines * line_h, p, n, col, font);
+        lines++;
+        p += n;
+        while (*p == ' ') p++;
+        if (*p == '\n') p++;
+    }
+    return lines;
+}
+
+/* Dark pane with the neon outline and a title bar. Returns the y where its
+ * content starts. */
+static int draw_pane(int x, int y, int w, int h, const char *title, uint32_t title_col)
+{
+    fb_blend_rounded_rect(x, y, w, h, 10, TERM_BG, 236);
+    ui_neon_frame(x, y, w, h, 10, 1, 4);
+    fb_blend_rounded_rect(x + 1, y + 1, w - 2, 30, 9, 0x00FFFFFF, 14);
+    fb_neon_rounded_rect(x + 10, y + 31, w - 20, 1, 0, 1, 0, UI_NEON_CYAN, UI_NEON_VIOLET, 120);
+    fb_clip_t c = fb_get_clip();
+    fb_set_clip(x + 12, y + 4, w - 70, 26);
+    fb_text(x + 14, y + 6, title, title_col, FONT_MEDIUM_BOLD);
+    fb_restore_clip(c);
+    return y + 38;
+}
+
+/* Status circle on a connector: check (done), spinner (running), ! (failed). */
+static void status_node(int cx, int cy, int state)
+{
+    uint32_t col = state == 2 ? T(DANGER) : state == 1 ? UI_NEON_CYAN : 0x0060E0D0;
+    fb_glow_circle(cx, cy, 12, 6, col, 50);
+    fb_fill_circle(cx, cy, 13, 0x000A1228);
+    if (state == 1) {
+        int a = (int)(g_kstate.uptime_ticks * 6 % 360);
+        fb_draw_arc(cx, cy, 14, 3, a, 260, UI_NEON_CYAN, 255);
+    } else {
+        fb_draw_arc(cx, cy, 14, 2, 0, 360, col, 230);
+        glyph_draw(state == 2 ? GLYPH_CLOSE : GLYPH_CHECK, cx - 8, cy - 8, 16, col, 0);
+    }
+}
+
+/* Curve from (x0,y0) to (x1,y1), leaving and arriving horizontally. */
+static void connector(int x0, int y0, int x1, int y1)
+{
+    int px = x0, py = y0;
+    for (int i = 1; i <= 20; i++) {
+        int t = i * 1024 / 20, u = 1024 - t;
+        /* cubic Bezier with control points half-way across */
+        int64_t mx = (x0 + x1) / 2;
+        int64_t bx = ((int64_t)u * u * u * x0 + 3LL * u * u * t * mx + 3LL * u * t * t * mx + (int64_t)t * t * t * x1) >> 30;
+        int64_t by = ((int64_t)u * u * u * y0 + 3LL * u * u * t * y0 + 3LL * u * t * t * y1 + (int64_t)t * t * t * y1) >> 30;
+        uint32_t c = i < 10 ? UI_NEON_CYAN : UI_NEON_VIOLET;
+        fb_draw_line_aa(px, py, (int)bx, (int)by, 4, c, 40);
+        fb_draw_line_aa(px, py, (int)bx, (int)by, 1, c, 230);
+        px = (int)bx; py = (int)by;
+    }
+    fb_fill_circle(x1, y1, 3, UI_NEON_VIOLET);
+    fb_fill_circle(x0, y0, 3, UI_NEON_CYAN);
+}
+
+/* ---- Conversation stream --------------------------------------------------- */
+static void draw_chat(wm_window_t *win, int x, int y, int w, int h)
+{
+    fb_blend_rounded_rect(x, y, w, h, 14, 0x00080C1E, 120);
+    fb_neon_rounded_rect(x, y, w, h, 14, 1, 0, 0x00C8D8FF, 0x00C8D8FF, 45);
+
+    /* header: who answers, and what JARVIS is doing now */
+    const char *st = ui_shell_get_status();
+    int online = ai_host_online();
+    ui_orb(x + 24, y + 22, 11, ui_shell_get_mic_level());
+    fb_text(x + 44, y + 8, "Conversation Stream", 0x00F2F5FF, FONT_UI_BOLD);
+    fb_text(x + 44, y + 25, online ? "Language model online" : "Built-in commands (model offline)", T(TEXT_DIM), FONT_SMALL);
+    int sw = fb_text_width_font(st, FONT_SMALL) + 18;
+    if (sw < w - 230) {
+        fb_blend_rounded_rect(x + w - sw - 12, y + 12, sw, 20, 10, UI_NEON_CYAN, 34);
+        fb_text(x + w - sw - 3, y + 15, st, UI_NEON_CYAN, FONT_SMALL);
+    }
+
+    /* permission request: it blocks JARVIS until answered */
+    char ask[160];
+    int msg_bottom = y + h - 92;
+    g_terminal.allow_y = -1;
+    if (ai_tools_pending(ask, sizeof(ask))) {
+        int ph = 18 + 18 * wrap_text(0, 0, w - 40, ask, 0, FONT_UI, 18, 0) + 40;
+        int py = msg_bottom - ph;
+        fb_blend_rounded_rect(x + 10, py, w - 20, ph - 6, 10, 0x00402808, 200);
+        fb_neon_rounded_rect(x + 10, py, w - 20, ph - 6, 10, 1, 0, T(WARN), T(WARN), 200);
+        wrap_text(x + 22, py + 10, w - 44, ask, 0x00FFF2D8, FONT_UI, 18, 1);
+        g_terminal.allow_x = x + w - 190; g_terminal.deny_x = x + w - 100; g_terminal.allow_y = py + ph - 38;
+        fb_fill_rounded_rect(g_terminal.allow_x, g_terminal.allow_y, 80, 26, 13, 0x0038B6FF);
+        fb_text(g_terminal.allow_x + 22, g_terminal.allow_y + 5, "Allow", 0x00FFFFFF, FONT_UI_BOLD);
+        fb_blend_rounded_rect(g_terminal.deny_x, g_terminal.allow_y, 80, 26, 13, 0x00FFFFFF, 40);
+        fb_text(g_terminal.deny_x + 24, g_terminal.allow_y + 5, "Deny", 0x00FFFFFF, FONT_UI);
+        msg_bottom = py - 4;
+    }
+
+    /* messages, newest at the bottom: yours on the right, JARVIS's on the left */
+    fb_clip_t saved = fb_get_clip();
+    fb_set_clip(x + 2, y + 44, w - 4, msg_bottom - (y + 44));
+    int count = ui_shell_line_count();
+    int bubble_w = w * 74 / 100;
+    int by = msg_bottom;
+    int last = count - 1 - g_terminal.chat_scroll;
+    if (last < -1) last = -1;
+    for (int i = last; i >= 0 && by > y + 44; i--) {
+        const char *line = ui_shell_get_line(i);
+        int mine = !strncmp(line, "You: ", 5);
+        const char *text = mine ? line + 5 : line;
+        if (mine) {
+            int lines = wrap_text(0, 0, bubble_w - 28, text, 0, FONT_MEDIUM, 20, 0);
+            int bh = lines * 20 + 18;
+            int tw = lines == 1 ? fb_text_width_font(text, FONT_MEDIUM) + 28 : bubble_w;
+            by -= bh + 10;
+            int bx = x + w - 14 - tw;
+            fb_blend_rounded_rect(bx, by, tw, bh, 12, 0x00B8C8F0, 40);
+            fb_neon_rounded_rect(bx, by, tw, bh, 12, 1, 0, 0x00C8D8FF, 0x00C8D8FF, 60);
+            wrap_text(bx + 14, by + 9, tw - 28, text, 0x00F2F5FF, FONT_MEDIUM, 20, 1);
+        } else {
+            int lines = wrap_text(0, 0, w - 44, text, 0, FONT_MEDIUM, 20, 0);
+            int prev_mine = i == 0 || !strncmp(ui_shell_get_line(i - 1), "You: ", 5);
+            int head = prev_mine ? 24 : 0;
+            by -= lines * 20 + head + 10;
+            if (head) fb_text(x + 18, by, assistant_name(), UI_NEON_CYAN, FONT_MEDIUM_BOLD);
+            wrap_text(x + 18, by + head, w - 44, text, 0x00E8ECF8, FONT_MEDIUM, 20, 1);
+        }
+    }
+    if (count == 0) {
+        char hint[160];
+        snprintf(hint, sizeof(hint), "Say something to %s, or type below. Commands %s runs show up in the pipeline.",
+                 assistant_name(), assistant_name());
+        wrap_text(x + 24, y + h / 2 - 40, w - 48, hint, T(TEXT_DIM), FONT_UI, 18, 1);
+    }
+    fb_restore_clip(saved);
+
+    /* live microphone level, then the Ask JARVIS box */
+    int level = ui_shell_get_mic_level();
+    static const uint8_t shape[9] = { 30, 55, 80, 100, 70, 100, 80, 55, 30 };
+    for (int i = 0; i < 9; i++) {
+        int amp = 2 + (12 * shape[i] / 100) * (10 + level) / 110;
+        int bx = x + w / 2 - 24 + i * 6;
+        fb_draw_line_aa(bx, y + h - 76 - amp, bx, y + h - 76 + amp, 2, i < 4 ? UI_NEON_CYAN : UI_NEON_VIOLET, 230);
+    }
+    int ix = x + 12, iy = y + h - 54, iw = w - 24, ih = 40;
+    g_terminal.in_x = ix; g_terminal.in_y = iy; g_terminal.in_w = iw; g_terminal.in_h = ih;
+    int focused = g_wm_ctx.focused == win && g_terminal.chat_focus;
+    fb_blend_rounded_rect(ix, iy, iw, ih, ih / 2, 0x00B8C4E8, 34);
+    if (focused) ui_neon_frame(ix, iy, iw, ih, ih / 2, 1, 3);
+    else fb_neon_rounded_rect(ix, iy, iw, ih, ih / 2, 1, 0, 0x00C8D8FF, 0x00C8D8FF, 60);
+    fb_clip_t c2 = fb_get_clip();
+    fb_set_clip(ix + 14, iy, iw - 60, ih);
+    if (g_terminal.chat_len) {
+        int tw = fb_text_width_font(g_terminal.chat_input, FONT_MEDIUM);
+        int avail = iw - 70;
+        int tx = ix + 18 - (tw > avail ? tw - avail : 0);
+        fb_text(tx, iy + 10, g_terminal.chat_input, 0x00FFFFFF, FONT_MEDIUM);
+        if (focused) fb_fill_rect(tx + tw + 1, iy + 11, 1, 18, 0x00FFFFFF);
+    } else {
+        char ph[64];
+        snprintf(ph, sizeof(ph), focused ? "Ask %s... (Enter to send)" : "Click here to ask %s", assistant_name());
+        fb_text(ix + 18, iy + 10, ph, 0x007C87A8, FONT_MEDIUM);
+        if (focused) fb_fill_rect(ix + 17, iy + 11, 1, 18, 0x00FFFFFF);
+    }
+    fb_restore_clip(c2);
+    glyph_draw(GLYPH_ARROW_RIGHT, ix + iw - 34, iy + 10, 20, g_terminal.chat_len ? UI_NEON_CYAN : 0x007C87A8, 0);
+}
+
+/* ---- Execution pipeline pane ------------------------------------------------ */
+static void draw_pipeline(int x, int y, int w, int h)
+{
+    char title[140];
+    pipe_poll();
+    const pipe_entry_t *last = g_cpipe.count ? &g_cpipe.e[g_cpipe.count - 1] : NULL;
+    if (last) snprintf(title, sizeof(title), "%s Pipeline: %s", term_env(last->cmd), last->cmd);
+    else snprintf(title, sizeof(title), "Execution Pipeline");
+    int cy = draw_pane(x, y, w, h, title, 0x00F2F5FF);
+    int rows = (y + h - 8 - cy) / 22;
+    if (rows < 1) return;
+    if (!g_cpipe.count) {
+        fb_text(x + 16, cy + 4, assistant_enabled() ? "Commands you or the AI run appear here,"
+                                                    : "Commands you run appear here,", T(TEXT_DIM), FONT_UI);
+        fb_text(x + 16, cy + 24, "with their environment and how they ended.", T(TEXT_DIM), FONT_UI);
+        return;
+    }
+    int first = g_cpipe.count - rows;
+    if (first < 0) first = 0;
+    fb_clip_t c = fb_get_clip();
+    fb_set_clip(x + 4, cy, w - 8, y + h - 6 - cy);
+    for (int i = first; i < g_cpipe.count; i++, cy += 22) {
+        const pipe_entry_t *e = &g_cpipe.e[i];
+        char status[48];
+        uint32_t scol;
+        if (e->running) { snprintf(status, sizeof(status), "[RUNNING]"); scol = UI_NEON_CYAN; }
+        else if (e->fault[0]) { snprintf(status, sizeof(status), "[CRASHED]"); scol = T(DANGER); }
+        else if (e->rc == 0) { snprintf(status, sizeof(status), "[DONE]"); scol = TERM_OK; }
+        else { snprintf(status, sizeof(status), "[EXIT %d]", e->rc); scol = T(DANGER); }
+        int sw = (int)strlen(status) * 8;
+        if (e->running) fb_draw_arc(x + 23, cy + 9, 7, 2, (int)(g_kstate.uptime_ticks * 6 % 360), 250, UI_NEON_CYAN, 255);
+        else glyph_draw(e->rc == 0 && !e->fault[0] ? GLYPH_CHECK : GLYPH_CLOSE, x + 14, cy, 18, scol, 0);
+        int tx = x + 40;
+        const char *env = term_env(e->cmd);
+        char tag[24];
+        snprintf(tag, sizeof(tag), "%s%s", e->by_ai ? "AI \x80 " : "", !strcmp(env, "Windows NT") ? "NT" : !strcmp(env, "Debian Linux") ? "Linux" : "Kryzen");
+        int tgw = fb_text_width_font(tag, FONT_SMALL) + 12;
+        fb_blend_rounded_rect(tx, cy + 1, tgw, 17, 8, e->by_ai ? UI_NEON_VIOLET : 0x00FFFFFF, e->by_ai ? 60 : 26);
+        fb_text(tx + 6, cy + 3, tag, e->by_ai ? 0x00E8DEFF : T(TEXT_DIM), FONT_SMALL);
+        tx += tgw + 8;
+        int avail = x + w - 20 - sw - 10 - tx;
+        char shown[96];
+        snprintf(shown, sizeof(shown), "%s", e->cmd);
+        int n = (int)strlen(shown);
+        while (n > 3 && (int)n * 8 > avail) n--;
+        if (n < (int)strlen(shown) && n > 3) { shown[n - 2] = '.'; shown[n - 1] = '.'; shown[n] = 0; }
+        fb_draw_text_mono(tx, cy + 1, shown, 0x00F2F5FF);
+        fb_draw_text_mono(x + w - 16 - sw, cy + 1, status, scol);
+    }
+    fb_restore_clip(c);
+}
+
+/* ---- Shell pane --------------------------------------------------------------- */
+static void draw_shell(wm_window_t *win, int x, int y, int w, int h)
+{
+    char title[160];
+    const char *env = g_cpipe.count ? term_env(g_cpipe.e[g_cpipe.count - 1].cmd) : "Kryzen";
+    snprintf(title, sizeof(title), "%s Shell: %s", env, shell_cwd());
+    int top_y = draw_pane(x, y, w, h, title, 0x00F2F5FF);
+    /* expand / restore */
+    g_terminal.exp_x = x + w - 34; g_terminal.exp_y = y + 4;
+    if (g_terminal.shell_full) {
+        fb_neon_rounded_rect(x + w - 26, y + 13, 9, 9, 2, 1, 0, 0x00C8D8FF, 0x00C8D8FF, 255);
+        fb_neon_rounded_rect(x + w - 23, y + 10, 9, 9, 2, 1, 0, 0x00C8D8FF, 0x00C8D8FF, 160);
+    } else {
+        fb_neon_rounded_rect(x + w - 26, y + 10, 12, 12, 2, 1, 0, 0x00C8D8FF, 0x00C8D8FF, 255);
+    }
+
+    int tx = x + 6, ty = top_y - 4, tw = w - 12, th = y + h - 6 - ty;
+    g_terminal.sh_x = tx - g_terminal.sh_x0; g_terminal.sh_y = ty - g_terminal.sh_y0;
+    g_terminal.sh_w = tw; g_terminal.sh_h = th;
+    fb_clip_t saved = fb_get_clip();
+    fb_set_clip(tx, ty, tw, th);
+
+    g_terminal.cols = (tw - 24) / 8;
     if (g_terminal.cols > TERM_COLS_MAX) g_terminal.cols = TERM_COLS_MAX;
-    int rows = (h - 12) / 16;
+    if (g_terminal.cols < 10) g_terminal.cols = 10;
+    int rows = (th - 12) / 16;
     if (rows < 2) rows = 2;
 
     uint32_t fgpid = user_foreground();
+    terminal_poll_crash();
     int out_lines = g_terminal.count;
     if (term_line(out_lines - 1)[0] == 0 || fgpid) out_lines--;
 
@@ -251,40 +627,89 @@ void terminal_app_draw_callback(wm_window_t *win, uint32_t *framebuffer)
     g_terminal.top_line = top;
     g_terminal.rows_shown = rows;
 
-    int ty = y + 6;
-    for (int i = top; i < out_lines && ty + 16 <= y + h; i++, ty += 16)
-        draw_line(x + 8, ty, i, term_line(i), g_terminal.kind[term_slot(i)], g_terminal.plen[term_slot(i)]);
+    int ly = ty + 6;
+    for (int i = top; i < out_lines && ly + 16 <= ty + th; i++, ly += 16)
+        draw_line(tx + 8, ly, i, term_line(i), g_terminal.kind[term_slot(i)], g_terminal.plen[term_slot(i)]);
 
-    if (out_lines >= top && ty + 16 <= y + h) {
+    if (out_lines >= top && ly + 16 <= ty + th) {
         /* input row: the shell prompt, or a running program's last line */
         int px;
         if (fgpid) {
             const char *lead = term_line(g_terminal.count - 1);
-            fb_draw_text_mono(x + 8, ty, lead, TERM_FG);
-            px = x + 8 + (int)strlen(lead) * 8;
+            fb_draw_text_mono(tx + 8, ly, lead, TERM_FG);
+            px = tx + 8 + (int)strlen(lead) * 8;
         } else {
             char prompt[200];
             shell_prompt(prompt, sizeof(prompt));
             int pl = (int)strlen(prompt);
-            draw_prompt_text(x + 8, ty, prompt, pl);
-            px = x + 8 + pl * 8;
+            draw_prompt_text(tx + 8, ly, prompt, pl);
+            px = tx + 8 + pl * 8;
         }
-        fb_text_n(px, ty, g_terminal.input, -1, 0x00FFFFFF, FONT_MONO);
-        int focused = (g_wm_ctx.focused == win);
+        fb_text_n(px, ly, g_terminal.input, -1, 0x00FFFFFF, FONT_MONO);
+        int focused = g_wm_ctx.focused == win && !g_terminal.chat_focus;
         int cxp = px + g_terminal.cursor * 8;
         if (focused && (g_kstate.uptime_ticks / 50) % 2 == 0) {
-            fb_fill_rect(cxp, ty, 8, 16, TERM_FG);
-            if (g_terminal.cursor < g_terminal.input_len) fb_draw_char(cxp, ty, g_terminal.input[g_terminal.cursor], TERM_BG);
-        } else if (!focused) fb_draw_rect(cxp, ty, 8, 16, 0x00707070);
+            fb_fill_rect(cxp, ly, 8, 16, TERM_FG);
+            if (g_terminal.cursor < g_terminal.input_len) fb_draw_char(cxp, ly, g_terminal.input[g_terminal.cursor], TERM_BG);
+        } else if (!focused) fb_draw_rect(cxp, ly, 8, 16, 0x00707890);
     }
 
     /* scrollbar while scrolled back */
     if (max_scroll > 0) {
-        int track = h - 8, thumb = track * rows / total;
+        int track = th - 8, thumb = track * rows / total;
         if (thumb < 20) thumb = 20;
         int pos = (track - thumb) * (max_scroll - g_terminal.scroll) / max_scroll;
-        fb_fill_rounded_rect(x + w - 8, y + 4 + pos, 4, thumb, 2, g_terminal.scroll ? 0x00808890 : 0x00404850);
+        fb_fill_rounded_rect(tx + tw - 7, ty + 4 + pos, 4, thumb, 2, g_terminal.scroll ? 0x00808CB0 : 0x00404A68);
     }
+    fb_restore_clip(saved);
+}
+
+void terminal_app_draw_callback(wm_window_t *win, uint32_t *framebuffer)
+{
+    (void)framebuffer;
+    int x, y, w, h;
+    wm_get_client(win, &x, &y, &w, &h);
+    g_terminal.sh_x0 = x; g_terminal.sh_y0 = y;
+    ui_glass_tinted(x, y, w, h, 0, 0x00141830, 175);
+
+    int pad = 14;
+    int show_chat = w >= 760 && !g_terminal.shell_full && assistant_enabled();   /* AI off: shell only */
+    int chat_w = show_chat ? w * 40 / 100 : 0;
+    int conn_w = show_chat ? 70 : 0;
+    int rx = x + pad + (show_chat ? chat_w + conn_w : 0);
+    int rw = x + w - pad - rx;
+    int show_pipe = h >= 360 && !g_terminal.shell_full;
+    int pipe_h = 0;
+    if (show_pipe) {
+        pipe_h = h * 36 / 100;
+        if (pipe_h < 120) pipe_h = 120;
+        if (pipe_h > 230) pipe_h = 230;
+    }
+    int py = y + pad, sy = py + (show_pipe ? pipe_h + 16 : 0);
+    int sh = y + h - pad - sy;
+    if (!show_chat && g_terminal.chat_focus) g_terminal.chat_focus = 0;
+
+    g_terminal.chat_w = 0;
+    if (show_chat) {
+        int cx = x + pad, cy = y + pad, ch = h - 2 * pad;
+        g_terminal.chat_x = cx - x; g_terminal.chat_y = cy - y; g_terminal.chat_w = chat_w; g_terminal.chat_h = ch;
+        draw_chat(win, cx, cy, chat_w, ch);
+        /* connectors: the conversation drives both panes */
+        int sx0 = cx + chat_w, sy0 = cy + ch * 55 / 100;
+        int state_pipe = 0, state_shell = user_foreground() ? 1 : 0;
+        if (g_cpipe.count) {
+            const pipe_entry_t *e = &g_cpipe.e[g_cpipe.count - 1];
+            state_pipe = e->running ? 1 : (e->rc || e->fault[0]) ? 2 : 0;
+        }
+        if (show_pipe) {
+            connector(sx0, sy0, rx, py + pipe_h / 2);
+            status_node(sx0 + conn_w / 2, (sy0 + py + pipe_h / 2) / 2, state_pipe);
+        }
+        connector(sx0, sy0, rx, sy + sh / 2);
+        status_node(sx0 + conn_w / 2, (sy0 + sy + sh / 2) / 2, state_shell);
+    }
+    if (show_pipe) draw_pipeline(rx, py, rw, pipe_h);
+    draw_shell(win, rx, sy, rw, sh);
 }
 
 /* ---- Running a line -------------------------------------------------------- */
@@ -308,12 +733,10 @@ void terminal_app_execute_command(const char *cmd)
     while (*cmd == ' ') cmd++;
     if (!*cmd) return;
     history_push(cmd, 1);
-    shell_execute(cmd);
-    if (g_terminal.window) {
-        char t[96];
-        snprintf(t, sizeof(t), "Terminal - %s", shell_cwd());
-        wm_set_title(g_terminal.window, t);
-    }
+    int by_ai = g_terminal.ai_next;
+    g_terminal.ai_next = 0;
+    int rc = shell_execute(cmd);
+    terminal_pipeline_note(cmd, rc, by_ai);
 }
 
 /* ---- Tab completion ------------------------------------------------------- */
@@ -444,12 +867,54 @@ static void paste_clipboard(void)
 /* ---- Events -------------------------------------------------------------- */
 static void mouse_to_cell(int mx, int my, int *line, int *col)
 {
-    int row = (my - 6) / 16;
+    int row = (my - g_terminal.sh_y - 6) / 16;
     if (row < 0) row = 0;
     *line = g_terminal.top_line + row;
     if (*line >= g_terminal.count) *line = g_terminal.count - 1;
-    *col = (mx - 8 + 4) / 8;
+    *col = (mx - g_terminal.sh_x - 8 + 4) / 8;
     if (*col < 0) *col = 0;
+}
+
+static int in_chat(int mx, int my)
+{
+    return g_terminal.chat_w && ui_hit(mx, my, g_terminal.chat_x, g_terminal.chat_y, g_terminal.chat_w, g_terminal.chat_h);
+}
+
+static void chat_send(void)
+{
+    if (!g_terminal.chat_len) return;
+    static ipc_message_t msg;                   /* 4 KB payload: keep it off the stack */
+    memset(&msg, 0, sizeof(msg));
+    msg.type = IPC_VOICE_INPUT;
+    size_t len = (size_t)g_terminal.chat_len;
+    if (len >= sizeof(msg.payload)) len = sizeof(msg.payload) - 1;
+    memcpy(msg.payload, g_terminal.chat_input, len);
+    msg.payload_len = len;
+    ipc_send(&msg);
+    g_terminal.chat_input[0] = 0;
+    g_terminal.chat_len = 0;
+    g_terminal.chat_scroll = 0;
+}
+
+/* Keys while the Ask JARVIS box has focus. */
+static void chat_key(uint32_t key, char ch)
+{
+    if (ch >= 32 && ch < 127) {
+        if (g_terminal.chat_len < CHAT_INPUT_MAX - 1) {
+            g_terminal.chat_input[g_terminal.chat_len++] = ch;
+            g_terminal.chat_input[g_terminal.chat_len] = 0;
+        }
+    } else if (key == WM_KEY_BACKSPACE) {
+        if (g_terminal.chat_len) g_terminal.chat_input[--g_terminal.chat_len] = 0;
+    } else if (key == WM_KEY_ENTER) {
+        chat_send();
+    } else if (key == WM_KEY_ESC) {
+        g_terminal.chat_input[0] = 0;
+        g_terminal.chat_len = 0;
+    } else if (key == WM_KEY_TAB) {
+        g_terminal.chat_focus = 0;              /* Tab: back to the shell */
+    }
+    desktop_invalidate();
 }
 
 void terminal_app_event_callback(wm_window_t *win, wm_input_event_t *event)
@@ -457,11 +922,43 @@ void terminal_app_event_callback(wm_window_t *win, wm_input_event_t *event)
     (void)win;
     switch (event->type) {
     case IE_MOUSE_WHEEL:
+        if (in_chat(event->data.mouse.x, event->data.mouse.y)) {
+            g_terminal.chat_scroll += event->data.mouse.button > 0 ? 1 : -1;
+            if (g_terminal.chat_scroll < 0) g_terminal.chat_scroll = 0;
+            if (g_terminal.chat_scroll > ui_shell_line_count() - 1) g_terminal.chat_scroll = ui_shell_line_count() - 1;
+            if (g_terminal.chat_scroll < 0) g_terminal.chat_scroll = 0;
+            desktop_invalidate();
+            return;
+        }
         g_terminal.scroll += event->data.mouse.button > 0 ? 3 : -3;
         if (g_terminal.scroll < 0) g_terminal.scroll = 0;
         desktop_invalidate();
         return;
-    case IE_MOUSE_DOWN:
+    case IE_MOUSE_DOWN: {
+        int mx = event->data.mouse.x, my = event->data.mouse.y;
+        if (event->data.mouse.button == 1 && g_terminal.allow_y >= 0 && my >= g_terminal.allow_y && my < g_terminal.allow_y + 26) {
+            int ax = g_terminal.allow_x - g_terminal.sh_x0, dx = g_terminal.deny_x - g_terminal.sh_x0;
+            int ay = g_terminal.allow_y - g_terminal.sh_y0;
+            (void)ay;
+            if (mx >= ax && mx < ax + 80) { ai_tools_confirm(1); return; }
+            if (mx >= dx && mx < dx + 80) { ai_tools_confirm(0); return; }
+        }
+        if (event->data.mouse.button == 1 &&
+            ui_hit(mx, my, g_terminal.exp_x - g_terminal.sh_x0, g_terminal.exp_y - g_terminal.sh_y0, 30, 26)) {
+            g_terminal.shell_full = !g_terminal.shell_full;
+            desktop_invalidate();
+            return;
+        }
+        if (in_chat(mx, my)) {
+            g_terminal.chat_focus = 1;
+            if (event->data.mouse.button == 1 &&
+                ui_hit(mx, my, g_terminal.in_x - g_terminal.sh_x0 + g_terminal.in_w - 44, g_terminal.in_y - g_terminal.sh_y0, 44, g_terminal.in_h))
+                chat_send();
+            desktop_invalidate();
+            return;
+        }
+        g_terminal.chat_focus = 0;
+    }
         if (event->data.mouse.button == 2) {           /* right-click: copy, or paste */
             if (g_terminal.sel_active) { copy_selection(); g_terminal.sel_active = 0; }
             else paste_clipboard();
@@ -485,6 +982,7 @@ void terminal_app_event_callback(wm_window_t *win, wm_input_event_t *event)
         return;
     case IE_TEXT_INPUT: {
         char ch = event->data.text.ch;
+        if (g_terminal.chat_focus) { chat_key(0, ch); return; }
         if (ch >= 32 && ch < 127) {
             char s[2] = { ch, 0 };
             insert_text(s);
@@ -502,6 +1000,17 @@ void terminal_app_event_callback(wm_window_t *win, wm_input_event_t *event)
     int mods = event->data.keyboard.mods;
     int ctrl = (mods & KMOD_CTRL) != 0;
     char lk = (key >= 'A' && key <= 'Z') ? (char)(key + 32) : (char)key;
+
+    if (ctrl && lk == 'j' && g_terminal.chat_w) {       /* Ctrl+J: talk to JARVIS / back to the shell */
+        g_terminal.chat_focus = !g_terminal.chat_focus;
+        desktop_invalidate();
+        return;
+    }
+    if (g_terminal.chat_focus) {
+        if (key < 0x100 && key >= 32) return;           /* the character arrives as text input */
+        chat_key(key, 0);
+        return;
+    }
 
     /* copy / paste work in every mode */
     if (ctrl && (mods & KMOD_SHIFT) && lk == 'c') { copy_selection(); return; }
@@ -590,45 +1099,70 @@ wm_window_t *terminal_app_open(int x, int y, int w, int h)
     memset(&g_terminal, 0, sizeof(g_terminal));
     terminal_app_clear();
     g_terminal.history_pos = -1;
-    g_terminal.cols = (w - 24) / 8;
+    {   /* the shell pane's width, as the first frame will lay it out */
+        int cw = w - 2 - 28;
+        if (w >= 760) cw -= w * 40 / 100 + 70;
+        g_terminal.cols = (cw - 12 - 24) / 8;
+        if (g_terminal.cols < 10) g_terminal.cols = 10;
+    }
     history_load_file();
 
-    wm_window_t *win = wm_create_window("Terminal", x, y, w, h, WS_DEFAULT,
+    wm_window_t *win = wm_create_window(assistant_enabled() ? "Kryzen AI Command Console" : "Kryzen Terminal", x, y, w, h, WS_DEFAULT,
                                         terminal_app_draw_callback,
                                         terminal_app_event_callback);
     if (!win) return NULL;
 
-    win->icon = ICON_TERMINAL;
+    win->icon = ICON_START;
     g_terminal.window = win;
+    g_terminal.allow_y = -1;
 
-    terminal_app_write(
-        "  ██╗  ██╗██████╗ ██╗   ██╗███████╗███████╗███╗   ██╗\\n"
-        "  ██║ ██╔╝██╔══██╗╚██╗ ██╔╝╚══███╔╝██╔════╝████╗  ██║   Host: Kryzen OS 2026\\n"
-        "  █████╔╝ ██████╔╝ ╚████╔╝   ███╔╝ █████╗  ██╔██╗ ██║   Kernel: 6.12.8-kryzen #1 PREEMPT\\n"
-        "  ██╔═██╗ ██╔══██╗  ╚██╔╝   ███╔╝  ██╔══╝  ██║╚██╗██║   Neural Engine: Dual NPU (84 TOPS)\\n"
-        "  ██║  ██╗██║  ██║   ██║   ███████╗███████╗██║ ╚████║   Shell: zsh 5.9 + eBPF Sandbox\\n"
-        "  ╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝   ╚══════╝╚══════╝╚═╝  ╚═══╝   Model: Local DeepSeek-Kryzen (FP16)\\n"
-        "  ─────────── by Chris Ryan Kent ──────────────────────\\n"
-        "  ● kryzen-ai-daemon.service - Kryzen Neural IPC Daemon (running @ 142 t/s)\\n\\n"
-    );
-    char t[96];
-    snprintf(t, sizeof(t), "zsh: %s (WSL3: x86_64)", shell_cwd());
-    wm_set_title(win, t);
+    /* Only facts: what this shell is and what it can run right now. */
+    char banner[600], ai_line[160];
+    if (assistant_enabled())
+        snprintf(ai_line, sizeof(ai_line), "%s (AI): %s. Ctrl+J switches between the shell and the Ask box.\n",
+                 assistant_name(), ai_host_online() ? "language model online" : "built-in commands (language model offline)");
+    else
+        snprintf(ai_line, sizeof(ai_line), "AI: off. Turn it on in %s (or: set ai_enabled on).\n", ai_settings_where());
+    snprintf(banner, sizeof(banner),
+        "Kryzen OS 2026 (x86-64), built " __DATE__ "\n"
+        "Shell: Kryzen shell - type 'help' for commands. Linux programs from Debian\n"
+        "(apt install <package>) run through the Linux compatibility layer.\n"
+        "%s\n", ai_line);
+    terminal_app_write(banner);
     return win;
 }
 
 /* ---- JARVIS (kernel/ai_tools.c, tool "terminal") --------------------------
  * A mark before a command, then the text written after it: what the user
  * sees in the window, so the reply never claims output that is not there. */
-uint32_t terminal_ai_mark(void) { return g_term_total; }
+uint32_t terminal_ai_mark(void)
+{
+    g_terminal.chat_focus = 0;          /* JARVIS types into the shell, not the chat box */
+    g_terminal.ai_next = 1;
+    return g_term_total;
+}
 
 void terminal_ai_since(uint32_t mark, char *out, size_t n)
 {
+    terminal_poll_crash();
     size_t k = 0;
     out[0] = 0;
     uint32_t newer = g_term_total - mark;               /* lines started since the mark */
     int first = g_terminal.count - 1 - (int)newer;
     if (first < 0) first = 0;
+    /* too much to fit: keep the end (how the command finished matters most),
+     * plus the first line (the command itself) */
+    size_t total = 0;
+    for (int i = first; i < g_terminal.count; i++) total += strlen(term_line(i)) + 1;
+    if (total + 2 > n && first < g_terminal.count - 1) {
+        const char *l0 = term_line(first);
+        k = (size_t)snprintf(out, n, "%s\n...\n", l0);
+        if (k >= n) k = n - 1;
+        size_t room = n - k - 2, tail = 0;
+        int start = g_terminal.count;
+        while (start > first + 1 && tail + strlen(term_line(start - 1)) + 1 <= room) tail += strlen(term_line(--start)) + 1;
+        first = start;
+    }
     for (int i = first; i < g_terminal.count && k + 2 < n; i++) {
         const char *l = term_line(i);
         size_t ll = strlen(l);

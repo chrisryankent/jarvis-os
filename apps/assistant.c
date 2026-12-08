@@ -3,7 +3,9 @@
  * Kryzen OS — Assistant window (apps/assistant.c)
  * Language: C17
  *
- * The conversation with JARVIS: everything heard through the voice pipeline
+ * With the AI switched off (a new account) the window says so and opens
+ * Settings > Assistant to set it up. With it on: the conversation with the
+ * assistant (named by the user, "JARVIS" by default): everything heard through the voice pipeline
  * and every reply from the AI core, plus a text box so the assistant can be
  * used without a microphone. Typed text takes the same path as speech
  * (IPC_VOICE_INPUT), so voice commands such as "open terminal" work here too.
@@ -26,7 +28,7 @@ static struct {
 } g_assistant;
 
 static const char *const g_as_chips[] = {
-    "Audit kernel boundaries", "Optimize WSL swap", "Generate Rust daemon", "Explain last crash",
+    "What is open?", "System status", "Write a note in Notepad", "Search the web for today's news",
 };
 #define AS_CHIPS ((int)(sizeof(g_as_chips) / sizeof(g_as_chips[0])))
 
@@ -46,33 +48,74 @@ static void assistant_submit(void)
     g_assistant.input_len = 0;
 }
 
+/* AI off: what the assistant would be, and the way to set it up. */
+static void assistant_off_layout(int w, int h, int *bx, int *by, int *bw, int *bh)
+{
+    *bw = 200; *bh = 38;
+    *bx = (w - *bw) / 2;
+    *by = h / 2 + 70;
+}
+
+static void assistant_draw_off(int x, int y, int w, int h)
+{
+    fb_fill_rect(x, y, w, h, T(WINDOW));
+    icon_draw(ICON_COPILOT, x + (w - 56) / 2, y + h / 2 - 150, 56);
+    ui_text_center(x, y + h / 2 - 78, w, "The AI is off", T(TEXT));
+    static const char *const lines[] = {
+        "This PC runs on its own: no AI has access to",
+        "your apps, files, settings or microphone.",
+        "",
+        "Set one up when you want it: give it a name,",
+        "choose a male or female voice, and decide",
+        "whether it listens for voice commands.",
+    };
+    for (int i = 0; i < 6; i++)
+        ui_text_center(x, y + h / 2 - 46 + i * 18, w, lines[i], T(TEXT_DIM));
+    int bx, by, bw, bh;
+    assistant_off_layout(w, h, &bx, &by, &bw, &bh);
+    ui_button(x + bx, y + by, bw, bh, "Set up the AI", T(ACCENT), T(ACCENT_TEXT));
+}
+
 void assistant_draw_callback(wm_window_t *win, uint32_t *framebuffer)
 {
     (void)framebuffer;
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
+    if (strcmp(win->title, assistant_name()))
+        snprintf(win->title, sizeof(win->title), "%s", assistant_name());
+    if (!assistant_enabled()) { assistant_draw_off(x, y, w, h); return; }
 
     /* ---- Header: orb/copilot, status, streaming tag ---- */
     fb_fill_rect(x, y, w, AS_HEADER_H, 0x00141820);
     fb_fill_rect(x, y + AS_HEADER_H - 1, w, 1, 0x00262A31);
     icon_draw(ICON_COPILOT, x + 14, y + 12, 40);
 
-    fb_draw_text_bold(x + 64, y + 14, "Kryzen Copilot", 0x00DFE2EB);
-    ui_badge(x + 64 + fb_text_width("Kryzen Copilot") + 10, y + 12, "v3.4 Neural Active", 0x00181C22, 0x004CD7F6);
+    /* Only what is true: which brain answers, and what JARVIS is doing. */
+    int online = ai_host_online();
+    fb_draw_text_bold(x + 64, y + 14, assistant_name(), 0x00DFE2EB);
+    ui_badge(x + 64 + fb_text_width_bold(assistant_name()) + 10, y + 12, online ? "Language model online" : "Built-in commands",
+             0x00181C22, online ? 0x004CD7F6 : 0x00908FA0);
 
-    char brain[64];
-    if (ai_host_online()) snprintf(brain, sizeof(brain), "Local Engine: %s", ai_host_model());
-    else snprintf(brain, sizeof(brain), "Engine: Dual NPU (84 TOPS) • Local Active");
-    fb_draw_text(x + 64, y + 36, brain, 0x00908FA0);
+    char brain[96];
+    /* The host names an online model "<name> (online)" (tools/online_models.py). */
+    if (online && strstr(ai_host_model(), "(online)"))
+        snprintf(brain, sizeof(brain), "Model: %s; the built-in model takes over offline", ai_host_model());
+    else if (online) snprintf(brain, sizeof(brain), "Model: %s, running on this PC", ai_host_model());
+    else snprintf(brain, sizeof(brain), "Language model offline: open, close and system commands still work");
+    ui_text_fit(x + 64, y + 36, w - 64 - 140, brain, 0x00908FA0);
 
-    /* Streaming badge on header right */
-    int st_w = 110;
+    /* What JARVIS is doing now */
+    const char *st = ui_shell_get_status();
+    char st_text[32];
+    snprintf(st_text, sizeof(st_text), "%s", st && st[0] ? st : "READY");
+    int st_w = fb_text_width(st_text) + 30;
     int st_x = x + w - st_w - 14;
     if (st_x > x + 300) {
+        uint32_t c = !strcmp(st_text, "THINKING") ? 0x00F2B600 : 0x004CD7F6;
         fb_fill_rounded_rect(st_x, y + 20, st_w, 24, 12, 0x001C2026);
         fb_draw_rounded_rect(st_x, y + 20, st_w, 24, 12, 0x0031353C);
-        fb_fill_circle(st_x + 10, y + 32, 2, 0x004CD7F6);
-        fb_draw_text(st_x + 18, y + 25, "STREAMING 142 t/s", 0x004CD7F6);
+        fb_fill_circle(st_x + 10, y + 32, 2, c);
+        fb_draw_text(st_x + 18, y + 25, st_text, c);
     }
 
     /* ---- Conversation (newest at the bottom, long lines wrapped) ---- */
@@ -136,7 +179,9 @@ void assistant_draw_callback(wm_window_t *win, uint32_t *framebuffer)
         fb_fill_rect(tx + tw + 1, iy + 10, 1, 16, 0x004CD7F6);
         fb_restore_clip(c2);
     } else {
-        fb_draw_text(x + 22, iy + 10, "Message Kryzen Copilot or type '/' for OS commands...", T(TEXT_DIM));
+        char hint[64];
+        snprintf(hint, sizeof(hint), "Ask %s to do anything on this PC...", assistant_name());
+        fb_draw_text(x + 22, iy + 10, hint, T(TEXT_DIM));
     }
     ui_button(x + w - 12 - send_w, iy, send_w, 36, "Send", 0x004CD7F6, 0x00003640);
 
@@ -159,6 +204,16 @@ void assistant_event_callback(wm_window_t *win, wm_input_event_t *event)
 {
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
+
+    if (!assistant_enabled()) {
+        int bx, by, bw, bh;
+        assistant_off_layout(w, h, &bx, &by, &bw, &bh);
+        if ((event->type == IE_MOUSE_DOWN && event->data.mouse.button == 1 &&
+             ui_hit(event->data.mouse.x, event->data.mouse.y, bx, by, bw, bh)) ||
+            (event->type == IE_KEY_DOWN && event->data.keyboard.key == WM_KEY_ENTER))
+            settings_show_assistant();
+        return;
+    }
 
     char ask[160];
     if (ai_tools_pending(ask, sizeof(ask))) {           /* Allow / Deny prompt is modal */
@@ -212,7 +267,7 @@ wm_window_t *assistant_app_open(int x, int y, int w, int h)
 {
     memset(&g_assistant, 0, sizeof(g_assistant));
 
-    wm_window_t *win = wm_create_window("Kryzen Copilot — Neural AI Assistant", x, y, w, h, WS_DEFAULT,
+    wm_window_t *win = wm_create_window(assistant_name(), x, y, w, h, WS_DEFAULT,
                                         assistant_draw_callback,
                                         assistant_event_callback);
     if (!win) return NULL;

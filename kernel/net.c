@@ -241,7 +241,19 @@ static int udp_send(uint32_t src, uint32_t dst, uint16_t sport, uint16_t dport,
     return ip_send(src, dst, IP_UDP, 8 + len, mac);
 }
 
-static void udp_input(const uint8_t *p, size_t len)
+/* Datagram sockets of Linux programs (kernel/linux.c): each keeps a few
+ * datagrams with their sender, since a DNS lookup sends two questions (A and
+ * AAAA) and reads both answers. */
+#define LUDP_SOCKS 16
+#define LUDP_QUEUE 4
+static struct {
+    int      used;
+    uint16_t port;
+    struct { uint8_t data[1500]; uint16_t len, sport; uint32_t sip; } q[LUDP_QUEUE];
+    int      head, count;
+} g_ludp[LUDP_SOCKS];
+
+static void udp_input(uint32_t src, const uint8_t *p, size_t len)
 {
     if (len < 8) return;
     uint16_t dport = rd16(p + 2);
@@ -250,6 +262,16 @@ static void udp_input(const uint8_t *p, size_t len)
     dlen -= 8;
 
     if (dport == 68) { dhcp_input(p + 8, dlen); return; }
+    for (int i = 0; i < LUDP_SOCKS; i++) {
+        if (!g_ludp[i].used || g_ludp[i].port != dport || g_ludp[i].count >= LUDP_QUEUE || dlen > 1500) continue;
+        int slot = (g_ludp[i].head + g_ludp[i].count) % LUDP_QUEUE;
+        memcpy(g_ludp[i].q[slot].data, p + 8, dlen);
+        g_ludp[i].q[slot].len = (uint16_t)dlen;
+        g_ludp[i].q[slot].sip = src;
+        g_ludp[i].q[slot].sport = rd16(p);
+        g_ludp[i].count++;
+        return;
+    }
     for (int i = 0; i < UDP_SOCKS; i++) {
         if (g_udp[i].port == dport && !g_udp[i].ready && dlen <= sizeof(g_udp[i].data)) {
             memcpy(g_udp[i].data, p + 8, dlen);
@@ -328,9 +350,32 @@ static void dhcp_input(const uint8_t *p, size_t len)
         net_format_ip(g_gw, gw, sizeof(gw));
         net_format_ip(g_dns, d, sizeof(d));
         terminal_printf("[NET] DHCP: address %s, gateway %s, DNS %s, lease %u s\n", ip, gw, d, lease);
+        net_time_sync_start();
     } else if (type == 6) {                                     /* NAK: start over */
         g_dhcp_state = DHCP_IDLE;
     }
+}
+
+/* Once online: how far the PC's clock is from UTC, from an internet time
+ * server (the clock may hold local time, as Windows keeps it). Linux
+ * programs get real UTC from it; Tor (inside Tor Browser) refuses to work
+ * with a clock that is hours off. In its own process: DNS and NTP wait. */
+static uint32_t g_time_sync_pid;
+static void time_sync_worker(void)
+{
+    int64_t utc;
+    if (ntp_utc(&utc) == 0) {
+        int64_t ahead = sys_unix_time() - utc;
+        if (ahead != sys_utc_offset()) sys_set_utc_offset((int32_t)ahead);
+        terminal_printf("[TIME] clock is %d s ahead of UTC (internet time)\n", (int)ahead);
+    } else terminal_printf("[TIME] no internet time server answered; keeping UTC%+d s\n", -(int)sys_utc_offset());
+    kthread_exit(0);
+}
+
+void net_time_sync_start(void)
+{
+    if (g_time_sync_pid && proc_exists(g_time_sync_pid)) return;
+    g_time_sync_pid = proc_spawn("timesync", time_sync_worker, PRIO_USER, 0);
 }
 
 static void dhcp_timer(void)
@@ -352,7 +397,7 @@ static void dhcp_timer(void)
 /* ==========================================================================
  * TCP (client side)
  * ========================================================================== */
-#define TCP_SOCKS   8
+#define TCP_SOCKS   32                      /* at most 32: kernel/linux.c sock_slot() keys its refcounts by id & 31 */
 #define TCP_RXBUF   32768
 #define TCP_MSS     1400
 #define TCP_FIN 0x01
@@ -480,7 +525,7 @@ static void ip_input(const uint8_t *eth_src, const uint8_t *ip, size_t len)
     size_t plen = total - ihl;
     switch (ip[9]) {
     case IP_ICMP: icmp_input(src, p, plen); break;
-    case IP_UDP:  udp_input(p, plen);       break;
+    case IP_UDP:  udp_input(src, p, plen);  break;
     case IP_TCP:  tcp_input(src, p, plen);  break;
     default: break;
     }
@@ -690,8 +735,13 @@ int dns_resolve(const char *hostname, uint32_t *out_ip)
 }
 
 /* Open a TCP connection. Returns a socket number, or -1. */
+#define TCP_LOCAL_BASE 1000                     /* ids from here are local servers (kernel/linux.c) */
 int tcp_connect(uint32_t ip, uint16_t port)
 {
+    if ((ip >> 24) == 127) {                    /* 127.x.x.x: a Linux program's server on this PC */
+        int h = linux_local_connect(port);
+        return h < 0 ? -1 : TCP_LOCAL_BASE + h;
+    }
     if (g_lock < 0 || !g_ip) return -1;
     net_lock();
 
@@ -731,6 +781,7 @@ int tcp_connect(uint32_t ip, uint16_t port)
 /* Send data; returns when all of it has been acknowledged. 0 on success. */
 int tcp_send(int id, const void *data, size_t len)
 {
+    if (id >= TCP_LOCAL_BASE) return linux_local_send(id - TCP_LOCAL_BASE, data, len);
     if (id < 0 || id >= TCP_SOCKS) return -1;
     const uint8_t *p = (const uint8_t *)data;
     net_lock();
@@ -760,6 +811,7 @@ int tcp_send(int id, const void *data, size_t len)
  * and everything was read, -1 on timeout or a broken connection. */
 int tcp_recv(int id, void *buf, size_t max, int timeout_ms)
 {
+    if (id >= TCP_LOCAL_BASE) return linux_local_recv(id - TCP_LOCAL_BASE, buf, max, timeout_ms);
     if (id < 0 || id >= TCP_SOCKS) return -1;
     net_lock();
     tcp_sock_t *s = &g_tcp[id];
@@ -785,8 +837,109 @@ int tcp_recv(int id, void *buf, size_t max, int timeout_ms)
     return n;
 }
 
+/* What a Linux program's poll() needs: bit 1 = data to read, 2 = the peer
+ * closed, 4 = the connection is gone (reset or never there). */
+int tcp_pending(int id)
+{
+    if (id >= TCP_LOCAL_BASE) return linux_local_pending(id - TCP_LOCAL_BASE);
+    if (id < 0 || id >= TCP_SOCKS || !g_tcp[id].used) return 4;
+    tcp_sock_t *s = &g_tcp[id];
+    return (s->rx_len ? 1 : 0) | (s->peer_fin ? 2 : 0) | (s->reset ? 4 : 0);
+}
+
+/* ---- datagram sockets for Linux programs ---- */
+int udp_open(void)
+{
+    if (g_lock < 0) return -1;
+    net_lock();
+    int id = -1;
+    for (int i = 0; i < LUDP_SOCKS; i++) if (!g_ludp[i].used) { id = i; break; }
+    if (id >= 0) {
+        memset(&g_ludp[id], 0, sizeof(g_ludp[id]));
+        g_ludp[id].used = 1;
+        g_ludp[id].port = g_next_port++;
+        if (g_next_port < 49152) g_next_port = 49152;
+    }
+    net_unlock();
+    return id;
+}
+
+void udp_close(int id)
+{
+    if (id < 0 || id >= LUDP_SOCKS) return;
+    net_lock();
+    g_ludp[id].used = 0;
+    g_ludp[id].port = 0;
+    net_unlock();
+}
+
+int udp_pending(int id)
+{
+    return id >= 0 && id < LUDP_SOCKS && g_ludp[id].used ? g_ludp[id].count : 0;
+}
+
+int udp_sendto(int id, uint32_t ip, uint16_t port, const void *data, size_t len)
+{
+    if (id < 0 || id >= LUDP_SOCKS || !g_ludp[id].used || !g_ip || len > 1472) return -1;
+    net_lock();
+    const uint8_t *mac = next_hop_mac(ip, 1);
+    int rc = mac ? udp_send(g_ip, ip, g_ludp[id].port, port, (const uint8_t *)data, len, mac) : -1;
+    net_unlock();
+    return rc < 0 ? -1 : (int)len;
+}
+
+/* One datagram (up to max bytes; the rest of it is dropped, as on Linux).
+ * Returns its length, or -1 when none came within timeout_ms. */
+int udp_recvfrom(int id, void *buf, size_t max, int timeout_ms, uint32_t *ip, uint16_t *port)
+{
+    if (id < 0 || id >= LUDP_SOCKS || !g_ludp[id].used) return -1;
+    net_lock();
+    uint64_t deadline = g_kstate.uptime_ticks + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0) / 10;
+    while (g_ludp[id].used && !g_ludp[id].count && g_kstate.uptime_ticks < deadline)
+        net_wait_tick();
+    int n = -1;
+    if (g_ludp[id].used && g_ludp[id].count) {
+        int h = g_ludp[id].head;
+        n = g_ludp[id].q[h].len < max ? g_ludp[id].q[h].len : (int)max;
+        memcpy(buf, g_ludp[id].q[h].data, (size_t)n);
+        if (ip) *ip = g_ludp[id].q[h].sip;
+        if (port) *port = g_ludp[id].q[h].sport;
+        g_ludp[id].head = (h + 1) % LUDP_QUEUE;
+        g_ludp[id].count--;
+    }
+    net_unlock();
+    return n;
+}
+
+/* UTC from an internet time server (SNTP, RFC 4330). */
+int ntp_utc(int64_t *utc)
+{
+    static const char *const servers[] = { "pool.ntp.org", "time.google.com", "time.cloudflare.com" };
+    for (int i = 0; i < 3; i++) {
+        uint32_t ip;
+        if (dns_resolve(servers[i], &ip) != 0) continue;
+        int s = udp_open();
+        if (s < 0) return -1;
+        uint8_t pkt[48] = { 0x23 };                 /* version 4, client */
+        int n = -1;
+        for (int attempt = 0; attempt < 2 && n < 48; attempt++) {
+            udp_sendto(s, ip, 123, pkt, sizeof(pkt));
+            uint8_t r[64];
+            n = udp_recvfrom(s, r, sizeof(r), 3000, NULL, NULL);
+            if (n >= 48 && (r[0] & 7) == 4) {
+                uint32_t sec = (uint32_t)r[40] << 24 | (uint32_t)r[41] << 16 | (uint32_t)r[42] << 8 | r[43];
+                if (sec) { udp_close(s); *utc = (int64_t)sec - 2208988800LL; return 0; }
+            }
+            n = -1;
+        }
+        udp_close(s);
+    }
+    return -1;
+}
+
 void tcp_close(int id)
 {
+    if (id >= TCP_LOCAL_BASE) { linux_local_close(id - TCP_LOCAL_BASE); return; }
     if (id < 0 || id >= TCP_SOCKS) return;
     net_lock();
     tcp_sock_t *s = &g_tcp[id];

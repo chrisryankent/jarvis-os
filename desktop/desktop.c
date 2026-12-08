@@ -241,15 +241,17 @@ static void panel_draw(void)
 
     if (!shut) {
         /* the assistant: its real state */
-        const char *st = ui_shell_get_status();
+        const char *st = assistant_enabled() ? ui_shell_get_status() : "OFF";
         fb_blend_rounded_rect(x + 10, y + 46, w - 20, 48, 8, g_panel.hover == -3 ? 0x00FFFFFF : 0x00080C1E, g_panel.hover == -3 ? 34 : 110);
         ui_orb(x + 30, y + 70, 12, ui_shell_get_mic_level());
-        fb_text(x + 50, y + 52, "JARVIS", T(TEXT), FONT_UI_BOLD);
+        fb_text(x + 50, y + 52, assistant_name(), T(TEXT), FONT_UI_BOLD);
         char line[40];
-        snprintf(line, sizeof(line), "%s", ai_host_online() ? "Brain online" : kernel_safe_mode() ? "Off (Safe Mode)" : "Built-in commands");
+        snprintf(line, sizeof(line), "%s", kernel_safe_mode() ? "Off (Safe Mode)" : !assistant_enabled() ? "AI off: click to set up"
+                                     : ai_host_online() ? "Brain online" : "Built-in commands");
         fb_text(x + 50, y + 68, line, T(TEXT_DIM), FONT_SMALL);
         int sw = fb_text_width_font(st, FONT_SMALL);
-        if (sw < w - 110) fb_text(x + w - 18 - sw, y + 54, st, UI_NEON_CYAN, FONT_SMALL);
+        if (sw < w - 110 && sw < w - 70 - fb_text_width_font(assistant_name(), FONT_UI_BOLD))
+            fb_text(x + w - 18 - sw, y + 54, st, assistant_enabled() ? UI_NEON_CYAN : T(TEXT_DIM), FONT_SMALL);
         fb_blend_rect(x + 14, y + 104, w - 28, 1, 0x00FFFFFF, 30);
         fb_text(x + 16, y + 112, "Apps", T(TEXT), FONT_MEDIUM);
     }
@@ -280,7 +282,10 @@ static int panel_click(int px, int py)
     int hit = panel_hit(px, py);
     if (hit == -1) return 0;
     if (hit == -2) { setting_set_int("panel_collapsed", !panel_collapsed()); g_panel.hover = -1; }
-    else if (hit == -3) desktop_app_launch(desktop_app_find("JARVIS"));
+    else if (hit == -3) {
+        if (assistant_enabled()) desktop_app_launch(desktop_app_find("assistant"));
+        else settings_show_assistant();
+    }
     else if (hit >= 0 && hit < g_panel.count) desktop_app_activate(g_panel.app[hit]);
     desktop_invalidate();
     return 1;
@@ -390,7 +395,7 @@ static void widgets_draw(void)
     if (ya + 70 < H - TASKBAR_H) {
         char title[64];
         ui_glass(x, ya, WIDGET_W, 70, 10);
-        snprintf(title, sizeof(title), "AI Activity  \x80  %s", ui_shell_get_status());
+        snprintf(title, sizeof(title), "AI Activity  \x80  %s", assistant_enabled() ? ui_shell_get_status() : "OFF");
         ui_text_fit(x + 12, ya + 8, WIDGET_W - 24, title, T(TEXT));
         int bw = (WIDGET_W - 24) / CPU_SAMPLES;
         for (int i = 0; i < g_wd.mic_n; i++) {
@@ -580,7 +585,7 @@ int desktop_handle_click(int x, int y)
     switch (widgets_hit(x, y)) {
     case 1: shell_flyout_toggle(FLY_QUICK); return -2;
     case 2: shell_flyout_toggle(FLY_CALENDAR); return -2;
-    case 3: desktop_app_launch(desktop_app_find("JARVIS")); return -2;
+    case 3: desktop_app_launch(desktop_app_find("assistant")); return -2;
     default: break;
     }
 
@@ -786,7 +791,10 @@ static void desktop_menu_action(int id, void *ctx)
     case CTX_SHOW_DESKTOP:  wm_minimize_all(); break;
     case CTX_OPEN_TERMINAL: desktop_app_launch(desktop_app_find("Terminal")); break;
     case CTX_OPEN_FILES:    desktop_app_launch(desktop_app_find("Files")); break;
-    case CTX_ASK_JARVIS:    desktop_app_launch(desktop_app_find("JARVIS")); break;
+    case CTX_ASK_JARVIS:
+        if (assistant_enabled()) desktop_app_launch(desktop_app_find("assistant"));
+        else settings_show_assistant();
+        break;
     case CTX_SETTINGS:      desktop_app_launch(desktop_app_find("Settings")); break;
     case CTX_TOGGLE_THEME:
         theme_set_mode(theme_get_mode() == THEME_DARK ? THEME_LIGHT : THEME_DARK);
@@ -831,14 +839,16 @@ void desktop_context_open(int x, int y)
         return;
     }
 
-    static const ui_menu_item_t items[] = {
+    static char ask_label[40];
+    snprintf(ask_label, sizeof(ask_label), assistant_enabled() ? "Ask %s" : "Set up the AI", assistant_name());
+    ui_menu_item_t items[] = {
         { "Refresh",              CTX_REFRESH,       0, 0 },
         { "Show desktop",         CTX_SHOW_DESKTOP,  0, 0 },
         { "New folder",           CTX_NEW_FOLDER,    0, 1 },
         { "New text document",    CTX_NEW_TEXT,      0, 0 },
         { "Open Terminal",        CTX_OPEN_TERMINAL, 0, 1 },
         { "Open Files",           CTX_OPEN_FILES,    0, 0 },
-        { "Ask JARVIS",           CTX_ASK_JARVIS,    0, 0 },
+        { ask_label,              CTX_ASK_JARVIS,    0, 0 },
         { "Switch light / dark",  CTX_TOGGLE_THEME,  0, 1 },
         { "Personalize",          CTX_SETTINGS,      0, 0 },
     };

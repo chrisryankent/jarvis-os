@@ -16,4 +16,13 @@ I hear you through the microphone and answer out loud.
 Say cursor up, down, left or right, or say click.
 You can say: open files, open terminal, open settings, status, lock, or shut down.
 Sorry, I didn't catch that. Say help to hear what I can do.
+My language model is still starting. I can already open and close apps.
 Shutting down. Goodbye.
+# Sign-in (desktop/login.c): pre-recorded so the sign-in voice is the same
+# as JARVIS's live voice even while the voice engine is still loading.
+Please say your passphrase, or type your PIN or password.
+Please say your passphrase.
+That didn't match. Please say it again, or type your PIN.
+That didn't match. Please say it again.
+Voice sign-in is paused after several misses. Please type your PIN or password.
+Say a command.

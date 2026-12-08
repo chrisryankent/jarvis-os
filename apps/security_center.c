@@ -63,6 +63,10 @@ void security_draw_callback(wm_window_t *win, uint32_t *framebuffer)
 void security_event_callback(wm_window_t *win, wm_input_event_t *event)
 {
     (void)win;
+    if (event->type == IE_TEXT_INPUT && (event->data.text.ch == 'l' || event->data.text.ch == 'L')) {
+        desktop_lock();                                       /* L: Lock now */
+        return;
+    }
     if (event->type == IE_MOUSE_DOWN && event->data.mouse.button == 1 &&
         ui_hit(event->data.mouse.x, event->data.mouse.y, 16, 72 + 3 * 62 + 70, 120, 34))
         desktop_lock();

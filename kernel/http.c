@@ -16,6 +16,8 @@
 #include <string.h>
 #include <stdio.h>
 
+/* Bodies kept in memory (web pages, pictures, package indexes) stop here.
+ * Downloads with a save_path have no limit: they go straight to the file. */
 #define HTTP_MAX_BODY   (64u * 1024 * 1024)
 #define HTTP_SLOTS      8
 
@@ -139,32 +141,48 @@ void http_free(http_req_t *r)
     r->len = r->cap = 0;
 }
 
-/* In-place decoding of a chunked body. */
-static void dechunk(http_req_t *r)
+/* The body as it arrives: into memory, or (save_path) straight into the
+ * file, decoding "Transfer-Encoding: chunked" on the way. */
+typedef struct {
+    http_req_t *r;
+    int fd;                         /* >= 0: writing the file */
+    int chunked, state;             /* CH_* */
+    uint64_t left;                  /* bytes left in the current chunk */
+} sink_t;
+enum { CH_SIZE, CH_EXT, CH_DATA, CH_DATA_END, CH_DONE };
+
+static int sink_raw(sink_t *k, const uint8_t *d, size_t n)
 {
-    uint8_t *in = r->data, *out = r->data;
-    size_t i = 0, o = 0;
-    while (i < r->len) {
-        size_t sz = 0;
-        int digits = 0;
-        while (i < r->len) {
-            char c = (char)in[i];
-            int d = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
-            if (d < 0) break;
-            sz = sz * 16 + (size_t)d;
-            i++;
-            digits = 1;
+    if (!n) return 0;
+    if (k->fd < 0) return body_append(k->r, d, n);
+    if (vfs_write(k->fd, d, n) != (int)n) return -1;
+    k->r->len += n;
+    return 0;
+}
+
+static int sink_put(sink_t *k, const uint8_t *d, size_t n)
+{
+    if (!k->chunked) return sink_raw(k, d, n);
+    size_t i = 0;
+    while (i < n && k->state != CH_DONE) {
+        if (k->state == CH_SIZE) {
+            char c = (char)d[i];
+            int v = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
+            if (v >= 0) { k->left = k->left * 16 + (uint64_t)v; i++; }
+            else k->state = CH_EXT;
+        } else if (k->state == CH_EXT) {           /* extensions, then CRLF */
+            if (d[i++] == '\n') k->state = k->left ? CH_DATA : CH_DONE;
+        } else if (k->state == CH_DATA) {
+            size_t take = n - i < k->left ? n - i : (size_t)k->left;
+            if (sink_raw(k, d + i, take)) return -1;
+            i += take;
+            k->left -= take;
+            if (!k->left) k->state = CH_DATA_END;
+        } else {                                    /* CRLF after the data */
+            if (d[i++] == '\n') { k->state = CH_SIZE; k->left = 0; }
         }
-        while (i < r->len && in[i] != '\n') i++;           /* extensions, CRLF */
-        i++;
-        if (!digits || !sz) break;
-        if (i + sz > r->len) sz = r->len - i;
-        memmove(out + o, in + i, sz);
-        o += sz;
-        i += sz + 2;
     }
-    r->len = o;
-    if (r->data) r->data[o] = 0;
+    return 0;
 }
 
 static int g_http_lock = -1;
@@ -172,6 +190,7 @@ static int g_http_lock = -1;
 /* One request/response. 0 done, 1 redirect (r->url updated), -1 failed. */
 static int fetch_once(http_req_t *r)
 {
+    sink_t k = { r, -1, 0, CH_SIZE, 0 };            /* before any "goto fail" */
     int https, port;
     char host[256], path[1024];
     if (http_parse_url(r->url, &https, host, sizeof(host), &port, path, sizeof(path))) { snprintf(r->err, sizeof(r->err), "not a web address"); return -1; }
@@ -202,11 +221,23 @@ static int fetch_once(http_req_t *r)
 
     static char req[4096];
     int post = !strcmp(r->method, "POST");
-    int rl = snprintf(req, sizeof(req), "%s %s HTTP/1.1\r\nHost: %s%s\r\nUser-Agent: Mozilla/5.0 (Kryzen OS) JarvisBrowser/1.0\r\n"
+    int rl = snprintf(req, sizeof(req), "%s %s HTTP/1.1\r\nHost: %s%s\r\nUser-Agent: %s\r\n"
                       "Accept: text/html,text/plain,image/png,image/jpeg,*/*;q=0.8\r\nAccept-Encoding: identity\r\nAccept-Language: en\r\n"
                       "Connection: close\r\n%s%s%s",
-                      post ? "POST" : "GET", path, host, "", post ? "Content-Type: application/x-www-form-urlencoded\r\n" : "", "", "");
+                      post ? "POST" : "GET", path, host, "",
+                      "Mozilla/5.0 (Kryzen OS) JarvisBrowser/1.0", post ? "Content-Type: application/x-www-form-urlencoded\r\n" : "", "", "");
     if (post) rl += snprintf(req + rl, sizeof(req) - (size_t)rl, "Content-Length: %u\r\n", (unsigned)r->post_len);
+    /* a download that was cut off carries on where its .part file ends */
+    char part[sizeof(r->save_path) + 8];
+    uint64_t resume = 0;
+    if (r->save_path[0]) {
+        snprintf(part, sizeof(part), "%s.part", r->save_path);
+        long have = vfs_exists(part) ? vfs_size(part) : 0;
+        if (have > 0 && !post) {
+            resume = (uint64_t)have;
+            rl += snprintf(req + rl, sizeof(req) - (size_t)rl, "Range: bytes=%llu-\r\n", (unsigned long long)resume);
+        }
+    }
     rl += snprintf(req + rl, sizeof(req) - (size_t)rl, "\r\n");
     int sent = t ? tls_write(t, req, (size_t)rl) : tcp_send(sock, req, (size_t)rl);
     if (!sent && post && r->post_len) sent = t ? tls_write(t, r->post, r->post_len) : tcp_send(sock, r->post, r->post_len);
@@ -262,27 +293,56 @@ static int fetch_once(http_req_t *r)
         tcp_close(sock);
         return 1;
     }
-    r->expected = have_len && !chunked ? clen : 0;
-    if (r->expected > HTTP_MAX_BODY) { snprintf(r->err, sizeof(r->err), "the file is larger than 64 MB"); goto fail; }
-    r->len = 0;
+    if (r->status == 416 && resume) {               /* the .part is not a prefix of this file any more */
+        vfs_delete(part);
+        if (t) tls_close(t);
+        tcp_close(sock);
+        return 1;                                    /* again, from the start */
+    }
+    k.chunked = chunked;
+    uint64_t base = 0;
+    if (r->save_path[0] && (r->status == 200 || r->status == 206)) {
+        /* straight to disk, as it arrives: no size limit but the disk's */
+        int append = r->status == 206 && resume;
+        k.fd = vfs_open(part, VFS_FLAG_WRITE | VFS_FLAG_CREATE | (append ? VFS_FLAG_APPEND : VFS_FLAG_TRUNC));
+        if (k.fd < 0) { snprintf(r->err, sizeof(r->err), "could not write %s", part); goto fail; }
+        base = append ? resume : 0;
+        r->streamed = 1;
+        r->len = base;
+        r->expected = have_len && !chunked ? base + clen : 0;
+    } else {
+        r->expected = have_len && !chunked ? clen : 0;
+        if (r->expected > HTTP_MAX_BODY) { snprintf(r->err, sizeof(r->err), "too large to open here (%u MB): download it instead", (unsigned)(r->expected >> 20)); goto fail; }
+        r->len = 0;
+    }
     size_t first = hlen - (size_t)(body_start - head);
-    if (first && body_append(r, (uint8_t *)body_start, first)) { snprintf(r->err, sizeof(r->err), "out of memory"); goto fail; }
+    if (sink_put(&k, (uint8_t *)body_start, first)) { snprintf(r->err, sizeof(r->err), k.fd >= 0 ? "the disk is full" : "out of memory"); goto fail; }
     snprintf(r->phase, sizeof(r->phase), "Receiving from %s", host);
-    while (!r->cancel && !(have_len && !chunked && r->len >= clen)) {
+    while (!r->cancel && !(have_len && !chunked && r->len - base >= clen) && !(chunked && k.state == CH_DONE)) {
         int n = t ? tls_read(t, buf, sizeof(buf), 30000) : tcp_recv(sock, buf, sizeof(buf), 30000);
         if (n == 0) break;
-        if (n < 0) {
-            if (have_len && r->len < clen) { snprintf(r->err, sizeof(r->err), "the connection was lost after %u KB", (unsigned)(r->len >> 10)); goto fail; }
-            break;
+        if (n < 0) break;
+        if (sink_put(&k, buf, (size_t)n)) {
+            snprintf(r->err, sizeof(r->err), k.fd >= 0 ? "the disk is full" : "too large to open here (over 64 MB): download it instead");
+            goto fail;
         }
-        if (body_append(r, buf, (size_t)n)) { snprintf(r->err, sizeof(r->err), "the file is too large (over 64 MB) or memory is full"); goto fail; }
     }
     if (r->cancel) { snprintf(r->err, sizeof(r->err), "cancelled"); goto fail; }
-    if (chunked) dechunk(r);
+    if ((have_len && !chunked && r->len - base < clen) || (chunked && k.fd >= 0 && k.state != CH_DONE)) {
+        snprintf(r->err, sizeof(r->err), "the connection was lost after %llu KB", (unsigned long long)(r->len >> 10));
+        goto fail;
+    }
+    if (k.fd >= 0) {                                 /* complete: the .part becomes the file */
+        vfs_close(k.fd);
+        k.fd = -1;
+        if (vfs_exists(r->save_path)) vfs_delete(r->save_path);
+        if (vfs_rename(part, r->save_path) != 0) { snprintf(r->err, sizeof(r->err), "could not save %s", r->save_path); goto fail; }
+    }
     if (t) tls_close(t);
     tcp_close(sock);
     return 0;
 fail:
+    if (k.fd >= 0) vfs_close(k.fd);                  /* the .part stays: the next try resumes it */
     if (t) tls_close(t);
     tcp_close(sock);
     return -1;
@@ -297,16 +357,28 @@ static void http_worker(void)
     kmutex_unlock(g_http_lock);
     if (!r) return;
     int rc = -1;
-    for (r->redirects = 0; r->redirects < 9; r->redirects++) {
-        rc = fetch_once(r);
-        if (rc != 1) break;
+    r->streamed = 0;
+    /* A download into a file that stops part way resumes where it stopped
+     * (an HTTP Range request), for as long as it keeps making progress. */
+    for (int tries = 0;; ) {
+        uint64_t before = r->len;
+        for (r->redirects = 0; r->redirects < 9; r->redirects++) {
+            rc = fetch_once(r);
+            if (rc != 1) break;
+        }
+        if (rc != -1 || !r->streamed || r->cancel || tries >= 40) break;
+        tries += r->len > before ? 1 : 8;           /* no progress at all: give up sooner */
+        if (tries >= 40) break;
+        snprintf(r->phase, sizeof(r->phase), "Connection lost at %llu MB: resuming", (unsigned long long)(r->len >> 20));
+        kthread_sleep(300);
+        r->err[0] = 0;
     }
     if (rc == 1) snprintf(r->err, sizeof(r->err), "too many redirects");
     if (rc == 0 && r->save_path[0] && r->status >= 400) {
         snprintf(r->err, sizeof(r->err), "the server answered HTTP %d%s", r->status, r->status == 404 ? " (not found)" : r->status == 403 ? " (forbidden)" : "");
         rc = -1;
     }
-    if (rc == 0 && r->save_path[0]) {
+    if (rc == 0 && r->save_path[0] && !r->streamed) {
         snprintf(r->phase, sizeof(r->phase), "Saving");
         if (vfs_write_file(r->save_path, r->data ? r->data : (uint8_t *)"", r->len) != 0) { snprintf(r->err, sizeof(r->err), "could not save %s", r->save_path); rc = -1; }
     }

@@ -9,7 +9,7 @@
  * the conversation memory store.
  *
  * [MODEL_SLOT:LLM_BRAIN]
- *   Place any HuggingFace CausalLM model in: /jarvis/models/brain/
+ *   Place any HuggingFace CausalLM model in: /kryzen/models/brain/
  *   Supported formats: GGUF (via llama.cpp embedded), safetensors
  *   Recommended: Llama-3.2-3B-Instruct, Qwen2.5-7B, Phi-3-mini
  *   The runtime auto-detects config.json and tokenizer.json.
@@ -20,6 +20,12 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+
+extern "C" {
+void sys_format_clock(char *buf, size_t n);        /* desktop/sysutil.c */
+void sys_format_date_long(char *buf, size_t n);
+int  ai_host_loading(void);                         /* kernel/ai_tools.c */
+}
 
 /* ============================================================================
  * JARVIS SYSTEM PROMPT
@@ -148,10 +154,23 @@ static void fallback_reply(const char *user_input, char *out_buf, size_t out_max
         copy_reply(out_buf, out_max, "I hear you through the microphone and answer out loud.");
     } else if (has_phrase(normalized, "cursor") || has_phrase(normalized, "mouse")) {
         copy_reply(out_buf, out_max, "Say cursor up, down, left or right, or say click.");
+    } else if (has_phrase(normalized, "what time") || has_phrase(normalized, "the time") ||
+               has_phrase(normalized, "what day") || has_phrase(normalized, "the date") ||
+               has_phrase(normalized, "what date") || has_phrase(normalized, "today")) {
+        char clock[16], date[48], reply[96];
+        sys_format_clock(clock, sizeof(clock));
+        sys_format_date_long(date, sizeof(date));
+        if (has_phrase(normalized, "time")) snprintf(reply, sizeof(reply), "It's %s, %s.", clock, date);
+        else snprintf(reply, sizeof(reply), "Today is %s.", date);
+        copy_reply(out_buf, out_max, reply);
     } else if (has_phrase(normalized, "help") ||
                has_phrase(normalized, "what can you do")) {
         copy_reply(out_buf, out_max,
             "You can say: open files, open terminal, open settings, status, lock, or shut down.");
+    } else if (ai_host_loading()) {
+        /* it was heard fine; only the model that would understand it is not up yet */
+        copy_reply(out_buf, out_max,
+            "My language model is still starting. I can already open and close apps.");
     } else {
         copy_reply(out_buf, out_max, "Sorry, I didn't catch that. Say help to hear what I can do.");
     }
@@ -196,10 +215,10 @@ public:
 
         if (who[0] != '\0') {
             snprintf(greeting, sizeof(greeting),
-                     "JARVIS ready, %s. Say a command.", who);
+                     "%s ready, %s. Say a command.", assistant_name(), who);
         } else {
             snprintf(greeting, sizeof(greeting),
-                     "JARVIS ready. Say a command.");
+                     "%s ready. Say a command.", assistant_name());
         }
 
         append_context(Role::ASSISTANT, greeting);
@@ -239,8 +258,8 @@ public:
             return load_safetensors(model_dir);
         }
 
-        terminal_puts("[AI] WARNING: No model found. Running in stub mode.\n");
-        terminal_puts("[AI] Place model files in /jarvis/models/brain/\n");
+        terminal_puts("[AI] No model file in the system image; built-in replies until the host language model connects\n");
+        terminal_puts("[AI] Place model files in /kryzen/models/brain/\n");
         model_loaded_ = false;
         return false;
     }
@@ -463,7 +482,7 @@ private:
          */
         model_loaded_ = true;  /* model file is visible */
         inference_runtime_ready_ = false;
-        terminal_puts("[AI] GGUF model loaded (stub; using fallback dialogue until llama runtime is linked)\n");
+        terminal_puts("[AI] GGUF model file present; it runs on the host (voice bridge). Built-in replies until it connects\n");
         return true;
     }
 
@@ -480,14 +499,16 @@ private:
          */
         model_loaded_ = true;
         inference_runtime_ready_ = false;
-        terminal_puts("[AI] SafeTensors model loaded (stub; using fallback dialogue until tensor runtime is linked)\n");
+        terminal_puts("[AI] SafeTensors model file present; not run inside the OS. Built-in replies until the host language model connects\n");
         return true;
     }
 
+    /* A model counts as present only when the file really holds data. An
+     * empty placeholder is not a model: the manifest used to create 94 of
+     * them, and this check then reported a 2 GB brain that was not there. */
     bool file_exists(const char *path)
     {
-        /* Kernel file check via VFS */
-        return vfs_stat(path) == 0;
+        return vfs_size(path) > 0;
     }
 
     /* ---- Member data ----------------------------------------------------- */
@@ -509,7 +530,7 @@ void ai_brain_thread(void)
     g_runtime.init(
         g_kstate.model_vaddr,
         g_kstate.model_pool_size,
-        "/jarvis/models/brain"
+        "/kryzen/models/brain"
     );
     g_kstate.ai_ready = 1;
     terminal_puts("[AI] Brain thread running\n");
@@ -550,7 +571,7 @@ void ai_core_infer(const char *prompt, size_t len)
     g_runtime.init(
         g_kstate.model_vaddr,
         g_kstate.model_pool_size,
-        "/jarvis/models/brain"
+        "/kryzen/models/brain"
     );
     g_runtime.infer(bounded_prompt, response, sizeof(response));
 
@@ -570,7 +591,7 @@ void ai_brain_start(void)
     g_runtime.init(
         g_kstate.model_vaddr,
         g_kstate.model_pool_size,
-        "/jarvis/models/brain"
+        "/kryzen/models/brain"
     );
 }
 

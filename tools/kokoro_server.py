@@ -34,6 +34,14 @@ LOG = ROOT / "voice" / "kokoro.log"
 SOCKET = f"/tmp/jarvis-kokoro-{os.getuid()}.sock"
 LOCK = f"/tmp/jarvis-kokoro-{os.getuid()}.lock"
 DEFAULT_VOICE = "bm_george"            # British English, male
+# The two voices a user can pick in JARVIS OS (Settings > Assistant > Voice).
+VOICES = {"male": "bm_george", "female": "bf_emma"}
+
+
+def cache_dir_for(voice: str) -> Path:
+    """Pre-recorded fixed sentences, one folder per voice. The default voice
+    keeps the original folder name, so existing recordings stay in use."""
+    return ROOT / "voice" / ("cache-live" if voice == DEFAULT_VOICE else f"cache-live-{voice}")
 
 
 def write_wav(path: str, samples, rate: int = 24000) -> None:
@@ -62,10 +70,21 @@ def serve(voice: str) -> int:
     started = time.time()
     model = KModel(config=str(MODEL_DIR / "config.json"),
                    model=str(MODEL_DIR / "kokoro-v1_0.pth")).eval()
-    lang = "b" if voice.startswith("b") else "a"
-    pipeline = KPipeline(lang_code=lang, model=model)
-    voice_path = str(MODEL_DIR / "voices" / f"{voice}.pt")
-    list(pipeline("Ready.", voice=voice_path))            # warm-up
+    pipelines: dict = {}
+
+    def pipeline_for(v: str):
+        """British voices (b*) and American ones (a*) need their own
+        pronunciation; the model itself is shared."""
+        lang = "b" if v.startswith("b") else "a"
+        if lang not in pipelines:
+            pipelines[lang] = KPipeline(lang_code=lang, model=model)
+        return pipelines[lang]
+
+    def voice_file(v: str) -> str:
+        path = MODEL_DIR / "voices" / f"{v}.pt"
+        return str(path if path.exists() else MODEL_DIR / "voices" / f"{voice}.pt")
+
+    list(pipeline_for(voice)("Ready.", voice=voice_file(voice)))     # warm-up
     print(f"[kokoro] ready ({voice}, loaded in {time.time() - started:.1f}s)", flush=True)
 
     if os.path.exists(SOCKET):
@@ -87,8 +106,9 @@ def serve(voice: str) -> int:
                         break
                     continue
                 t0 = time.time()
+                v = req.get("voice") or voice                  # each request may pick its voice
                 with torch.inference_mode():
-                    parts = [r.audio.numpy() for r in pipeline(req["text"], voice=voice_path, speed=1.0)
+                    parts = [r.audio.numpy() for r in pipeline_for(v)(req["text"], voice=voice_file(v), speed=1.0)
                              if r.audio is not None]
                 audio = np.concatenate(parts) if parts else np.zeros(2400, dtype=np.float32)
                 write_wav(req["out"], audio)
@@ -168,7 +188,7 @@ def render(phrases_file: str, voice: str) -> int:
     instantly (tools/voice/cache-live). Same cache key as the voice bridge."""
     import hashlib
     import re
-    cache = ROOT / "voice" / "cache-live"
+    cache = cache_dir_for(voice)
     cache.mkdir(parents=True, exist_ok=True)
     phrases = [l.strip() for l in open(phrases_file, encoding="utf-8") if l.strip() and not l.lstrip().startswith("#")]
     if not ensure_server(voice, 300):
@@ -178,7 +198,7 @@ def render(phrases_file: str, voice: str) -> int:
     for text in phrases:
         t = re.sub(r"[^a-z0-9]+", " ", text.lower().replace("'", ""))
         out = cache / f"{hashlib.sha1(' '.join(t.split()).encode()).hexdigest()[:16]}.wav"
-        if not out.exists() and request({"text": text, "out": str(out)}, 120) == "ok":
+        if not out.exists() and request({"text": text, "out": str(out), "voice": voice}, 120) == "ok":
             done += 1
     print(f"{done} phrase(s) recorded, {len(phrases)} in total, in {cache}")
     return 0
@@ -219,7 +239,7 @@ def main() -> int:
         return 0
     if not args.text or not args.out:
         p.error("--text and --out are required")
-    reply = request({"text": args.text, "out": args.out}, 120)
+    reply = request({"text": args.text, "out": args.out, "voice": args.voice}, 120)
     if reply != "ok":
         print(reply, file=sys.stderr)
         return 1

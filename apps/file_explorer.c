@@ -1438,6 +1438,13 @@ void explorer_event_callback(wm_window_t *win, wm_input_event_t *event)
     else if (ctrl && (k == 'x' || k == 'X')) fx_clip(1);
     else if (ctrl && (k == 'v' || k == 'V')) fx_paste();
     else if (ctrl && (k == 'f' || k == 'F')) { if (!fx_at_thispc()) fx.search_focus = 1; }
+    else if (ctrl && (mods & KMOD_SHIFT) && (k == 'n' || k == 'N')) { if (!fx_at_thispc() && !fx_in_trash()) fx_new_item(1); }
+    else if (ctrl && (k == 'r' || k == 'R')) fx_reload(NULL);
+    else if ((ctrl && (k == 'l' || k == 'L')) || (alt && (k == 'd' || k == 'D'))) {
+        fx.addr_focus = 1;                                    /* type a path */
+        snprintf(fx.addr, sizeof(fx.addr), "%s", fx_at_thispc() ? "" : fx.path);
+        fx.addr_len = (int)strlen(fx.addr);
+    }
     else if (alt && k == WM_KEY_LEFT)  fx_go_back();
     else if (alt && k == WM_KEY_RIGHT) fx_go_forward();
     else if (alt && k == WM_KEY_UP)    fx_go_up();

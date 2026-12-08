@@ -28,6 +28,7 @@ void ui_shell_login_click(int x, int y);
 #include "notifications.c"
 #include "wallpaper.c"
 #include "prefs.c"
+#include "shortcuts.c"
 #include "desktop.c"
 #include "taskbar.c"
 #include "flyouts.c"
@@ -46,7 +47,9 @@ void ui_shell_login_click(int x, int y);
 #include "../apps/photos.c"
 #include "../apps/clock.c"
 #include "../apps/regedit.c"
-#include "../apps/browser.c"
+#include "../apps/linuxdisplay.c"
+#include "../apps/torbrowser.c"
+#include "../apps/winapps.c"
 
 /* ---- App registry -------------------------------------------------------- */
 typedef wm_window_t *(*app_open_fn)(int x, int y, int w, int h);
@@ -60,8 +63,8 @@ typedef struct {
 
 static app_entry_t g_apps[] = {
     { { "Files",      ICON_FOLDER,   NULL }, file_explorer_open,  920, 560, "files file explorer this pc computer drives" },
-    { { "Terminal",   ICON_TERMINAL, NULL }, terminal_app_open,   820, 480, "terminal term console shell" },
-    { { "JARVIS",     ICON_JARVIS,   NULL }, assistant_app_open,  460, 500, "jarvis ai assistant voice" },
+    { { "Terminal",   ICON_TERMINAL, NULL }, terminal_app_open,   1060, 600, "terminal term console shell command" },
+    { { "AI",         ICON_JARVIS,   NULL }, assistant_app_open,  460, 500, "assistant ai jarvis controller voice" },
     { { "Security",   ICON_SHIELD,   NULL }, security_app_open,   470, 440, "security guard" },
     { { "Settings",   ICON_GEAR,     NULL }, settings_app_open,   1000, 600, "settings personalize" },
     { { "Calculator", ICON_CALC,     NULL }, calculator_app_open, 300, 430, "calculator calc" },
@@ -74,7 +77,9 @@ static app_entry_t g_apps[] = {
     { { "Clock",      ICON_CLOCK,    NULL }, clock_app_open,      520, 460, "clock alarm alarms timer stopwatch" },
     { { "Run",        ICON_TERMINAL, NULL }, run_app_open,        480, 170, "run" },
     { { "Registry Editor", ICON_REGEDIT, NULL }, regedit_app_open, 1000, 600, "regedit registry editor reg" },
-    { { "Browser",    ICON_BROWSER,  NULL }, browser_app_open,    1060, 640, "browser web internet chrome edge firefox www" },
+    { { "Tor Browser", ICON_BROWSER, NULL }, torbrowser_app_open, 620, 300, "tor browser web internet firefox chrome edge www" },
+    { { "Linux display", ICON_TERMINAL, NULL }, linuxdisplay_app_open, 1040, 680, "linux display x11 xorg x server gui vnc desktop" },
+    { { "Windows programs", ICON_PROGRAM, NULL }, winapps_app_open, 700, 460, "windows exe msi wine word office program software install" },
 };
 #define APP_COUNT ((int)(sizeof(g_apps) / sizeof(g_apps[0])))
 
@@ -271,7 +276,8 @@ void desktop_ask_jarvis(const char *text)
 {
     if (!text || !*text) return;
 
-    desktop_app_launch(desktop_app_find("JARVIS"));
+    desktop_app_launch(desktop_app_find("assistant"));
+    if (!assistant_enabled()) return;           /* its window offers to set it up */
 
     static ipc_message_t msg;       /* 4 KB payload: keep it off the stack */
     size_t len = strlen(text);
@@ -279,6 +285,7 @@ void desktop_ask_jarvis(const char *text)
 
     memset(&msg, 0, sizeof(msg));
     msg.type = IPC_VOICE_INPUT;
+    msg.sender_pid = IPC_SENDER_KEYBOARD;       /* typed: allowed with voice commands off */
     memcpy(msg.payload, text, len);
     msg.payload_len = len;
     ipc_send(&msg);
@@ -291,6 +298,11 @@ void desktop_apply_settings(void)
     theme_set_accent(setting_get_int("accent", 0));
     theme_set_wallpaper(setting_get_int("wallpaper", 0));
     sys_set_clock_24h(setting_get_int("clock_24h", 1));
+    {   /* the keyboard layout chosen during installation */
+        char kb[16];
+        setting_get("kbd_layout", kb, sizeof(kb));
+        kbd_layout_set(kbd_layout_by_id(kb));
+    }
     ui_shell_set_mouse(setting_get_int("mouse_speed", 2), setting_get_int("mouse_swap", 0));
     audio_set_volume(setting_get_int("volume", 80));
     ai_tools_set_ask_first(setting_get_int("ai_ask_first", 0));
@@ -335,13 +347,77 @@ static void desktop_display_changed(void)
     desktop_invalidate();
 }
 
+/* What the host side (voice bridge, language model, voice) must know. With
+ * ai=0 the host does not load the language model; with mic=0 it does not
+ * open the microphone at all. */
 void desktop_send_host_prefs(void)
 {
-    char p[32];
+    char p[48];
+    snprintf(p, sizeof(p), "name=%s", assistant_has_name() ? assistant_name() : "");
+    ai_host_pref(p);
+    ai_host_pref(assistant_voice_female() ? "voice=female" : "voice=male");
     snprintf(p, sizeof(p), "web=%d", setting_get_int("ai_web", 1));
     ai_host_pref(p);
     snprintf(p, sizeof(p), "volume=%d", setting_get_int("voice_volume", 100));
     ai_host_pref(p);
+    /* With the online voice, this PC hears for itself (kernel/ai_online.c). */
+    ai_host_pref(assistant_listening() && !ai_online_speech_ready() ? "listen=1" : "listen=0");
+    ai_host_pref(assistant_voice_signin() ? "signin_voice=1" : "signin_voice=0");
+    /* The online model runs in this OS (kernel/ai_online.c) with the key
+     * that never leaves it except to the provider: the host's own online
+     * client stays off and holds no key. */
+    ai_host_pref("online_key=");
+    ai_host_pref("online=0");
+    ai_online_reload();                     /* sign-in, airplane mode or AI switch changed */
+    ai_host_pref(assistant_enabled() ? "ai=1" : "ai=0");
+}
+
+/* The assistant app shows the name the user gave it; its settings keys
+ * (taskbar pin, startup) keep the fixed key "JARVIS" so a rename keeps them. */
+static int assistant_app_index(void)
+{
+    for (int i = 0; i < APP_COUNT; i++)
+        if (g_apps[i].open == assistant_app_open) return i;
+    return -1;
+}
+
+const char *desktop_app_key(int index)
+{
+    if (index >= 0 && index == assistant_app_index()) return "JARVIS";
+    desktop_app_t *a = desktop_app_get(index);
+    /* the browser kept its key when it became Tor Browser: saved pins and
+     * startup settings ("Browser") still apply to it */
+    if (a && !strcmp(a->name, "Tor Browser")) return "Browser";
+    return a ? a->name : "";
+}
+
+static void desktop_assistant_refresh_name(void)
+{
+    int i = assistant_app_index();
+    if (i < 0) return;
+    g_apps[i].pub.name = assistant_name();
+    if (g_apps[i].pub.window)
+        snprintf(g_apps[i].pub.window->title, sizeof(g_apps[i].pub.window->title), "%s", assistant_name());
+}
+
+/* Settings > Assistant changed (turned on or off, renamed, new voice, voice
+ * commands): tell the host and redraw. announce: it was just turned on. */
+void desktop_assistant_changed(int announce)
+{
+    desktop_assistant_refresh_name();
+    desktop_send_host_prefs();
+    if (!assistant_enabled()) ui_shell_set_status("READY");
+    if (announce) {
+        char line[160];
+        snprintf(line, sizeof(line), assistant_listening()
+                     ? "Hello, I'm %s. Say my name before a command, or type to me in my window."
+                     : "Hello, I'm %s. Type to me in my window, or turn on voice commands in Settings.",
+                 assistant_name());
+        notification_show(assistant_name(), "The AI is on.", NOTIF_INFO, 6000);
+        ui_shell_display(line);
+        tts_speak(line, strlen(line));
+    }
+    desktop_invalidate();
 }
 
 /* Apps chosen in Settings > Apps > Startup open after each sign-in. */
@@ -349,7 +425,8 @@ static void run_startup_apps(void)
 {
     for (int i = 0; i < APP_COUNT; i++) {
         char key[48];
-        snprintf(key, sizeof(key), "startup_%s", g_apps[i].pub.name);
+        if (i == assistant_app_index() && !assistant_enabled()) continue;
+        snprintf(key, sizeof(key), "startup_%s", desktop_app_key(i));
         if (setting_get_int(key, 0)) desktop_app_launch(i);
     }
 }
@@ -407,8 +484,40 @@ static void power_screen(const char *text)
     fb_present();
 }
 
+static int window_still_open(wm_window_t *w)
+{
+    for (wm_window_t *x = g_wm_ctx.windows_head; x; x = x->next)
+        if (x == w) return 1;
+    return 0;
+}
+
+/* Before power-off or restart: ask every window to close, as clicking its X
+ * does. An app holding unsaved work (Notepad) stays open and asks Save /
+ * Don't save; then power-off waits instead of throwing the work away.
+ * Returns 1 when everything closed. */
+int desktop_close_windows_for_power(const char *action)
+{
+    wm_window_t *list[64];
+    int n = 0;
+    for (wm_window_t *w = g_wm_ctx.windows_head; w && n < 64; w = w->next) list[n++] = w;
+    for (int i = 0; i < n; i++)
+        if (window_still_open(list[i])) wm_request_close(list[i]);
+    wm_window_t *left = g_wm_ctx.windows_head;
+    if (!left) return 1;
+    char said[160];
+    snprintf(said, sizeof(said), "%s has unsaved changes. Save or discard them, then %s again.",
+             left->title[0] ? left->title : "An app", action);
+    terminal_printf("[POWER] Not yet: %s\n", said);
+    wm_set_focused(left);
+    ui_shell_display(said);
+    tts_speak(said, strlen(said));
+    g_ds.dirty = 1;
+    return 0;
+}
+
 void desktop_system_shutdown(void)
 {
+    if (!desktop_close_windows_for_power("shut down")) return;
     power_screen("Shutting down...");
     reg_flush();
     diskfs_sync();          /* nothing unsaved is lost */
@@ -417,6 +526,7 @@ void desktop_system_shutdown(void)
 
 void desktop_system_restart(void)
 {
+    if (!desktop_close_windows_for_power("restart")) return;
     power_screen("Restarting...");
     reg_flush();
     diskfs_sync();          /* nothing unsaved is lost */
@@ -449,7 +559,7 @@ void desktop_system_init(void)
     g_ds.dirty = 1;
 
     notification_show("Welcome to Kryzen OS",
-                      "Click Start, or open JARVIS and type 'help'.",
+                      "Click Start to open apps, or Settings to make it yours.",
                       NOTIF_INFO, 6000);
     terminal_puts("[DESKTOP] Desktop system ready\n");
 }
@@ -517,7 +627,7 @@ void desktop_system_render(void)
     /* Sign-in after each unlock: startup apps; idle: lock automatically. */
     static int was_desktop = 0;
     int is_desktop = ui_shell_is_desktop();
-    if (is_desktop && !was_desktop) { g_last_input_tick = now; run_startup_apps(); }
+    if (is_desktop && !was_desktop) { g_last_input_tick = now; desktop_assistant_refresh_name(); run_startup_apps(); }
     was_desktop = is_desktop;
     int idle_min = setting_get_int("lock_after_min", 0);
     if (is_desktop && idle_min > 0 && account_has_sign_in() && now - g_last_input_tick > (uint64_t)idle_min * 6000)
@@ -720,22 +830,41 @@ static int desktop_shortcut(uint32_t key, int mods)
         desktop_take_screenshot(saved, sizeof(saved));
         return 1;
     }
+    if ((mods & KMOD_CTRL) && (mods & KMOD_SHIFT) && key == WM_KEY_ESC) {
+        desktop_app_launch(desktop_app_find("Tasks"));
+        return 1;
+    }
     if (key == WM_KEY_SUPER_TAP || ((mods & KMOD_CTRL) && key == WM_KEY_ESC)) {
         taskbar_toggle_start_menu();
         return 1;
     }
 
+    if ((mods & KMOD_SUPER) && key >= '1' && key <= '9') {   /* the n-th app on the taskbar */
+        int want = (int)(key - '1');
+        for (int i = 0; i < desktop_app_builtin_count(); i++) {
+            if (!taskbar_is_pinned(i) || (!assistant_enabled() && !strcmp(desktop_app_key(i), "JARVIS"))) continue;
+            if (want-- == 0) { desktop_app_activate(i); break; }
+        }
+        return 1;
+    }
     if (mods & KMOD_SUPER) {
-        switch (lower((char)key)) {
+        static const struct { char k; const char *app; } open_keys[] = {
+            { 'e', "Files" }, { 't', "Terminal" }, { 'b', "Tor Browser" }, { 'w', "Notepad" }, { 'i', "Settings" },
+            { 'c', "Calculator" }, { 'p', "Photos" }, { 'k', "Clock" }, { 'o', "Apps" }, { 'u', "Disks" },
+            { 'x', "Device Manager" }, { 'h', "Security" }, { 'g', "Registry Editor" }, { 'r', "Run" },
+        };
+        char lk = lower((char)key);
+        for (size_t i = 0; i < sizeof(open_keys) / sizeof(open_keys[0]); i++)
+            if (lk == open_keys[i].k) { desktop_app_launch(desktop_app_find(open_keys[i].app)); return 1; }
+        switch (lk) {
+        case 's': if (!taskbar_is_start_menu_open()) taskbar_toggle_start_menu(); return 1;
+        case '/': settings_show_shortcuts();                           return 1;
+        case 'm':
         case 'd': wm_minimize_all();                                   return 1;
-        case 'e': desktop_app_launch(desktop_app_find("Files"));       return 1;
-        case 'i': desktop_app_launch(desktop_app_find("Settings"));    return 1;
-        case 'j': desktop_app_launch(desktop_app_find("JARVIS"));      return 1;
+        case 'j': desktop_app_launch(desktop_app_find("assistant"));      return 1;
         case 'l': desktop_lock();                                      return 1;
         case 'a': shell_flyout_toggle(FLY_QUICK);                      return 1;
         case 'n': shell_flyout_toggle(FLY_CALENDAR);                   return 1;
-        case 'x': desktop_app_launch(desktop_app_find("Device Manager")); return 1;
-        case 'r': desktop_app_launch(desktop_app_find("Run"));         return 1;
         default: break;
         }
     }

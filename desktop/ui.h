@@ -182,6 +182,10 @@ desktop_app_t *desktop_app_get(int index);
 void           desktop_app_launch(int index);      /* open, or focus if open  */
 void           desktop_app_activate(int index);    /* taskbar click behaviour */
 int            desktop_app_find(const char *name); /* -1 if unknown           */
+const char    *desktop_app_key(int index);         /* stable settings key (pins, startup) */
+void           desktop_assistant_changed(int announce); /* Settings > Assistant changed */
+void           settings_show_assistant(void);      /* open Settings > Assistant */
+void           settings_show_shortcuts(void);      /* open the keyboard shortcut list */
 
 /* Text clipboard shared by all apps (desktop/desktop_init.c). */
 void        clipboard_set(const char *text, size_t len);

@@ -693,7 +693,8 @@ static void defaults(void)
         { ".txt", "Notepad" }, { ".log", "Notepad" }, { ".md", "Notepad" }, { ".conf", "Notepad" }, { ".ini", "Notepad" },
         { ".c", "Notepad" }, { ".h", "Notepad" }, { ".py", "Notepad" }, { ".json", "Notepad" }, { ".csv", "Notepad" },
         { ".png", "Photos" }, { ".jpg", "Photos" }, { ".jpeg", "Photos" }, { ".bmp", "Photos" },
-        { ".html", "Browser" }, { ".htm", "Browser" }, { ".jpk", "Apps" }, { ".reg", "Registry Editor" },
+        { ".html", "Tor Browser" }, { ".htm", "Tor Browser" }, { ".jpk", "Apps" }, { ".reg", "Registry Editor" },
+        { ".exe", "Windows programs" }, { ".msi", "Windows programs" }, { ".lnk", "Windows programs" },
     };
     for (size_t i = 0; i < sizeof(assoc) / sizeof(assoc[0]); i++) {
         char p[64];
@@ -752,7 +753,8 @@ void reg_init(void)
             if (!e) break;
             p = e + 1;
         }
-        terminal_printf("[REG] New registry created%s%d setting(s) moved in\n", moved ? ", " : "", moved);
+        if (moved) terminal_printf("[REG] New registry created, %d setting(s) moved in\n", moved);
+        else       terminal_puts("[REG] New registry created\n");
         g_dirty = 1;
         reg_flush();
     }

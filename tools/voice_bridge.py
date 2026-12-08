@@ -5,6 +5,18 @@ Host microphone bridge for JARVIS OS.
 QEMU exposes COM2 as a Unix socket. This script connects to that socket and
 sends lines in the form `VOICE:<transcript>`. The guest treats those lines as
 microphone transcripts, separate from the COM1 debug terminal.
+
+The AI is opt-in on the guest (Settings > Assistant). The guest tells this
+bridge what is wanted with PREF lines, and nothing more runs than that:
+  PREF:ai=0/1            the language model is loaded only while 1
+  PREF:listen=0/1        voice commands on the desktop
+  PREF:signin_voice=0/1  a spoken passphrase on the sign-in screen
+  PREF:name=<name>       the name the user gave the AI: the wake word
+  PREF:voice=male/female the voice it speaks with
+  PREF:online=0/1, online_provider, online_model, online_url, online_key
+                         the online model (tools/online_models.py); the key is
+                         stored in JARVIS OS, held here in memory only, never printed
+With nothing to listen for, the microphone is closed (no pw-record running).
 """
 
 from __future__ import annotations
@@ -31,7 +43,46 @@ import time
 import wave
 from pathlib import Path
 
-DEFAULT_WAKE_WORDS = ("jarvis", "hey jarvis", "javis", "gavis", "travis")
+# Ways whisper writes "Jarvis", used only if the user named the AI that.
+JARVIS_SPELLINGS = ("javis", "jervis", "gavis", "travis", "jarvas", "jarves")
+FOLLOW_UP_SECONDS = 20.0              # after the AI speaks, answer without the wake word
+LOCKED = [True]                       # sign-in screen up (PREF:locked from JARVIS OS)
+# What the guest wants (PREF lines). Until it says, nothing is on.
+AI_ON = [False]
+LISTEN = [False]
+SIGNIN_VOICE = [False]
+AI_NAME = [""]                        # the name the user gave the AI ("" = none yet)
+VOICE_GENDER = ["male"]
+
+
+def mic_wanted() -> bool:
+    """The microphone is needed for a spoken passphrase (sign-in screen) or
+    for voice commands (desktop, AI on); otherwise it stays closed."""
+    if LOCKED[0]:
+        return SIGNIN_VOICE[0]
+    return AI_ON[0] and LISTEN[0]
+
+
+def wake_words() -> tuple[str, ...]:
+    name = AI_NAME[0].strip().lower()
+    if not name:
+        return ()
+    words = (name, f"hey {name}", f"ok {name}", f"okay {name}")
+    if name == "jarvis":
+        words += JARVIS_SPELLINGS
+    return words
+LAST_REPLY_END = [0.0]
+# Only a real answer opens the follow-up window. "Sorry, I didn't catch that"
+# and similar opened it too, so a TV playing nearby kept it open for ever:
+# its dialogue got an apology, the apology reopened the window, and so on.
+FOLLOW_UP_OPEN = [False]
+NON_ANSWERS = ("sorry, i didn't catch that", "my language model is still starting",
+               "that didn't match", "please say your passphrase", "voice sign-in is paused")
+
+
+def opens_follow_up(said: str) -> bool:
+    s = said.strip().lower()
+    return not any(s.startswith(p) for p in NON_ANSWERS)
 NOISE_TERMS = (
     "music",
     "dramatic",
@@ -63,16 +114,14 @@ VOICE_PROFILE = Path(__file__).resolve().parent / "voice" / "profile.json"
 # this the bridge heard JARVIS's own voice and answered it, forever.
 VOICE_VOLUME = [1.0]                  # Settings > System > Sound (JARVIS voice)
 SEND_LOCK = threading.Lock()          # the brain and the bridge share the socket
-BRAIN = None                          # (GuestLink, ask queue) when the language model runs
+BRAIN = None                          # (GuestLink, ask queue, ...) when the language model runs
+ONLINE = None                         # online_models.Online: settings for the online model
 SPEAKING = threading.Event()
 SPOKEN_LOCK = threading.Lock()
 RECENT_SPOKEN: collections.deque = collections.deque(maxlen=6)   # (time, normalized text)
 LAST_SPEECH_END = [0.0]
 
 SELF_AUDIO_TERMS = (
-    "jarvis ready",
-    "jarvis is ready",
-    "welcome jarvis user",
     "say a command",
     "what would you like to do",
 )
@@ -130,17 +179,72 @@ def phrase_key(text: str) -> str:
     return hashlib.sha1(normalize_text(text).encode()).hexdigest()[:16]
 
 
+FEMALE_VOICE = "bf_emma"              # Kokoro voice for "female" (same accent as bm_george)
+
+
+def profile_live_voice(profile: dict) -> str:
+    """The male live voice configured in profile.json (default bm_george)."""
+    cmd = profile.get("tts_cmd") or []
+    if "--voice" in cmd and cmd.index("--voice") + 1 < len(cmd):
+        return cmd[cmd.index("--voice") + 1]
+    return "bm_george"
+
+
+def current_voice(profile: dict) -> str:
+    return FEMALE_VOICE if VOICE_GENDER[0] == "female" else profile_live_voice(profile)
+
+
+def with_voice(cmd: list[str], voice: str) -> list[str]:
+    """The voice engine command with the chosen voice in place of the one
+    written in profile.json."""
+    cmd = list(cmd)
+    if "--voice" in cmd and cmd.index("--voice") + 1 < len(cmd):
+        cmd[cmd.index("--voice") + 1] = voice
+    return cmd
+
+
+def cache_dirs(profile: dict) -> list[str]:
+    """Pre-recorded sentences for the chosen voice. Male: your own cloned
+    voice first (cache_dir, `make voice-render`), then the live male voice
+    (live_cache_dir). Female: only its own folder (cache-live-bf_emma)."""
+    if VOICE_GENDER[0] == "female":
+        live = profile.get("live_cache_dir")
+        return [str(Path(live).parent / f"cache-live-{FEMALE_VOICE}")] if live else []
+    return [d for d in (profile.get("cache_dir"), profile.get("live_cache_dir")) if d]
+
+
 def cached_phrase(text: str, profile: dict) -> Path | None:
-    """A pre-recorded clip of exactly this sentence: in your own voice first
-    (cache_dir, `make voice-render`), else in the live voice (live_cache_dir,
-    `make voice-setup`)."""
-    for key in ("cache_dir", "live_cache_dir"):
-        cache = profile.get(key)
-        if cache:
-            path = Path(cache) / f"{phrase_key(text)}.wav"
-            if path.exists():
-                return path
+    """A pre-recorded clip of exactly this sentence, in the chosen voice."""
+    for cache in cache_dirs(profile):
+        path = Path(cache) / f"{phrase_key(text)}.wav"
+        if path.exists():
+            return path
     return None
+
+
+RENDERING = [False]
+
+
+def prerecord_voice(profile: dict) -> None:
+    """First time the female voice is chosen: record the fixed sentences
+    (voice_phrases.txt) in it, in the background at low priority, so they
+    then play instantly as they do for the male voice."""
+    if RENDERING[0] or VOICE_GENDER[0] != "female":
+        return
+    dirs = cache_dirs(profile)
+    cmd = profile.get("tts_cmd") or []
+    if not dirs or not any("kokoro_server.py" in c for c in cmd):
+        return
+    if Path(dirs[0]).is_dir() and any(Path(dirs[0]).glob("*.wav")):
+        return
+    phrases = Path(__file__).resolve().parent / "voice_phrases.txt"
+    if not phrases.exists():
+        return
+    RENDERING[0] = True
+    print(f"[bridge] recording the fixed sentences in the {FEMALE_VOICE} voice (background)", flush=True)
+    subprocess.Popen(["nice", "-n", "15", cmd[0], cmd[1], "--render", str(phrases), "--voice", FEMALE_VOICE],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                     start_new_session=True)
 
 
 def split_sentences(text: str) -> list[str]:
@@ -160,7 +264,7 @@ def synthesize(text: str, profile: dict, out: Path) -> bool:
         "ref_text": str(profile.get("reference_text", "")),
     }
     try:
-        cmd = [part.format(**values) for part in template]
+        cmd = [part.format(**values) for part in with_voice(template, current_voice(profile))]
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
     except (OSError, subprocess.SubprocessError, KeyError, IndexError) as exc:
         print(f"[bridge] voice engine failed ({exc}); using system voice", flush=True)
@@ -168,11 +272,46 @@ def synthesize(text: str, profile: dict, out: Path) -> bool:
     return out.exists()
 
 
+KOKORO_SOCKET = f"/tmp/jarvis-kokoro-{os.getuid()}.sock"
+LAST_WARM = [0.0]
+
+
+def live_voice_ready(profile: dict) -> bool:
+    """False while the Kokoro voice is still loading (its socket appears once
+    the model is in memory, ~15-30 s after start). Callers then speak with the
+    system voice at once instead of waiting for it on every sentence. If it
+    is not running at all it is started again in the background."""
+    if not any("kokoro_server.py" in part for part in profile.get("tts_cmd") or []):
+        return True                                  # another engine: no way to tell, just try it
+    if os.path.exists(KOKORO_SOCKET):
+        return True
+    warm = profile.get("warm_cmd")
+    if warm:
+        warm = with_voice(warm, current_voice(profile))
+    if warm and time.time() - LAST_WARM[0] > 60:     # one start at a time (it also holds a lock)
+        LAST_WARM[0] = time.time()
+        subprocess.Popen(warm, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+    return False
+
+
+def system_say(text: str) -> bool:
+    if not shutil.which("spd-say"):
+        return False
+    # -w: block until finished, so SPEAKING covers the whole utterance.
+    subprocess.run(["spd-say", "-w", "-r", "-15", "-t", "female1" if VOICE_GENDER[0] == "female" else "male1", text],
+                   check=False)
+    return True
+
+
 def speak_with_profile(text: str, profile: dict) -> bool:
     """Speak through the voice engine, one sentence at a time: the next
     sentence is synthesised while the current one plays, so a long reply
     starts after the first sentence instead of after the whole text.
-    Returns False if nothing could be synthesised (caller falls back)."""
+    Pre-recorded sentences play at once; a sentence the engine cannot make
+    (still loading, or it failed) is said with the system voice, and the
+    rest of the reply still follows. Returns False only if there is no
+    voice engine or player at all (caller falls back)."""
     if not profile.get("tts_cmd") or not shutil.which("pw-play"):
         return False
     sentences = split_sentences(text) or [text]
@@ -185,7 +324,7 @@ def speak_with_profile(text: str, profile: dict) -> bool:
                 cached = cached_phrase(sentence, profile)
                 if cached:
                     clips[i] = cached
-                else:
+                elif live_voice_ready(profile):
                     out = Path(tmp) / f"s{i}.wav"
                     clips[i] = out if synthesize(sentence, profile, out) else None
                 ready[i].set()
@@ -193,12 +332,13 @@ def speak_with_profile(text: str, profile: dict) -> bool:
         worker = threading.Thread(target=produce, daemon=True)
         worker.start()
         spoke = False
-        for i in range(len(sentences)):
+        for i, sentence in enumerate(sentences):
             ready[i].wait()
-            if clips[i] is None:
-                break
-            subprocess.run(["pw-play", "--volume", f"{VOICE_VOLUME[0]:.2f}", str(clips[i])], check=False)
-            spoke = True
+            if clips[i] is not None:
+                subprocess.run(["pw-play", "--volume", f"{VOICE_VOLUME[0]:.2f}", str(clips[i])], check=False)
+                spoke = True
+            elif system_say(sentence):
+                spoke = True
         worker.join(timeout=1)
         return spoke
 
@@ -219,9 +359,7 @@ def speak_host(text: str, wait: bool = True) -> None:
             return
         if speak_with_profile(text, profile):
             return
-        if shutil.which("spd-say"):
-            # -w: block until finished, so SPEAKING covers the whole utterance.
-            subprocess.run(["spd-say", "-w", "-r", "-15", "-t", "male1", text], check=False)
+        if system_say(text):
             return
         print(f"[bridge] host TTS unavailable, would say: {text}", flush=True)
     finally:
@@ -236,7 +374,10 @@ def is_echo_of_speech(text: str, window: float = 20.0) -> bool:
         return False
     now = time.time()
     with SPOKEN_LOCK:
-        recent = [spoken for when, spoken in RECENT_SPOKEN if now - when <= window]
+        # a long reply (or a slow transcription) can outlast the window
+        # measured from when it started: count from when speaking ended too
+        recent = [spoken for when, spoken in RECENT_SPOKEN
+                  if now - when <= window or now - LAST_SPEECH_END[0] <= 12.0]
     stop = {"the", "a", "an", "to", "is", "i", "im", "you", "it", "and", "of", "what", "get", "go", "now", "this", "that"}
     for spoken in recent:
         spoken_words = set(spoken.split())
@@ -279,12 +420,36 @@ def guest_reader(sock: socket.socket, args: argparse.Namespace, stop: threading.
                 continue
             if line.startswith("PREF:"):
                 key, _, val = line[5:].strip().partition("=")
+                if key.startswith("online") and ONLINE is not None:
+                    ONLINE.set_pref(key, val)
+                    shown = "(hidden)" if key == "online_key" else val
+                    print(f"[bridge] setting from JARVIS OS: {key}={shown}", flush=True)
+                    continue
                 if key == "volume":
                     VOICE_VOLUME[0] = max(0, min(100, int(val or 100))) / 100.0
                 elif key == "web" and BRAIN:
                     BRAIN[2]["web"] = val == "1"
                 elif key == "forget" and BRAIN:
                     BRAIN[2]["forget"] = True
+                elif key == "locked":
+                    LOCKED[0] = val == "1"
+                    if not LOCKED[0]:
+                        LAST_REPLY_END[0] = time.time()     # just signed in: listen for a first command
+                        FOLLOW_UP_OPEN[0] = True
+                elif key == "name":
+                    AI_NAME[0] = val.strip()
+                    if BRAIN:
+                        BRAIN[2]["name"] = AI_NAME[0] or "the assistant"
+                elif key == "voice":
+                    VOICE_GENDER[0] = "female" if val == "female" else "male"
+                    if AI_ON[0]:
+                        prerecord_voice(load_voice_profile())
+                elif key == "listen":
+                    LISTEN[0] = val == "1"
+                elif key == "signin_voice":
+                    SIGNIN_VOICE[0] = val == "1"
+                elif key == "ai":
+                    set_ai(sock, args, val == "1")
                 print(f"[bridge] setting from JARVIS OS: {line[5:].strip()}", flush=True)
                 continue
             if line.startswith("SAY:"):
@@ -295,11 +460,50 @@ def guest_reader(sock: socket.socket, args: argparse.Namespace, stop: threading.
                     pass
                 if not args.no_host_tts:
                     speak_host(text, wait=not args.async_host_tts)
+                LAST_REPLY_END[0] = time.time()
+                FOLLOW_UP_OPEN[0] = opens_follow_up(text)
             else:
                 try:
                     print(f"[bridge] guest: {line}", flush=True)
                 except (BlockingIOError, BrokenPipeError):
                     pass
+
+
+def set_ai(sock: socket.socket, args: argparse.Namespace, on: bool) -> None:
+    """The user switched the AI on or off (or signed in as someone who has
+    it on or off). On: load the language model and the live voice. Off: stop
+    the model, so it uses no memory or CPU."""
+    global BRAIN
+    if on == AI_ON[0]:
+        return
+    AI_ON[0] = on
+    if on:
+        print(f"[bridge] the AI is on ({AI_NAME[0] or 'unnamed'}): starting it", flush=True)
+        if not args.no_host_tts:
+            profile = load_voice_profile()
+            warm = profile.get("warm_cmd")
+            if warm:
+                subprocess.Popen(with_voice(warm, current_voice(profile)), stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
+            prerecord_voice(profile)
+        if not args.no_brain and BRAIN is None:
+            try:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                import jarvis_brain
+                BRAIN = jarvis_brain.start_for_bridge(sock, SEND_LOCK, args.brain_model, ONLINE)
+                if BRAIN:
+                    BRAIN[2]["name"] = AI_NAME[0] or "the assistant"
+            except Exception as exc:
+                print(f"[bridge] brain not started: {exc}", flush=True)
+    else:
+        print("[bridge] the AI is off: the language model is stopped", flush=True)
+        if BRAIN:
+            try:
+                import jarvis_brain
+                jarvis_brain.stop_brain(BRAIN)
+            except Exception as exc:
+                print(f"[bridge] stopping the brain: {exc}", flush=True)
+            BRAIN = None
 
 
 def ready_announcer(sock: socket.socket, args: argparse.Namespace, stop: threading.Event) -> None:
@@ -354,6 +558,9 @@ class WhisperServer:
 
     def __init__(self, exe: str, model: str, threads: int):
         self.port = 8178
+        self.proc = None
+        if self._alive():                       # one left running by an earlier session: use it
+            return
         log = open(Path(tempfile.gettempdir()) / "jarvis-whisper.log", "ab")
         self.proc = subprocess.Popen(
             [exe, "-m", model, "-t", str(threads), "--host", "127.0.0.1", "--port", str(self.port),
@@ -370,9 +577,21 @@ class WhisperServer:
                 time.sleep(0.5)
         raise RuntimeError("whisper-server did not start")
 
+    def _alive(self) -> bool:
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+            conn.request("GET", "/")
+            ok = conn.getresponse().status < 500
+            conn.close()
+            return ok
+        except OSError:
+            return False
+
     def transcribe(self, wav: Path) -> str:
+        """Text of the confident segments only: whisper invents words for
+        noise, and says so in no_speech_prob / avg_logprob."""
         boundary = uuid.uuid4().hex
-        fields = {"response_format": "text", "temperature": "0.0"}
+        fields = {"response_format": "verbose_json", "temperature": "0.0", "prompt": whisper_prompt()}
         body = b""
         for name, value in fields.items():
             body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n"
@@ -383,13 +602,36 @@ class WhisperServer:
         try:
             conn.request("POST", "/inference", body, {"Content-Type": f"multipart/form-data; boundary={boundary}"})
             resp = conn.getresponse()
-            text = resp.read().decode("utf-8", errors="ignore")
-            return text.strip() if resp.status == 200 else ""
+            body = resp.read().decode("utf-8", errors="ignore")
         finally:
             conn.close()
+        if resp.status != 200:
+            return ""
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return body.strip()
+        kept, dropped = [], []
+        for seg in data.get("segments") or []:
+            text = (seg.get("text") or "").strip()
+            if seg.get("no_speech_prob", 0.0) > NO_SPEECH_MAX or seg.get("avg_logprob", 0.0) < LOGPROB_MIN:
+                dropped.append(text)
+            else:
+                kept.append(text)
+        if dropped and not LOCKED[0]:
+            try:
+                print(f"[bridge] unsure, not used: {' '.join(dropped)!r}", flush=True)
+            except (BlockingIOError, OSError):
+                pass
+        self.last_unsure = " ".join(dropped).strip()
+        if not data.get("segments"):
+            return (data.get("text") or "").strip()
+        return " ".join(kept).strip()
+
+    last_unsure = ""
 
     def close(self) -> None:
-        if self.proc.poll() is None:
+        if self.proc and self.proc.poll() is None:
             self.proc.terminate()
 
 
@@ -404,9 +646,23 @@ def clean_transcript(text: str) -> str:
     return " ".join(text.strip().split())
 
 
+def is_repetition(text: str) -> bool:
+    """Whisper's tell-tale invention on noise or music: the same words over
+    and over ("The next one is the next one.", "X. X.")."""
+    words = normalize_text(text).split()
+    if len(words) < 6:
+        return False
+    half = len(words) // 2
+    if words[:half] == words[half:half * 2]:
+        return True
+    return len(set(words)) / len(words) < 0.45
+
+
 def is_noise_or_self_audio(text: str) -> bool:
     normalized = normalize_text(text)
     if not normalized:
+        return True
+    if is_repetition(text):
         return True
 
     if any(term in normalized for term in SELF_AUDIO_TERMS):
@@ -428,16 +684,31 @@ def is_noise_or_self_audio(text: str) -> bool:
 
 
 def wake_command(text: str, wake_words: tuple[str, ...]) -> tuple[bool, str]:
-    words = normalize_text(text).split()
-    if not words:
+    """(woke, command): the wake word within the first three words, and the
+    words after it exactly as said (capitals and punctuation kept, so
+    "Jarvis, type Hello World." types "Hello World.")."""
+    tokens = list(re.finditer(r"[A-Za-z0-9']+", text))
+    if not tokens:
         return False, ""
-
+    words = [normalize_text(t.group()) for t in tokens]
     wake_tokens = sorted((normalize_text(w).split() for w in wake_words), key=len, reverse=True)
     for index in range(0, min(len(words), 3)):
-        for tokens in wake_tokens:
-            if tokens and words[index:index + len(tokens)] == tokens:
-                command = " ".join(words[index + len(tokens):])
-                return True, command
+        for wt in wake_tokens:
+            if wt and words[index:index + len(wt)] == wt:
+                end = tokens[index + len(wt) - 1].end()
+                command = text[end:].lstrip(" ,.!?:;-")
+                return True, command.strip()
+    # A name of the user's choosing may be one whisper spells a little
+    # differently ("Zara" / "Sara"): a close match of the whole name counts,
+    # for names of 4 letters or more (shorter ones would match everyday words).
+    name = normalize_text(AI_NAME[0]).split()
+    if name and len("".join(name)) >= 4:
+        import difflib
+        for index in range(0, min(len(words), 3)):
+            said = words[index:index + len(name)]
+            if len(said) == len(name) and difflib.SequenceMatcher(None, " ".join(said), " ".join(name)).ratio() >= 0.75:
+                end = tokens[index + len(name) - 1].end()
+                return True, text[end:].lstrip(" ,.!?:;-").strip()
     return False, ""
 
 
@@ -454,7 +725,7 @@ def frame_rms(frame: bytes) -> float:
     return math.sqrt(sum(v * v for v in samples) / len(samples))
 
 
-def listen_utterances(target: str | None, max_seconds: float):
+def listen_utterances(target: str | None, max_seconds: float, active=lambda: True):
     """Yield one complete spoken utterance at a time as 16 kHz mono PCM.
 
     The microphone is read continuously and cut where the speaker pauses,
@@ -477,6 +748,8 @@ def listen_utterances(target: str | None, max_seconds: float):
 
     try:
         while True:
+            if not active():                        # nothing to listen for: close the microphone
+                return
             frame = proc.stdout.read(FRAME_BYTES)
             if len(frame) < FRAME_BYTES:
                 return
@@ -529,10 +802,25 @@ def write_wav(path: Path, pcm: bytes) -> None:
         w.writeframes(pcm)
 
 
-# Words JARVIS hears most: biases recognition towards them ("Notepad", not "not bad").
-WHISPER_PROMPT = ("Jarvis, open Notepad. Open Terminal. Open Files. Open Settings. Open Calculator. "
-                  "Open Tasks. Open Apps. Close Notepad. Show my Documents and Downloads. "
-                  "Search the internet for the news. Lock the computer. Shut down. Restart.")
+# Words JARVIS hears most: biases recognition towards them ("Notepad", not
+# "not bad"). Only names, no sentences: with whole commands in the prompt,
+# whisper "heard" them in plain noise (2 s of hiss came out as "Open the
+# computer." with full confidence) and JARVIS acted on words nobody said.
+WHISPER_PROMPT_WORDS = ("Notepad, Terminal, Browser, Settings, Files, Calculator, Kryzen, Documents, Downloads, "
+                        "apt install, Wi-Fi.")
+
+
+def whisper_prompt() -> str:
+    """Names only (see above), led by the name the user gave the AI."""
+    name = AI_NAME[0].strip()
+    return f"{name}, {WHISPER_PROMPT_WORDS}" if name else WHISPER_PROMPT_WORDS
+
+
+WHISPER_PROMPT = WHISPER_PROMPT_WORDS        # whisper-server's start-up default
+
+# A segment whisper itself thinks is not speech, or is very unsure of.
+NO_SPEECH_MAX = 0.6
+LOGPROB_MIN = -1.0
 
 
 def transcribe_with_whisper(whisper_cli: str, model: str, wav: Path) -> str:
@@ -546,7 +834,7 @@ def transcribe_with_whisper(whisper_cli: str, model: str, wav: Path) -> str:
         "-nt",                      # no timestamps
         "-sns",                     # no "(music)" / "[noise]" tokens
         "-nf",                      # no temperature fallback: fewer inventions
-        "--prompt", WHISPER_PROMPT, # bias towards the commands JARVIS knows
+        "--prompt", whisper_prompt(), # bias towards the words the OS knows
         "-otxt",
         "-of", str(out_prefix),
     ]
@@ -576,24 +864,22 @@ def run_whisper_loop(args: argparse.Namespace, sock: socket.socket) -> None:
     if server_exe.exists():
         try:
             server = WhisperServer(str(server_exe), args.model, 3)   # leave cores for the brain and voice
+            HELPERS.append(server)
             print(f"[bridge] speech recognition: {Path(args.model).name}, kept loaded", flush=True)
         except RuntimeError as exc:
             print(f"[bridge] whisper-server unavailable ({exc}); loading the model per sentence", flush=True)
 
-    wake_words = tuple(args.wake_word or DEFAULT_WAKE_WORDS)
-    require_wake = args.require_wake and not args.no_wake
+    fixed_wake = tuple(args.wake_word or ())
+    # On the desktop the AI waits for its name (then listens for follow-ups
+    # for a while): in conversation mode every TV line and every word said to
+    # someone else became a request. --no-wake restores that mode.
+    require_wake = not args.no_wake
     awaiting_command = False
     wake_deadline = 0.0
     startup_deadline = time.time() + args.startup_listen
 
-    # Load the voice engine now so the first reply is not delayed by it.
-    warm = load_voice_profile().get("warm_cmd")
-    if warm and not args.no_host_tts:
-        print("[bridge] loading your voice engine in the background...", flush=True)
-        subprocess.Popen(warm, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         stdin=subprocess.DEVNULL)
-
-    print("[bridge] listening with host microphone.", flush=True)
+    # The live voice is loaded when the AI is switched on (set_ai).
+    print("[bridge] ready. The microphone opens only for voice commands or a spoken passphrase.", flush=True)
     if not args.no_host_tts:
         if host_tts_available():
             engine = "your recorded voice profile" if load_voice_profile().get("tts_cmd") else "spd-say (system voice)"
@@ -603,51 +889,112 @@ def run_whisper_loop(args: argparse.Namespace, sock: socket.socket) -> None:
     if require_wake:
         if args.startup_listen > 0:
             print(f"[bridge] first command can be spoken directly for {args.startup_listen:.0f}s", flush=True)
-        print("[bridge] wake mode: say 'Jarvis' before a command.", flush=True)
+        print(f"[bridge] wake mode: say the AI's name before a command; follow-ups for {FOLLOW_UP_SECONDS:.0f}s after a reply.", flush=True)
     else:
         print("[bridge] conversation mode: forwarding speech after noise filtering.", flush=True)
-    for pcm in listen_utterances(args.target, max(args.seconds, 12.0)):
-        now = time.time()
-        if awaiting_command and now > wake_deadline:
-            awaiting_command = False
-            print("[bridge] wake timed out", flush=True)
-
-        with tempfile.TemporaryDirectory(prefix="jarvis-voice-") as tmp:
-            wav = Path(tmp) / "utterance.wav"
-            write_wav(wav, pcm)
-            started = time.time()
-            transcript = (server.transcribe(wav) if server
-                          else transcribe_with_whisper(whisper_cli, args.model, wav))
-            print(f"[bridge] heard in {time.time() - started:.1f}s: {transcript!r}", flush=True)
-            transcript = clean_transcript(transcript)
-            if not transcript:
-                continue
-            # JARVIS started talking while this was being transcribed: what
-            # was captured may include the start of its own reply.
-            if SPEAKING.is_set():
-                continue
-            if is_noise_or_self_audio(transcript):
-                print(f"[bridge] ignored noise/self audio: {transcript}", flush=True)
-                continue
-            if not require_wake:
-                send_voice(sock, transcript)
-                continue
-
-            woke, command = wake_command(transcript, wake_words)
-            if woke and command:
-                send_voice(sock, command)
+    while True:
+        if not mic_wanted():
+            time.sleep(0.25)
+            continue
+        print("[bridge] microphone on", flush=True)
+        for pcm in listen_utterances(args.target, max(args.seconds, 12.0), active=mic_wanted):
+            now = time.time()
+            if awaiting_command and now > wake_deadline:
                 awaiting_command = False
-            elif woke:
-                awaiting_command = True
-                wake_deadline = time.time() + args.wake_timeout
-                print("[bridge] wake heard; listening for command", flush=True)
-            elif args.startup_listen > 0 and time.time() <= startup_deadline:
-                send_voice(sock, transcript)
-            elif awaiting_command:
-                send_voice(sock, transcript)
-                awaiting_command = False
-            else:
-                print(f"[bridge] ignored until wake word: {transcript}", flush=True)
+                print("[bridge] wake timed out", flush=True)
+
+            with tempfile.TemporaryDirectory(prefix="jarvis-voice-") as tmp:
+                wav = Path(tmp) / "utterance.wav"
+                write_wav(wav, pcm)
+                started = time.time()
+                transcript = (server.transcribe(wav) if server
+                              else transcribe_with_whisper(whisper_cli, args.model, wav))
+                if LOCKED[0] and server and server.last_unsure:
+                    # sign-in: the passphrase matcher decides, so unsure words count too
+                    transcript = (transcript + " " + server.last_unsure).strip()
+                print(f"[bridge] heard in {time.time() - started:.1f}s: {transcript!r}", flush=True)
+                transcript = clean_transcript(transcript)
+                if not transcript:
+                    continue
+                # JARVIS started talking while this was being transcribed: what
+                # was captured may include the start of its own reply.
+                if SPEAKING.is_set():
+                    continue
+                if LOCKED[0]:
+                    # sign-in: the passphrase matcher is the filter. Only JARVIS's
+                    # own voice is held back; a repeated passphrase ("Kris is good.
+                    # Kris is good.") is not whisper inventing words here.
+                    if is_echo_of_speech(transcript):
+                        print(f"[bridge] ignored self audio: {transcript}", flush=True)
+                        continue
+                    send_voice(sock, transcript)
+                    continue
+                if is_noise_or_self_audio(transcript):
+                    print(f"[bridge] ignored noise/self audio: {transcript}", flush=True)
+                    continue
+                if not require_wake:
+                    send_voice(sock, transcript)
+                    continue
+
+                woke, command = wake_command(transcript, fixed_wake or wake_words())
+                following_up = (FOLLOW_UP_OPEN[0] and
+                                time.time() - max(LAST_REPLY_END[0], LAST_SPEECH_END[0]) <= FOLLOW_UP_SECONDS)
+                if woke and command:
+                    send_voice(sock, command)
+                    awaiting_command = False
+                elif woke:
+                    awaiting_command = True
+                    wake_deadline = time.time() + args.wake_timeout
+                    print("[bridge] wake heard; listening for command", flush=True)
+                elif awaiting_command or following_up:
+                    send_voice(sock, transcript)
+                    awaiting_command = False
+                    FOLLOW_UP_OPEN[0] = False        # one follow-up per answer; the reply reopens it
+                elif args.startup_listen > 0 and time.time() <= startup_deadline:
+                    send_voice(sock, transcript)
+                else:
+                    print(f"[bridge] not for the AI (say \"{AI_NAME[0] or 'its name'}\" first): {transcript}", flush=True)
+
+        if not mic_wanted():
+            print("[bridge] microphone off (nothing to listen for)", flush=True)
+
+HELPERS: list = []                    # servers this bridge started, stopped when it ends
+
+
+def stop_helpers() -> None:
+    """QEMU closed: stop speech recognition, the language model and the voice
+    engine. Left running they kept ~5 GB of RAM and several CPU cores busy,
+    which made the next session swap and answer slowly."""
+    for h in HELPERS:
+        try:
+            h.close()
+        except Exception:
+            pass
+    try:
+        import jarvis_brain
+        if jarvis_brain.BRAIN_SERVER[0]:
+            jarvis_brain.BRAIN_SERVER[0].close()
+    except Exception:
+        pass
+    stop = load_voice_profile().get("tts_cmd")
+    if stop and "kokoro_server.py" in " ".join(stop):
+        try:
+            subprocess.run([stop[0], stop[1], "--stop"], timeout=8, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def install_cleanup() -> None:
+    import atexit
+    atexit.register(stop_helpers)
+
+    def on_signal(signum, _frame):
+        raise SystemExit(128 + signum)     # runs atexit
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        try:
+            signal.signal(sig, on_signal)
+        except (OSError, ValueError):
+            pass
 
 
 def run_stdin_loop(sock: socket.socket) -> None:
@@ -679,7 +1026,7 @@ def main() -> int:
     parser.add_argument("--no-host-tts", action="store_true", help="Do not speak guest SAY messages on the host.")
     parser.add_argument("--async-host-tts", action="store_true", help="Do not wait for host TTS to finish.")
     parser.add_argument("--require-wake", action="store_true", help="Require a wake word before forwarding transcripts.")
-    parser.add_argument("--no-wake", action="store_true", help="Forward every non-noise transcript. This is the default.")
+    parser.add_argument("--no-wake", action="store_true", help="Forward every non-noise transcript (no wake word needed).")
     parser.add_argument("--stdin", action="store_true", help="Inject typed transcripts for bridge testing.")
     parser.add_argument("--no-brain", action="store_true", help="Do not run the language model (built-in replies only).")
     parser.add_argument("--brain-model", help="GGUF model for the brain (default: tools/models/brain/model.gguf).")
@@ -690,16 +1037,18 @@ def main() -> int:
         subprocess.run(["wpctl", "status"], check=False)
         return 0
 
+    install_cleanup()
     sock = connect_socket(args.socket)
     print(f"[bridge] connected: {args.socket}", flush=True)
-    global BRAIN
-    if not args.no_brain:
-        try:
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
-            import jarvis_brain
-            BRAIN = jarvis_brain.start_for_bridge(sock, SEND_LOCK, args.brain_model)
-        except Exception as exc:
-            print(f"[bridge] brain not started: {exc}", flush=True)
+    # The language model starts when JARVIS OS says the AI is on (PREF:ai=1),
+    # not before: with the AI switched off it never loads.
+    global ONLINE
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import online_models
+        ONLINE = online_models.Online(log=lambda m: print(m, flush=True))
+    except Exception as exc:
+        print(f"[bridge] online models unavailable: {exc}", flush=True)
     stop_reader = threading.Event()
     reader = threading.Thread(target=guest_reader, args=(sock, args, stop_reader), daemon=True)
     reader.start()

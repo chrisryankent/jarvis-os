@@ -76,11 +76,12 @@ int taskbar_is_pinned(int idx)
     if (!pins[0]) snprintf(pins, sizeof(pins), "%s", g_default_pins);
     desktop_app_t *a = desktop_app_get(idx);
     if (!a) return 0;
-    size_t l = strlen(a->name);
+    const char *key = desktop_app_key(idx);
+    size_t l = strlen(key);
     for (const char *p = pins; *p;) {
         const char *e = strchr(p, ',');
         size_t n = e ? (size_t)(e - p) : strlen(p);
-        if (n == l && !strncmp(p, a->name, l)) return 1;
+        if (n == l && !strncmp(p, key, l)) return 1;
         if (!e) break;
         p = e + 1;
     }
@@ -94,14 +95,15 @@ void taskbar_set_pinned(int idx, int on)
     if (!pins[0]) snprintf(pins, sizeof(pins), "%s", g_default_pins);
     desktop_app_t *a = desktop_app_get(idx);
     if (!a) return;
+    const char *key = desktop_app_key(idx);
     for (char *p = pins; *p;) {
         char *e = strchr(p, ',');
         if (e) *e = 0;
-        if (strcmp(p, a->name) && *p) snprintf(out + strlen(out), sizeof(out) - strlen(out), "%s%s", out[0] ? "," : "", p);
+        if (strcmp(p, key) && *p) snprintf(out + strlen(out), sizeof(out) - strlen(out), "%s%s", out[0] ? "," : "", p);
         if (!e) break;
         p = e + 1;
     }
-    if (on) snprintf(out + strlen(out), sizeof(out) - strlen(out), "%s%s", out[0] ? "," : "", a->name);
+    if (on) snprintf(out + strlen(out), sizeof(out) - strlen(out), "%s%s", out[0] ? "," : "", key);
     setting_set("pins", out[0] ? out : ",");
     desktop_invalidate();
 }
@@ -144,7 +146,8 @@ static void taskbar_layout(void)
     /* pinned apps first, then any other open app */
     int n = 0;
     for (int i = 0; i < desktop_app_builtin_count() && n < TB_MAX_APPS; i++)
-        if (taskbar_is_pinned(i)) g_tb.app_idx[n++] = i;
+        if (taskbar_is_pinned(i) && (assistant_enabled() || strcmp(desktop_app_key(i), "JARVIS")))
+            g_tb.app_idx[n++] = i;                          /* AI off: its pin waits */
     for (int i = 0; i < desktop_app_builtin_count() && n < TB_MAX_APPS; i++)
         if (!taskbar_is_pinned(i) && desktop_app_get(i)->window) g_tb.app_idx[n++] = i;
 
@@ -277,7 +280,7 @@ void taskbar_draw(void)
             fb_blend_rounded_rect(r->x, r->y, r->w, r->h, r->h / 2, 0x00050818, g_tb.hover == TBH_SEARCH ? 150 : 110);
             fb_neon_rounded_rect(r->x, r->y, r->w, r->h, r->h / 2, 1, 0, 0x00C8D8FF, 0x00C8D8FF, 70);
             glyph_draw(GLYPH_SEARCH, r->x + 14, r->y + 11, 18, dim, 0);
-            ui_text_fit(r->x + 42, r->y + 12, r->w - 56, "Search applications, files, and AI...", dim);
+            ui_text_fit(r->x + 42, r->y + 12, r->w - 56, assistant_enabled() ? "Search applications, files, and AI..." : "Search applications and files...", dim);
         } else {
             tb_hover_bg(r, TBH_SEARCH, 0);
             glyph_draw(GLYPH_SEARCH, r->x + (r->w - 20) / 2, r->y + 10, 20, fg, 0);
@@ -383,7 +386,7 @@ int taskbar_handle_click(int x, int y)
     } else if (hit == TBH_SETTINGS) {
         desktop_app_launch(desktop_app_find("Settings"));
     } else if (hit == TBH_CHIP) {
-        desktop_app_launch(desktop_app_find("JARVIS"));
+        desktop_app_launch(desktop_app_find("assistant"));
     } else if (hit == TBH_CLOCK) {
         shell_flyout_toggle(FLY_CALENDAR);
     } else if (hit == TBH_BELL) {
@@ -540,7 +543,10 @@ void start_menu_draw(void)
         fb_draw_text(x + 64, y + 34, g_start.query, T(TEXT));
         fb_fill_rect(x + 64 + fb_text_width_n(g_start.query, g_start.qlen) + 1, y + 34, 1, 16, T(TEXT));
     } else {
-        fb_draw_text(x + 64, y + 34, "Type to search apps, or ask JARVIS", T(TEXT_DIM));
+        char hint[64];
+        if (assistant_enabled()) snprintf(hint, sizeof(hint), "Type to search apps, or ask %s", assistant_name());
+        else snprintf(hint, sizeof(hint), "Type to search apps and settings");
+        fb_draw_text(x + 64, y + 34, hint, T(TEXT_DIM));
     }
 
     /* ---- App grid ---- */
@@ -559,8 +565,14 @@ void start_menu_draw(void)
     }
 
     if (n == 0) {
-        fb_draw_text(x + 32, y + 116, "No app matches. Press Enter to ask JARVIS:", T(TEXT_DIM));
-        fb_draw_text(x + 32, y + 138, g_start.query, T(ACCENT));
+        if (assistant_enabled()) {
+            char hint[64];
+            snprintf(hint, sizeof(hint), "No app matches. Press Enter to ask %s:", assistant_name());
+            fb_draw_text(x + 32, y + 116, hint, T(TEXT_DIM));
+            fb_draw_text(x + 32, y + 138, g_start.query, T(ACCENT));
+        } else {
+            fb_draw_text(x + 32, y + 116, "No app matches.", T(TEXT_DIM));
+        }
     }
 
     /* ---- JARVIS status card ---- */
@@ -571,13 +583,19 @@ void start_menu_draw(void)
         int half = (w - 48) / 2;
         fb_blend_rounded_rect(x + 24, card_y, w - 48, card_h, 10, 0x00050818, 120);
         icon_draw(ICON_JARVIS, x + 36, card_y + 10, 20);
-        fb_draw_text_bold(x + 64, card_y + 12, "JARVIS", T(TEXT));
-        fb_draw_text(x + 64 + 56, card_y + 12, ui_shell_get_status(), T(ACCENT));
+        int ai_on = assistant_enabled();
+        fb_draw_text_bold(x + 64, card_y + 12, assistant_name(), T(TEXT));
+        fb_draw_text(x + 64 + fb_text_width_bold(assistant_name()) + 12, card_y + 12,
+                     ai_on ? ui_shell_get_status() : "OFF", ai_on ? T(ACCENT) : T(TEXT_DIM));
 
-        status_row(x + 36, card_y + 42, "AI brain", g_kstate.ai_ready ? "Ready" : "Loading",
-                   g_kstate.ai_ready ? T(OK) : T(WARN));
-        status_row(x + 36 + half, card_y + 42, "Voice", g_kstate.speech_ready ? "Ready" : "Loading",
-                   g_kstate.speech_ready ? T(OK) : T(WARN));
+        if (ai_on) {
+            status_row(x + 36, card_y + 42, "AI brain", ai_host_online() ? "Online" : g_kstate.ai_ready ? "Built-in" : "Loading",
+                       ai_host_online() || g_kstate.ai_ready ? T(OK) : T(WARN));
+            status_row(x + 36 + half, card_y + 42, "Voice", assistant_listening() ? "Listening" : "Off",
+                       assistant_listening() ? T(OK) : T(TEXT_DIM));
+        } else {
+            { char off[80]; snprintf(off, sizeof(off), "Off: %s", ai_settings_where()); status_row(x + 36, card_y + 42, "AI", off, T(TEXT_DIM)); }
+        }
         status_row(x + 36, card_y + 66, "Security", ui_shell_get_security_label(),
                    ui_shell_get_security_alert() ? T(DANGER) : T(OK));
         net_info_t ni;
@@ -664,7 +682,7 @@ int start_menu_key(uint32_t key, int mods)
         start_menu_close();
         if (n > 0)
             desktop_app_launch(m[0]);
-        else if (query[0])
+        else if (query[0] && assistant_enabled())
             desktop_ask_jarvis(query);
     }
     desktop_invalidate();

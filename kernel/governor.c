@@ -23,7 +23,7 @@
 #include <stdio.h>
 
 #define GOV_AI_TIMEOUT   500        /* 5 s without a heartbeat = AI offline */
-#define GOV_MAX_PROCS    64
+#define GOV_MAX_PROCS    512
 #define GOV_HOG_SECONDS  5
 
 static uint64_t g_ai_last_beat = 0;

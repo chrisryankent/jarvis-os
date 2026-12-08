@@ -74,16 +74,49 @@ static void     nic_write(uint32_t reg, uint32_t v) { *(volatile uint32_t *)(e10
 
 static void nic_program(void);
 
+/* drivers/rtl8169.c: Realtek RTL8111/8168, 8101/8106, 8169, 8125 */
+int  rtl_supported(const pci_device_t *d);
+int  rtl_init(pci_device_t *d);
+int  rtl_restart(void);
+int  rtl_link_up(void);
+void rtl_get_mac(uint8_t out[6]);
+void rtl_counters(uint64_t *rx, uint64_t *tx);
+int  rtl_send(const uint8_t *frame, size_t len);
+void rtl_poll(void);
+static int g_realtek;                       /* the Realtek driver is in use */
+
+static void e1000_init(pci_device_t *nic);
+
+/* The first Ethernet adapter a driver here can run: Intel e1000, else Realtek. */
 void nic_init(void)
 {
-    terminal_puts("[NIC] Initialising Intel e1000\n");
     g_kstate.network_ready = 0;
-
-    pci_device_t *nic = pci_find_class(0x02, 0x00);
-    if (!nic || nic->vendor_id != 0x8086) {
-        terminal_puts("[NIC] No supported Ethernet adapter found\n");
+    pci_device_t *intel = NULL, *realtek = NULL;
+    for (int i = 0; ; i++) {
+        pci_device_t *d = pci_get(i);
+        if (!d) break;
+        if (d->class_code != 0x02 || d->subclass != 0x00) continue;
+        if (d->vendor_id == 0x8086 && !intel) intel = d;
+        else if (rtl_supported(d) && !realtek) realtek = d;
+        else terminal_printf("[NIC] Ethernet %04x:%04x has no driver yet\n", d->vendor_id, d->device_id);
+    }
+    if (intel) { e1000_init(intel); return; }
+    if (realtek) {
+        terminal_puts("[NIC] Initialising Realtek Ethernet\n");
+        if (rtl_init(realtek) == 0) {
+            g_realtek = 1;
+            nic_ready = 1;
+            g_kstate.network_ready = 1;
+            terminal_puts("[NIC] Realtek ready\n");
+        }
         return;
     }
+    terminal_puts("[NIC] No supported Ethernet adapter found\n");
+}
+
+static void e1000_init(pci_device_t *nic)
+{
+    terminal_puts("[NIC] Initialising Intel e1000\n");
 
     uint64_t bar0 = nic->bar[0] & ~0xFULL;
     e1000_mmio = (volatile uint8_t *)vmm_map_range(bar0, 0x20000, VMM_PROT_RW | VMM_PROT_NOCACHE);
@@ -107,6 +140,13 @@ void nic_init(void)
  * rings are programmed again; the link renegotiates and DHCP runs again. */
 int nic_restart(void)
 {
+    if (g_realtek) {
+        int rc = rtl_restart();
+        nic_ready = rc == 0;
+        g_kstate.network_ready = nic_ready;
+        terminal_puts("[NIC] Restarted by Device Manager\n");
+        return rc;
+    }
     if (!e1000_mmio || !rx_descs) return -1;
     nic_ready = 0;
     g_kstate.network_ready = 0;
@@ -166,16 +206,19 @@ int nic_is_ready(void) { return nic_ready; }
 
 int nic_link_up(void)
 {
+    if (g_realtek) return nic_ready && rtl_link_up();
     return nic_ready && (nic_read(E1000_STATUS) & 2) != 0;
 }
 
 void nic_get_mac(uint8_t out[6])
 {
+    if (g_realtek) { rtl_get_mac(out); return; }
     memcpy(out, mac_addr, 6);
 }
 
 void nic_get_counters(uint64_t *rx, uint64_t *tx)
 {
+    if (g_realtek) { rtl_counters(rx, tx); return; }
     if (rx) *rx = g_rx_frames;
     if (tx) *tx = g_tx_frames;
 }
@@ -183,15 +226,17 @@ void nic_get_counters(uint64_t *rx, uint64_t *tx)
 int nic_self_test(void)
 {
     if (!nic_ready) return -1;
-    terminal_printf("[NIC] Link %s, %llu frames received, %llu sent\n",
-        nic_link_up() ? "up" : "down",
-        (unsigned long long)g_rx_frames, (unsigned long long)g_tx_frames);
+    uint64_t rx = 0, tx = 0;
+    nic_get_counters(&rx, &tx);
+    terminal_printf("[NIC] %s: link %s, %llu frames received, %llu sent\n", g_realtek ? "Realtek" : "e1000",
+        nic_link_up() ? "up" : "down", (unsigned long long)rx, (unsigned long long)tx);
     return 0;
 }
 
 /* Send one Ethernet frame (without CRC; the card appends it). */
 int nic_send(const uint8_t *frame, size_t len)
 {
+    if (g_realtek) return nic_ready ? rtl_send(frame, len) : -1;
     if (!nic_ready || len > 1514) return -1;
 
     tx_desc_t *d = &tx_descs[tx_tail];
@@ -217,6 +262,7 @@ int nic_send(const uint8_t *frame, size_t len)
 void nic_poll(void)
 {
     if (!nic_ready) return;
+    if (g_realtek) { rtl_poll(); return; }
     while (rx_descs[rx_head].status & 1) {
         size_t len = rx_descs[rx_head].length;
         if (len >= 14 && len <= BUF_SIZE && !rx_descs[rx_head].errors) {

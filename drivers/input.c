@@ -6,6 +6,7 @@
  */
 
 #include "../kernel/kernel.h"
+#include "gpu.h"
 
 #define PS2_DATA   0x60
 #define PS2_STATUS 0x64
@@ -197,8 +198,63 @@ static void mouse_handle_byte(uint8_t data)
     mouse_buttons = buttons;
 }
 
+/* ---- USB keyboards and pointers (drivers/usb.c) ----------------------------
+ * The "usb-input" process files events here; input_poll() replays them on
+ * the main loop: keys as PS/2 scancodes, pointers like the PS/2 mouse. */
+typedef struct { uint8_t type; uint8_t code; int16_t dx, dy, wheel; uint8_t buttons; uint16_t ax, ay; } usb_ev_t;
+#define USB_EV_RING 512
+static usb_ev_t usb_ev[USB_EV_RING];
+static volatile uint32_t usb_ev_head, usb_ev_tail;
+static int usb_buttons;
+
+static void usb_ev_push(const usb_ev_t *e)
+{
+    uint32_t next = (usb_ev_head + 1) % USB_EV_RING;
+    if (next == usb_ev_tail) return;                        /* full: drop */
+    usb_ev[usb_ev_head] = *e;
+    __asm__ volatile ("" ::: "memory");
+    usb_ev_head = next;
+}
+
+void input_usb_scancode(uint8_t code)
+{
+    usb_ev_t e = { 1, code, 0, 0, 0, 0, 0, 0 };
+    usb_ev_push(&e);
+}
+
+void input_usb_pointer(int dx, int dy, int buttons, int wheel, int absolute, int ax, int ay)
+{
+    usb_ev_t e = { (uint8_t)(absolute ? 3 : 2), 0, (int16_t)dx, (int16_t)dy, (int16_t)wheel, (uint8_t)buttons,
+                   (uint16_t)ax, (uint16_t)ay };
+    usb_ev_push(&e);
+}
+
+void ui_shell_set_cursor(int x, int y);
+
+static void usb_ev_replay(void)
+{
+    while (usb_ev_tail != usb_ev_head) {
+        usb_ev_t e = usb_ev[usb_ev_tail];
+        usb_ev_tail = (usb_ev_tail + 1) % USB_EV_RING;
+        if (e.type == 1) { kbd_handle_scancode(e.code); continue; }
+        if (e.type == 3) ui_shell_set_cursor((int)((uint32_t)e.ax * fb_get_width() / 32768),
+                                             (int)((uint32_t)e.ay * fb_get_height() / 32768));
+        else if (e.dx || e.dy) ui_shell_move_cursor(e.dx, e.dy);
+        if (e.wheel) ui_shell_mouse_wheel(e.wheel);
+        static const int ids[3] = { 1, 2, 3 };              /* left, right, middle */
+        for (int b = 0; b < 3; b++) {
+            int m = 1 << b;
+            if ((e.buttons & m) && !(usb_buttons & m)) ui_shell_mouse_button(ids[b], 1);
+            else if (!(e.buttons & m) && (usb_buttons & m)) ui_shell_mouse_button(ids[b], 0);
+        }
+        usb_buttons = e.buttons;
+    }
+}
+
 void input_poll(void)
 {
+    usb_ev_replay();
+
     /* Catch anything whose IRQ is masked or was missed. */
     cli();
     ps2_irq_service();

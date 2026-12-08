@@ -4,8 +4,12 @@
  * Language: C17
  *
  * Categories: Home, System, Bluetooth & devices, Network & internet,
- * Personalization, Apps, Accounts, Time & language, Accessibility,
- * Privacy & security, Update.
+ * Personalization, Apps, Assistant, Accounts, Time & language,
+ * Accessibility, Privacy & security, Update.
+ *
+ * Assistant is where the AI is switched on. It is off for a new account:
+ * the OS works on its own until the user chooses to give an AI control,
+ * names it, picks a male or female voice and decides on voice commands.
  *
  * Every switch changes something real; hardware or features Kryzen OS does
  * not support yet are listed as such instead of offering a switch that does
@@ -30,17 +34,18 @@ int  kernel_voice_bridge_connected(void);
 
 #define SET_SIDEBAR_W 230
 #define SET_TITLE_H   64
-#define SET_MAX_ROWS  96
+#define SET_MAX_ROWS  160
 
 enum {
-    P_HOME, P_SYSTEM, P_DISPLAY, P_DEVICES, P_NETWORK, P_PERSONAL, P_APPS, P_ACCOUNTS, P_TIME,
+    P_HOME, P_SYSTEM, P_DISPLAY, P_DEVICES, P_NETWORK, P_PERSONAL, P_APPS, P_ASSISTANT, P_ACCOUNTS, P_TIME,
     P_ACCESS, P_PRIVACY, P_UPDATE, P_COUNT
 };
 static const struct { const char *name; icon_id_t icon; } s_g_pages[P_COUNT] = {
     { "Home", ICON_PC }, { "System", ICON_PC }, { "Display", ICON_PHOTOS }, { "Bluetooth & devices", ICON_USB },
     { "Network & internet", ICON_CHART }, { "Personalization", ICON_GEAR }, { "Apps", ICON_STORE },
+    { "AI", ICON_COPILOT },
     { "Accounts", ICON_JARVIS }, { "Time & language", ICON_CALC }, { "Accessibility", ICON_JARVIS },
-    { "Privacy & security", ICON_SHIELD }, { "Update", ICON_DRIVE },
+    { "Privacy & security", ICON_SHIELD }, { "Software & updates", ICON_DRIVE },
 };
 
 enum { R_HEADER, R_INFO, R_TOGGLE, R_CHOICE, R_SLIDER, R_FIELD, R_BUTTON, R_DRIVE, R_NOTE, R_WALLS };
@@ -55,16 +60,24 @@ typedef struct {
 /* action ids */
 enum {
     A_NONE, A_THEME, A_ACCENT, A_WALL, A_CLOCK24, A_DND, A_NARRATOR, A_VOICE_IN, A_AI_ASK, A_AI_WEB,
+    A_AI_MEM, A_AI_MEM_CLEAR, A_AI_ACT_CLEAR,
     A_VOLUME, A_VOICE_VOL, A_MOUSE_SPEED, A_MOUSE_SWAP, A_AUTOPLAY, A_AIRPLANE, A_RENEW, A_LOCK_AFTER,
     A_LOCK_NOW, A_RESTART, A_SHUTDOWN, A_EMPTY_TRASH, A_CLEAR_CLIP, A_CLEAR_HISTORY, A_DEVICE_NAME,
     A_NAME, A_PASSWORD, A_PASSWORD_DEL, A_PIN, A_PIN_DEL, A_VOICE, A_VOICE_DEL, A_HC,
+    A_AI_ON, A_AI_NAME, A_AI_VOICE, A_AI_PREVIEW, A_AI_STARTUP,
+    A_AI_ONLINE, A_AI_PROVIDER, A_AI_OMODEL, A_AI_OURL, A_AI_OKEY, A_AI_OSPEECH, A_BT_SCAN,
     A_HOST_NT, A_HOST_LINUX, A_SIGN_OUT, A_USER_ADD, A_UNINSTALL0,
     A_STARTUP0 = 200,
     A_PREF0 = 300,              /* settings changed through prefs_set(): see s_pref_names */
     A_USER_ROLE0 = 400,         /* + user index: administrator <-> standard */
     A_USER_DEL0 = 420,          /* + user index: remove the account */
     A_USER_PASS0 = 440,         /* + user index: set a new password */
+    A_APT_SRC0 = 500,           /* + APT_SRC_* bit number: a Debian area or suite on/off */
+    A_APT_DEL0 = 520,           /* + row: remove an added repository */
+    A_APT_ADD = 560, A_APT_UPDATE, A_APT_UPGRADE, A_DPKG_CONFIGURE, A_DPKG_SLIM, A_APT_KEEP,
 };
+#define APT_EXTRA_MAX 24
+static char s_apt_lines[APT_EXTRA_MAX][200], s_apt_files[APT_EXTRA_MAX][64];
 
 static struct {
     wm_window_t *window;
@@ -73,7 +86,7 @@ static struct {
     s_row_t rows[SET_MAX_ROWS]; int nrows;
     int content_h;
     int editing;                                /* row index of the s_field being typed in, -1 */
-    char edit[96]; int edit_len;
+    char edit[256]; int edit_len;               /* room for an API key (OpenAI keys are ~164) */
     int verified;                               /* current password/PIN confirmed this session */
     int verify_open, verify_action;
     char verify_buf[64]; int verify_len;
@@ -85,6 +98,11 @@ static const char *const OPT_THEME[] = { "Dark", "Light", "High contrast" };
 static const char *const OPT_ACCENT[] = { "Default", "Blue", "Red", "Green", "Gold", "Purple", "Orange" };
 static const char *const OPT_WALL[] = { "Theme", "Purple", "Forest", "Sunset", "Graphite", "Ocean" };
 static const char *const OPT_SPEED[] = { "Slow", "Normal", "Fast", "Fastest" };
+static const char *const OPT_VOICE[] = { "Male", "Female" };
+static const char *const OPT_PROVIDER[] = { "Automatic", "OpenAI", "Google", "Groq", "Other" };
+/* stored number (ai_online_provider: 0 openai, 1 google, 2 custom, 3 groq) -> shown choice;
+ * "Automatic" is no stored value at all */
+static const int PROV_SHOWN[4] = { 1, 2, 4, 3 };
 static const char *const OPT_LOCK[] = { "Never", "1 min", "5 min", "15 min", "30 min" };
 static const int LOCK_MIN[] = { 0, 1, 5, 15, 30 };
 
@@ -167,7 +185,7 @@ static void s_page_home(void)
 
     s_header("Your account");
     snprintf(a, sizeof(a), "%s%s%s", account_has_password() ? "Password  " : "", account_has_pin() ? "PIN  " : "",
-             account_has_voice() ? "Voice passphrase" : "");
+             assistant_voice_signin() ? "Voice passphrase" : "");
     s_info(account_name(), account_has_sign_in() ? a : "No sign-in set (anyone can use this PC)");
     s_header("This PC");
     setting_get("device_name", b, sizeof(b));
@@ -205,8 +223,9 @@ static void s_page_system(void)
     s_header("Sound");
     s_info("Output", g_kstate.audio_ready ? "AC97 sound card" : "No sound card found");
     s_slider("System volume", setting_get_int("volume", 80), A_VOLUME);
-    s_slider("JARVIS voice volume", setting_get_int("voice_volume", 100), A_VOICE_VOL);
-    s_info("Microphone", kernel_voice_bridge_connected() ? "Host microphone, through the voice bridge" : "Not connected (start with make run-voice)");
+    if (assistant_enabled()) s_slider("Volume of the AI's voice", setting_get_int("voice_volume", 100), A_VOICE_VOL);
+    s_info("Microphone", !assistant_mic_wanted() ? "Not in use" : kernel_voice_bridge_connected()
+                         ? "Host microphone, through the voice bridge" : "Not connected (start with make run-voice)");
     s_header("Notifications");
     s_toggle("Do not disturb", "Pop-ups are hidden; notifications stay in the notification centre", setting_get_int("dnd", 0), A_DND);
     s_header("Power");
@@ -251,10 +270,30 @@ static void s_page_devices(void)
     char a[96];
 
     s_header("Bluetooth");
-    if (s_has_device(NULL, "Bluetooth"))
-        s_info("Bluetooth adapter", "Found, but there is no Bluetooth driver yet");
-    else
-        s_info("Bluetooth adapter", "None found on this PC");
+    {
+        char st[96], nm[64], addr[24], line[96];
+        const char *kind;
+        int rssi, r = bt_status(st, sizeof(st));
+        if (r < 0) s_info("Bluetooth adapter", s_has_device(NULL, "Bluetooth") ? "Found, but it did not start" : "None found on this PC");
+        else {
+            s_info("Bluetooth adapter", st);
+            s_button("Devices nearby", bt_scanning() ? "Looking..." : "Look for phones, headsets, keyboards and other devices",
+                     "Scan", A_BT_SCAN, 0);
+            for (int i = 0; i < 12 && bt_device(i, nm, sizeof(nm), addr, sizeof(addr), &kind, &rssi) == 0; i++) {
+                snprintf(line, sizeof(line), "%s, %s", kind, addr);
+                s_info(nm, line);
+            }
+            s_note("Connecting to (pairing with) Bluetooth devices is not supported yet.");
+        }
+    }
+    s_header("Printers");
+    {
+        char nm[64], langs[96];
+        int can = 0, n = 0;
+        for (int i = 0; usb_printer_info(i, nm, sizeof(nm), langs, sizeof(langs), &can) == 0; i++, n++)
+            s_info(nm, can ? "Ready to print text" : "Connected; printing needs IPP over USB (not supported yet)");
+        if (!n) s_info("Printers", "None connected (USB printers appear here when plugged in)");
+    }
     s_header("Mouse");
     s_choice("Pointer speed", OPT_SPEED, 4, setting_get_int("mouse_speed", 2) - 1, A_MOUSE_SPEED);
     s_toggle("Swap left and right buttons", "For left-handed use", setting_get_int("mouse_swap", 0), A_MOUSE_SWAP);
@@ -324,8 +363,8 @@ static const char *const OPT_ALIGN[] = { "Centre", "Left" };
 static const char *const OPT_COLORS[] = { "Navy", "Blue", "Teal", "Green", "Purple", "Pink", "Orange", "Graphite", "Black" };
 static const char *const COLOR_HEX[] = { "#0A1A3A", "#1E5AA8", "#107C7C", "#1E7A3C", "#5B2A86", "#C2408A", "#C4501E", "#404040", "#000000" };
 static const char *const OPT_SCROLL[] = { "1", "3", "5", "10" };
-static char s_res_opts[16][16];
-static const char *s_res_ptr[16];
+static char s_res_opts[48][16];
+static const char *s_res_ptr[48];
 
 static void s_page_display(void)
 {
@@ -337,7 +376,7 @@ static void s_page_display(void)
     s_toggle("Schedule night light", "On automatically from 19:00 to 07:00", setting_get_int("night_light_auto", 0), A_PF(PF_NIGHT_AUTO));
     s_header("Scale & layout");
     int n = fb_mode_count(), cur = 0;
-    if (n > 16) n = 16;
+    if (n > 48) n = 48;
     for (int i = 0; i < n; i++) {
         int w, h;
         fb_mode_get(i, &w, &h);
@@ -346,11 +385,12 @@ static void s_page_display(void)
         if ((uint32_t)w == fb_get_width() && (uint32_t)h == fb_get_height()) cur = i;
     }
     if (n > 1) {
-        /* too many to show side by side: the four nearest, plus the current one */
-        int first = cur - 2 < 0 ? 0 : cur - 2;
-        if (first + 5 > n) first = n - 5 < 0 ? 0 : n - 5;
-        s_choice("Display resolution", s_res_ptr + first, n - first < 5 ? n - first : 5, cur - first, A_PF(PF_RES));
-        s_note("More resolutions: in the Terminal type 'resolution list', or ask JARVIS.");
+        /* every mode the display offers, four to a row */
+        for (int first = 0; first < n; first += 4) {
+            int cnt = n - first < 4 ? n - first : 4;
+            s_choice(first ? "" : "Display resolution", s_res_ptr + first, cnt,
+                     cur >= first && cur < first + cnt ? cur - first : -1, A_PF(PF_RES));
+        }
     } else {
         snprintf(a, sizeof(a), "%u x %u (the firmware's mode; this display adapter cannot change it)", fb_get_width(), fb_get_height());
         s_info("Display resolution", a);
@@ -413,7 +453,8 @@ static void s_page_apps(void)
     for (int i = 0; i < desktop_app_builtin_count(); i++) {
         desktop_app_t *app = desktop_app_get(i);
         char key[48];
-        snprintf(key, sizeof(key), "startup_%s", app->name);
+        snprintf(key, sizeof(key), "startup_%s", desktop_app_key(i));
+        if (!strcmp(desktop_app_key(i), "JARVIS") && !assistant_enabled()) continue;   /* AI off */
         s_toggle(app->name, NULL, setting_get_int(key, 0), A_STARTUP0 + i);
     }
     s_header("Default apps");
@@ -433,10 +474,7 @@ static void s_page_accounts(void)
     if (account_has_password()) s_button("Remove password", "Sign in without a password", "Remove", A_PASSWORD_DEL, 1);
     s_field("PIN (4-12 digits)", "", 1, A_PIN);
     if (account_has_pin()) s_button("Remove PIN", "Sign in without a PIN", "Remove", A_PIN_DEL, 1);
-    s_field("Spoken passphrase", "", 1, A_VOICE);
-    if (account_has_voice()) s_button("Remove passphrase", "Turn off voice sign-in", "Remove", A_VOICE_DEL, 1);
-    s_note("Speak your passphrase on the sign-in screen; small mishearings are tolerated.");
-    s_note("Choose a phrase of three or more words that others will not guess.");
+    { char m[128]; snprintf(m, sizeof(m), assistant_enabled() ? "Voice sign-in (a spoken passphrase) is in %s." : "Voice sign-in comes with the AI: set it up in %s.", ai_settings_where()); s_note(m); }
     s_header("Users of this PC");
     int me = user_current(), admin = user_is_admin();
     for (int i = 0; i < user_count(); i++) {
@@ -476,8 +514,8 @@ static void s_page_time(void)
     s_info("Keyboard", "US layout");
     s_header("Speech");
     s_info("Voice bridge", kernel_voice_bridge_connected() ? "Connected" : "Not connected");
-    s_info("Language model", ai_host_online() ? ai_host_model() : "Offline (built-in commands)");
-    s_toggle("Voice commands", "JARVIS listens to the microphone (sign-in always listens)", setting_get_int("voice_input", 1), A_VOICE_IN);
+    s_info("Voice commands", !assistant_enabled() ? "Off (the AI is off)" : assistant_listening() ? "On" : "Off");
+    { char m[128]; snprintf(m, sizeof(m), "Voice commands and the AI's voice are in %s.", ai_settings_where()); s_note(m); }
 }
 
 static void s_page_access(void)
@@ -485,10 +523,22 @@ static void s_page_access(void)
     s_header("Vision");
     s_toggle("High contrast", "Black, white and yellow, maximum contrast", theme_get_mode() == THEME_HIGH_CONTRAST, A_HC);
     s_header("Hearing and speech");
-    s_toggle("Read notifications aloud", "JARVIS speaks each notification", setting_get_int("narrator", 0), A_NARRATOR);
+    s_toggle("Read notifications aloud", "Each notification is spoken", setting_get_int("narrator", 0), A_NARRATOR);
     s_header("Interaction");
     s_choice("Pointer speed", OPT_SPEED, 4, setting_get_int("mouse_speed", 2) - 1, A_MOUSE_SPEED);
     s_toggle("Swap mouse buttons", NULL, setting_get_int("mouse_swap", 0), A_MOUSE_SWAP);
+    /* Keyboard shortcuts (desktop/shortcuts.c): one header per group */
+    const char *group = "";
+    for (int i = 0; i < shortcut_count(); i++) {
+        const shortcut_t *sc = shortcut_get(i);
+        if (strcmp(sc->group, group)) {
+            char hdr[64];
+            group = sc->group;
+            snprintf(hdr, sizeof(hdr), i ? "Shortcuts: %s" : "Keyboard shortcuts: %s", group);
+            s_header(hdr);
+        }
+        s_info(sc->keys, sc->what);
+    }
 }
 
 static void s_page_privacy(void)
@@ -496,24 +546,225 @@ static void s_page_privacy(void)
     s_header("Security");
     s_info("Threat level", ui_shell_get_security_label());
     s_info("Sign-in", account_has_sign_in() ? "Required" : "Not set: anyone can use this PC");
-    s_info("Account data", "Protected: programs, JARVIS and the Terminal cannot read it");
+    s_info("Account data", "Protected: programs, the AI and the Terminal cannot read it");
     s_info("Disk encryption", "Not available yet: files on the disk are not encrypted");
-    s_header("JARVIS permissions");
-    s_toggle("Ask before risky actions", "Deleting, ending processes, uninstalling, shutting down", ai_tools_ask_first(), A_AI_ASK);
-    s_toggle("Internet search", "Your questions may be sent to a web search engine", setting_get_int("ai_web", 1), A_AI_WEB);
-    s_toggle("Microphone", "JARVIS listens for voice commands", setting_get_int("voice_input", 1), A_VOICE_IN);
-    s_header("Activity history");
-    s_button("Conversation with JARVIS", "Forget everything said so far", "Clear", A_CLEAR_HISTORY, 0);
+    s_header("AI");
+    s_info("AI", assistant_enabled() ? "On: it can act on this PC" : "Off: no AI has access to this PC");
+    s_info("Microphone", assistant_mic_wanted() ? (assistant_listening() ? "Used for voice commands" : "Used for voice sign-in")
+                                                : "Not in use");
+    { char m[128]; snprintf(m, sizeof(m), "What the AI may do is set in %s.", ai_settings_where()); s_note(m); }
+}
+
+/* Where Debian software comes from, and how it is installed: the same
+ * files apt and dpkg read (kernel/dpkg.c), so nothing here needs the Terminal. */
+static void s_page_software(void)
+{
+    static const struct { int bit; const char *name, *desc; } areas[] = {
+        { APT_SRC_SECURITY,  "Security updates",   "Fixes for security problems (debian-security)" },
+        { APT_SRC_UPDATES,   "Stable updates",     "Important fixes between Debian releases (bookworm-updates)" },
+        { APT_SRC_CONTRIB,   "Contrib",            "Free software that needs something non-free to work" },
+        { APT_SRC_NONFREE,   "Non-free",           "Software with restrictive licences, such as some drivers" },
+        { APT_SRC_FIRMWARE,  "Non-free firmware",  "Firmware for Wi-Fi cards, graphics and other devices" },
+        { APT_SRC_BACKPORTS, "Backports",          "Newer versions; used only for software Debian 12 does not have" },
+    };
+    int flags = apt_sources_get();
+    s_header("Software sources");
+    s_info("Debian 12 (bookworm)", "main: always on");
+    for (size_t i = 0; i < sizeof(areas) / sizeof(areas[0]); i++) {
+        int b = 0;
+        while ((1 << b) != areas[i].bit) b++;
+        s_toggle(areas[i].name, areas[i].desc, (flags & areas[i].bit) != 0, A_APT_SRC0 + b);
+    }
+    s_header("Other repositories");
+    int n = apt_extra_list(s_apt_lines, s_apt_files, APT_EXTRA_MAX);
+    for (int i = 0; i < n; i++) {
+        char d[160];
+        snprintf(d, sizeof(d), "in /etc/apt/sources.list.d/%s", s_apt_files[i]);
+        char l[64];
+        const char *u = strstr(s_apt_lines[i], "://");
+        snprintf(l, sizeof(l), "%.60s", u ? u + 3 : s_apt_lines[i]);
+        s_button(l, d, "Remove", A_APT_DEL0 + i, 1);
+    }
+    if (!n) s_note("None. A program's website gives the line to add, starting with deb https://");
+    s_field("Add a repository", "", 0, A_APT_ADD);
+    s_note("Paste the deb line the vendor gives, e.g. deb https://example.com/apt stable main");
+    s_note("Package lists are checked against the repository's Release file over HTTPS;");
+    s_note("its signing key is not checked yet, so add only repositories you trust.");
+    s_header("Packages");
+    s_button("Refresh package lists", "Read what the sources offer now (apt update)", "Refresh", A_APT_UPDATE, 0);
+    s_button("Update installed software", "Install newer versions of everything (apt upgrade)", "Update", A_APT_UPGRADE, 0);
+    s_button("Finish interrupted installs", "Set up packages left half-installed (dpkg --configure -a)", "Finish", A_DPKG_CONFIGURE, 0);
+    s_toggle("Leave out manuals and translations", "Saves disk space; programs work the same", dpkg_slim(), A_DPKG_SLIM);
+    s_toggle("Keep downloaded packages", "In /var/cache/apt/archives after installing", apt_keep_debs(), A_APT_KEEP);
+    s_note("Progress shows in the Terminal and in Tasks.");
 }
 
 static void s_page_update(void)
 {
+    s_page_software();
     s_header("Kryzen OS");
     s_info("Version", "2026, built " __DATE__);
     s_info("Author", "Chris Ryan Kent");
     s_info("How updates work", "Install a newer system image (make iso), then restart");
     s_note("Automatic updates need an update server, which Kryzen OS does not have yet.");
     s_note("Your files, apps and settings are on the disk and are kept across updates.");
+}
+
+
+/* The AI: off until the user turns it on. Setting it up = choosing what it
+ * is called, how it sounds and whether it listens; turning it on gives it
+ * the control it always had (every tool, resource management, voice). */
+static void s_page_assistant(void)
+{
+    char a[128];
+    int on = assistant_enabled();
+    s_header("AI");
+    if (kernel_safe_mode()) {
+        s_note("Safe Mode: the AI is not available. Restart normally to use it.");
+        return;
+    }
+    s_toggle("AI", on ? "On: it can open and use apps, manage files, settings, processes and resources"
+                                : "Off: this PC runs on its own, no AI has access to anything",
+             on, A_AI_ON);
+    if (!on) {
+        s_note("Kryzen OS works fully without an AI. Turn it on whenever you want it to run this PC:");
+        s_note("it then gets access to everything on this PC, the way you choose below.");
+    }
+    s_header(on ? "Name and voice" : "Set it up first (you can change all of this later)");
+    s_field(assistant_has_name() ? "Name" : "1. Name it (required)", assistant_has_name() ? assistant_name() : "", 0, A_AI_NAME);
+    if (assistant_has_name())
+        snprintf(a, sizeof(a), "You call it by this name: \"%s, open Notepad\".", assistant_name());
+    else
+        snprintf(a, sizeof(a), "Any name you like. It is also the word you say before a voice command, so pick one easy to say.");
+    s_note(a);
+    s_choice("Voice", OPT_VOICE, 2, assistant_voice_female(), A_AI_VOICE);
+    s_button("Hear the voice", "A short sample in the chosen voice", "Play", A_AI_PREVIEW, 0);
+    if (on) s_slider("Voice volume", setting_get_int("voice_volume", 100), A_VOICE_VOL);
+    s_header("Voice commands");
+    snprintf(a, sizeof(a), "Say \"%s\" before a command. The mic is used only while on", assistant_name());
+    s_toggle("Voice commands", a, setting_get_int("voice_input", 0), A_VOICE_IN);
+    if (setting_get_int("voice_input", 0))
+        s_info("Microphone", kernel_voice_bridge_connected() ? "Host microphone, through the voice bridge"
+                                                             : "Not connected (start with make run-voice)");
+    if (on) {
+        s_header("Voice sign-in");
+        if (account_has_password() || account_has_pin())
+            s_note(sg.verified ? "Identity confirmed for this session." : "You will be asked for your current PIN or password first.");
+        s_field("Spoken passphrase", "", 1, A_VOICE);
+        if (account_has_voice()) s_button("Remove passphrase", "Turn off voice sign-in", "Remove", A_VOICE_DEL, 1);
+        s_note("Say it on the sign-in screen; small mishearings are tolerated. Use three or more words others will not guess.");
+        s_note("It works while the AI is on; with the AI off the sign-in screen does not listen.");
+    }
+    s_toggle("Open when I sign in", "Show the AI's window after each sign-in",
+             setting_get_int("startup_JARVIS", 0), A_AI_STARTUP);
+    s_header("What it may do");
+    s_toggle("Ask before risky actions", "Deleting, ending processes, uninstalling, shutting down", ai_tools_ask_first(), A_AI_ASK);
+    s_toggle("Internet search", "Your questions may be sent to a web search engine", setting_get_int("ai_web", 1), A_AI_WEB);
+
+    /* Concept document 4.4 and 10: memory the owner can see and delete, and
+     * a record of what the AI did that they can inspect. */
+    s_header("Memory");
+    s_toggle("Remember things about me", "Preferences, projects and how you like things done, kept for next time",
+             ai_memory_enabled(), A_AI_MEM);
+    {
+        char lbl[128];
+        int n = ai_memory_count();
+        if (n == 0)      snprintf(lbl, sizeof(lbl), "Nothing remembered yet");
+        else if (n == 1) snprintf(lbl, sizeof(lbl), "1 thing remembered");
+        else             snprintf(lbl, sizeof(lbl), "%d things remembered", n);
+        s_info("Stored", lbl);
+        s_note("See it all with \"memory\" in the Terminal; \"memory forget <number>\" removes one line.");
+        if (n) s_button("Delete what it remembers", "Everything the AI has remembered about you", "Delete",
+                        A_AI_MEM_CLEAR, 1);
+    }
+    s_header("Record of what it did");
+    {
+        int done = 0, failed = 0, refused = 0;
+        char lbl[128];
+        ai_history_counts(&done, &failed, &refused);
+        snprintf(lbl, sizeof(lbl), "%d finished, %d could not be done, %d refused", done, failed, refused);
+        s_info("This session", lbl);
+        s_note("Every action is filed, approvals and refusals included. See it with \"actions\" in the Terminal.");
+        s_button("Delete the record", "The filed history of the AI's actions", "Delete", A_AI_ACT_CLEAR, 1);
+    }
+
+    s_header("Online model");
+    int online = ai_online_enabled(), prov = setting_get_int("ai_online_provider", 0);
+    if (prov < 0 || prov > 3) prov = 0;
+    int automatic = ai_online_auto();
+    s_toggle("Use an online model", "When this PC is online an online model runs it; offline, the built-in model does",
+             online, A_AI_ONLINE);
+    if (online) {
+        static const char *const slot[] = { "online_key_openai", "online_key_google", "online_key_custom", "online_key_groq" };
+        char v[96], lbl[160];
+        s_choice("Provider", OPT_PROVIDER, 5, automatic ? 0 : PROV_SHOWN[prov], A_AI_PROVIDER);
+        if (automatic) {
+            snprintf(lbl, sizeof(lbl), "%s%s", ai_online_provider_label(),
+                     ai_online_builtin() ? " (built-in key; another provider takes over if it refuses)" : "");
+            s_info("In use", lbl);
+            s_note("Choose a provider to use your own API key with it.");
+        } else {
+            if (prov == 2) {
+                setting_get("ai_online_url", v, sizeof(v));
+                s_field("Service address (OpenAI-compatible, e.g. https://host/v1)", v, 0, A_AI_OURL);
+            }
+            int has_key = secret_has(slot[prov]);
+            snprintf(lbl, sizeof(lbl), "%s API key%s", OPT_PROVIDER[PROV_SHOWN[prov]],
+                     has_key ? " (yours, saved; type a new one to replace it, or clear the field to remove it)"
+                     : ai_online_has_builtin(prov) ? " (the built-in key is in use; type yours to use it instead)" : "");
+            s_field(lbl, "", 1, A_AI_OKEY);
+            s_note(prov == 1 ? "Get a key at aistudio.google.com (Get API key). It belongs to your account and is stored"
+                   : prov == 3 ? "Get a key at console.groq.com (API Keys). It belongs to your account and is stored"
+                   : prov == 2 ? "The service's key. It belongs to your account and is stored"
+                               : "Get a key at platform.openai.com (API keys). It belongs to your account and is stored");
+            s_note("encrypted on this PC; it is sent only to the provider and never shown again.");
+        }
+        setting_get("ai_online_model", v, sizeof(v));
+        s_field("Model (empty = the provider's best fit, chosen automatically)", v, 0, A_AI_OMODEL);
+        int speech_possible = automatic || prov != 2;
+        s_toggle("Online voice", !speech_possible ? "Not available for other services" :
+                 "The AI hears and speaks with the provider's voice (the built-in voice when offline)",
+                 ai_online_speech_enabled() && speech_possible, A_AI_OSPEECH);
+        s_info("Online model", ai_online_status());
+        s_note("While it is on, your requests, and what the AI reads on screen, in files and in the");
+        s_note("Terminal to carry them out, are sent to the provider. Airplane mode keeps everything on this PC.");
+        if (ai_online_speech_enabled() && speech_possible) {
+            s_note("With the online voice, what the microphone hears is sent to the provider to be turned into");
+            s_note("text; only sentences that start with the AI's name (or answer it) are acted on.");
+        }
+    }
+    if (on) {
+        s_header("Status");
+        s_info("Language model", ai_host_online() ? ai_host_model() : ai_host_loading() ? "Starting..." : "Offline (built-in commands)");
+        s_button("Conversation", "Forget everything said so far", "Clear", A_CLEAR_HISTORY, 0);
+    }
+}
+
+static void s_build_page(void);
+
+void settings_show_shortcuts(void)
+{
+    desktop_app_launch(desktop_app_find("Settings"));
+    if (!sg.window) return;
+    sg.page = P_ACCESS;
+    sg.editing = -1;
+    sg.scroll = 0;
+    s_build_page();
+    for (int i = 0; i < sg.nrows; i++)                       /* start at the shortcuts */
+        if (sg.rows[i].type == R_HEADER && !strncmp(sg.rows[i].label, "Keyboard shortcuts", 18)) { sg.scroll = sg.rows[i].y; break; }
+    wm_set_focused(sg.window);
+    desktop_invalidate();
+}
+
+void settings_show_assistant(void)
+{
+    desktop_app_launch(desktop_app_find("Settings"));
+    if (!sg.window) return;
+    sg.page = P_ASSISTANT;
+    sg.scroll = 0;
+    sg.editing = -1;
+    wm_set_focused(sg.window);
+    desktop_invalidate();
 }
 
 static void s_build_page(void)
@@ -524,6 +775,7 @@ static void s_build_page(void)
     case P_DISPLAY: s_page_display(); break;
     case P_DEVICES: s_page_devices(); break;     case P_NETWORK: s_page_network(); break;
     case P_PERSONAL: s_page_personal(); break;   case P_APPS: s_page_apps(); break;
+    case P_ASSISTANT: s_page_assistant(); break;
     case P_ACCOUNTS: s_page_accounts(); break;   case P_TIME: s_page_time(); break;
     case P_ACCESS: s_page_access(); break;       case P_PRIVACY: s_page_privacy(); break;
     default: s_page_update(); break;
@@ -567,8 +819,33 @@ static void s_apply_field(int id, const char *text)
         if (prefs_set("wallpaper", path, msg, sizeof(msg))) s_say(msg, T(DANGER)); else s_say("Wallpaper changed.", T(OK));
         return;
     }
+    if (id == A_APT_ADD) {
+        char e[120];
+        if (!text[0]) return;
+        if (apt_extra_add(text, e, sizeof(e)) != 0) s_say(e, T(DANGER));
+        else s_say("Added. Refresh package lists to see its software.", T(OK));
+        return;
+    }
     switch (id) {
     case A_DEVICE_NAME: if (text[0]) setting_set("device_name", text); break;
+    case A_AI_OMODEL: { char m[160]; prefs_set("ai_online_model", text, m, sizeof(m)); return; }
+    case A_AI_OURL:   { char m[160]; prefs_set("ai_online_url", text, m, sizeof(m)); return; }
+    case A_AI_OKEY: {
+        /* Kept in this account's encrypted secrets (kernel/secrets.c). */
+        static const char *const slots[] = { "online_key_openai", "online_key_google", "online_key_custom", "online_key_groq" };
+        int pv = setting_get_int("ai_online_provider", 0);
+        const char *slot = slots[pv < 0 || pv > 3 ? 0 : pv];
+        if (secret_set(slot, text) != 0) { s_say("The key could not be saved on this PC.", T(DANGER)); return; }
+        ai_online_reload();                             /* the model can use it straight away */
+        s_say(text[0] ? "API key saved to your account." : "API key removed.", T(OK));
+        return;
+    }
+    case A_AI_NAME: {
+        char msg[160];
+        if (prefs_set("ai_name", text, msg, sizeof(msg))) s_say(msg, T(DANGER));
+        else { snprintf(msg, sizeof(msg), "The AI is now called %s.", assistant_name()); s_say(msg, T(OK)); }
+        return;
+    }
     case A_NAME:        rc = account_set_name(text); break;
     case A_PASSWORD:    rc = text[0] ? account_set_password(text) : -1; if (text[0] && !rc) s_say("Password saved.", T(OK)); break;
     case A_PIN:         rc = text[0] ? account_set_pin(text, err, sizeof(err)) : -1; if (!rc) s_say("PIN saved.", T(OK)); break;
@@ -614,6 +891,28 @@ static void s_do_action(int id, int value)
         if (prefs_set(s_pref_names[k], v, msg, sizeof(msg))) s_say(msg, T(DANGER));
         return;
     }
+    if (id >= A_APT_SRC0 && id < A_APT_SRC0 + 8) {
+        int bit = 1 << (id - A_APT_SRC0);
+        int f = apt_sources_get() ^ bit;
+        if (apt_sources_set(f | APT_SRC_MAIN) != 0) s_say("Could not save the software sources.", T(DANGER));
+        else s_say("Saved. Refresh package lists to use the change.", T(OK));
+        return;
+    }
+    if (id >= A_APT_DEL0 && id < A_APT_DEL0 + APT_EXTRA_MAX) {
+        int i = id - A_APT_DEL0;
+        if (apt_extra_remove(s_apt_files[i], s_apt_lines[i]) != 0) s_say("Could not remove that repository.", T(DANGER));
+        else s_say("Removed. Refresh package lists to use the change.", T(OK));
+        return;
+    }
+    if (id == A_APT_UPDATE || id == A_APT_UPGRADE || id == A_DPKG_CONFIGURE) {
+        char *upd[] = { "apt", "update", NULL }, *upg[] = { "apt", "upgrade", "-y", NULL }, *cfg[] = { "dpkg", "--configure", "-a", NULL };
+        uint32_t pid = id == A_APT_UPDATE ? dpkg_start(2, upd, "/kryzen/data") : id == A_APT_UPGRADE ? dpkg_start(3, upg, "/kryzen/data")
+                                          : dpkg_start(3, cfg, "/kryzen/data");
+        s_say(pid ? "Started: progress shows in the Terminal." : "apt is busy with another job; try again when it finishes.", pid ? T(OK) : T(DANGER));
+        return;
+    }
+    if (id == A_DPKG_SLIM) { dpkg_set_slim(!dpkg_slim()); return; }
+    if (id == A_APT_KEEP)  { apt_set_keep_debs(!apt_keep_debs()); return; }
     switch (id) {
     case A_THEME:
         if (sg.page == P_HOME) value = theme_get_mode() == THEME_DARK ? THEME_LIGHT : THEME_DARK;
@@ -627,15 +926,49 @@ static void s_do_action(int id, int value)
     case A_CLOCK24:     sys_set_clock_24h(!sys_clock_24h()); setting_set_int("clock_24h", sys_clock_24h()); break;
     case A_DND:         setting_set_int("dnd", !setting_get_int("dnd", 0)); break;
     case A_NARRATOR:    setting_set_int("narrator", !setting_get_int("narrator", 0)); break;
-    case A_VOICE_IN:    setting_set_int("voice_input", !setting_get_int("voice_input", 1)); break;
+    case A_VOICE_IN:    { char m[96]; prefs_set("voice_input", setting_get_int("voice_input", 0) ? "off" : "on", m, sizeof(m)); break; }
+    case A_AI_ON: {
+        char m[96];
+        prefs_set("ai_enabled", assistant_enabled() ? "off" : "on", m, sizeof(m));
+        if (!assistant_has_name()) { s_say("Give the AI a name first (type it in Name, then Save).", T(DANGER)); break; }
+        s_say(assistant_enabled() ? "The AI is on." : "The AI is off. This PC runs on its own.", T(OK));
+        break;
+    }
+    case A_AI_VOICE: {
+        char m[96];
+        prefs_set("ai_voice", value ? "female" : "male", m, sizeof(m));
+        break;
+    }
+    case A_AI_PREVIEW: {
+        char line[128];
+        desktop_send_host_prefs();                     /* the host speaks with the chosen voice */
+        if (assistant_has_name()) snprintf(line, sizeof(line), "Hello, I'm %s. This is how I will sound.", assistant_name());
+        else snprintf(line, sizeof(line), "Hello. This is how I will sound.");
+        tts_speak(line, strlen(line));
+        break;
+    }
+    case A_AI_ONLINE:   { char m[96]; prefs_set("ai_online", ai_online_enabled() ? "off" : "on", m, sizeof(m)); break; }
+    case A_AI_PROVIDER: {
+        static const char *const shown[5] = { "", "openai", "google", "groq", "custom" };
+        char m[96];
+        if (value <= 0 || value > 4) { setting_set("ai_online_provider", ""); ai_online_reload(); desktop_send_host_prefs(); }
+        else prefs_set("ai_online_provider", shown[value], m, sizeof(m));
+        break;
+    }
+    case A_BT_SCAN:     s_say(bt_scan() == 0 ? "Looking for Bluetooth devices for about 12 seconds." : "The Bluetooth adapter is not ready.", T(OK)); break;
+    case A_AI_OSPEECH:  { char m[96]; prefs_set("ai_online_speech", ai_online_speech_enabled() ? "off" : "on", m, sizeof(m)); break; }
+    case A_AI_STARTUP:  setting_set_int("startup_JARVIS", !setting_get_int("startup_JARVIS", 0)); break;
     case A_AI_ASK:      ai_tools_set_ask_first(!ai_tools_ask_first()); setting_set_int("ai_ask_first", ai_tools_ask_first()); break;
     case A_AI_WEB:      setting_set_int("ai_web", !setting_get_int("ai_web", 1)); desktop_send_host_prefs(); break;
+    case A_AI_MEM:      setting_set_int("ai_memory", !ai_memory_enabled()); break;
+    case A_AI_MEM_CLEAR: { char e[96]; ai_memory_forget(0, e, sizeof(e)); } break;
+    case A_AI_ACT_CLEAR: ai_history_clear(); break;
     case A_VOLUME:      audio_set_volume(value); setting_set_int("volume", value); break;
     case A_VOICE_VOL:   setting_set_int("voice_volume", value); desktop_send_host_prefs(); break;
     case A_MOUSE_SPEED: setting_set_int("mouse_speed", value + 1); desktop_apply_settings(); break;
     case A_MOUSE_SWAP:  setting_set_int("mouse_swap", !setting_get_int("mouse_swap", 0)); desktop_apply_settings(); break;
     case A_AUTOPLAY:    setting_set_int("autoplay", !setting_get_int("autoplay", 1)); break;
-    case A_AIRPLANE:    net_set_offline(!net_is_offline()); setting_set_int("airplane", net_is_offline()); break;
+    case A_AIRPLANE:    net_set_offline(!net_is_offline()); setting_set_int("airplane", net_is_offline()); desktop_send_host_prefs(); break;
     case A_RENEW:       net_renew(); s_say("Asked the network for a new address.", T(OK)); break;
     case A_LOCK_AFTER:  setting_set_int("lock_after_min", LOCK_MIN[value]); break;
     case A_LOCK_NOW:    desktop_lock(); break;
@@ -670,7 +1003,7 @@ static void s_do_action(int id, int value)
             s_say(pkg_uninstall(p) == 0 ? "The app was uninstalled." : "The app could not be uninstalled.", T(OK));
         } else if (id >= A_STARTUP0 && id < A_STARTUP0 + 32) {
             char key[48];
-            snprintf(key, sizeof(key), "startup_%s", desktop_app_get(id - A_STARTUP0)->name);
+            snprintf(key, sizeof(key), "startup_%s", desktop_app_key(id - A_STARTUP0));
             setting_set_int(key, !setting_get_int(key, 0));
         }
         break;
@@ -819,13 +1152,13 @@ void settings_draw_callback(wm_window_t *win, uint32_t *framebuffer)
             fb_fill_rounded_rect(x + 8, iy + 9, 3, 14, 1, T(ACCENT));
         }
         icon_draw(s_g_pages[i].icon, x + 20, iy + 8, 16);
-        ui_text_fit(x + 46, iy + 8, SET_SIDEBAR_W - 56, s_g_pages[i].name, T(TEXT));
+        ui_text_fit(x + 46, iy + 8, SET_SIDEBAR_W - 56, i == P_ASSISTANT ? assistant_name() : s_g_pages[i].name, T(TEXT));
     }
 
     /* page */
     int px = x + SET_SIDEBAR_W, pw = w - SET_SIDEBAR_W;
     fb_fill_rect(px, y, pw, h, T(WINDOW));
-    fb_draw_text_scaled(px + 28, y + 18, s_g_pages[sg.page].name, T(TEXT), 2);
+    fb_draw_text_scaled(px + 28, y + 18, sg.page == P_ASSISTANT ? assistant_name() : s_g_pages[sg.page].name, T(TEXT), 2);
     if (sg.message[0]) {
         int mw = fb_text_width(sg.message);
         fb_draw_text(px + pw - 28 - mw, y + 26, sg.message, sg.message_color);
@@ -902,7 +1235,9 @@ static void s_verify_submit(void)
 void settings_show_page(const char *name)
 {
     if (!name) return;
-    if (!strcmp(name, "display") || !strcmp(name, "system") || !strcmp(name, "sound") || !strcmp(name, "power")) { sg.page = P_SYSTEM; sg.scroll = 0; return; }
+    if (!strcmp(name, "display") || !strcmp(name, "resolution") || !strcmp(name, "screen")) { sg.page = P_DISPLAY; sg.scroll = 0; return; }
+    if (!strcmp(name, "system") || !strcmp(name, "sound") || !strcmp(name, "power")) { sg.page = P_SYSTEM; sg.scroll = 0; return; }
+    if (!strcmp(name, "apt") || !strcmp(name, "repositories") || !strcmp(name, "sources") || !strcmp(name, "dpkg")) { sg.page = P_UPDATE; sg.scroll = 0; return; }
     for (int i = 0; i < P_COUNT; i++) {
         char low[40];
         snprintf(low, sizeof(low), "%s", s_g_pages[i].name);
@@ -938,7 +1273,7 @@ void settings_event_callback(wm_window_t *win, wm_input_event_t *ev)
     if (sg.editing >= 0 && (ev->type == IE_TEXT_INPUT || ev->type == IE_KEY_DOWN)) {
         if (ev->type == IE_TEXT_INPUT) {
             char ch = ev->data.text.ch;
-            if (ch >= 32 && ch < 127 && sg.edit_len < 94) { sg.edit[sg.edit_len++] = ch; sg.edit[sg.edit_len] = 0; }
+            if (ch >= 32 && ch < 127 && sg.edit_len < (int)sizeof(sg.edit) - 2) { sg.edit[sg.edit_len++] = ch; sg.edit[sg.edit_len] = 0; }
             return;
         }
         uint32_t k = ev->data.keyboard.key;
@@ -948,12 +1283,21 @@ void settings_event_callback(wm_window_t *win, wm_input_event_t *ev)
             int id = sg.rows[sg.editing].id;
             sg.editing = -1;
             s_apply_field(id, sg.edit);
+            memset(sg.edit, 0, sizeof(sg.edit));    /* passwords and keys do not linger */
+            sg.edit_len = 0;
         }
         return;
     }
 
     if (ev->type == IE_KEY_DOWN) {
         uint32_t k = ev->data.keyboard.key;
+        if ((ev->data.keyboard.mods & KMOD_CTRL) && (k == WM_KEY_UP || k == WM_KEY_DOWN || k == WM_KEY_PGUP || k == WM_KEY_PGDN)) {
+            int d = k == WM_KEY_UP || k == WM_KEY_PGUP ? -1 : 1;     /* previous / next page */
+            sg.page = (sg.page + d + P_COUNT) % P_COUNT;
+            sg.scroll = 0;
+            sg.message[0] = 0;
+            return;
+        }
         if (k == WM_KEY_DOWN) sg.scroll += 40;
         else if (k == WM_KEY_UP) sg.scroll -= 40;
         else if (k == WM_KEY_PGDN) sg.scroll += view_h - 60;
@@ -1033,6 +1377,8 @@ void settings_event_callback(wm_window_t *win, wm_input_event_t *ev)
             } else if (cx >= rx - 68 && sg.editing == i) {
                 sg.editing = -1;
                 s_apply_field(r->id, sg.edit);
+                memset(sg.edit, 0, sizeof(sg.edit));
+                sg.edit_len = 0;
             }
             break;
         }

@@ -79,6 +79,7 @@ static int net_ok(void)   { return g_kstate.network_ready; }
 static int audio_ok(void) { return g_kstate.audio_ready; }
 static int video_ok(void) { return fb_get_width() > 0; }
 static int disk_ok(void)  { return block_count() > 0; }
+static int nvme_ok(void)  { return nvme_drive_count() > 0; }
 static int usb_ok(void)   { return usb_is_ready(); }
 
 /* ---- Vendor names (PCI-SIG / USB-IF IDs) ----------------------------------- */
@@ -110,12 +111,12 @@ static const struct {
 } g_drivers[] = {
     { 0x01, 0x06, "Storage", "SATA controller (AHCI)",   "ahci",        disk_ok,  "" },
     { 0x01, 0x01, "Storage", "IDE controller",           "",            NULL,     "boot CD-ROM only" },
-    { 0x01, 0x08, "Storage", "NVMe controller",          "",            NULL,     "" },
+    { 0x01, 0x08, "Storage", "NVMe controller",          "nvme",        nvme_ok,  "" },
     { 0x02, 0x00, "Network", "Ethernet adapter",         "e1000",       net_ok,   "" },
     { 0x02, 0x80, "Network", "Wireless adapter",         "",            NULL,     "" },
     { 0x03, 0xFF, "Display", "Graphics adapter",         "framebuffer", video_ok, "" },
     { 0x04, 0x01, "Audio",   "Audio controller (AC97)",  "ac97",        audio_ok, "" },
-    { 0x04, 0x03, "Audio",   "Audio controller (HDA)",   "",            NULL,     "" },
+    { 0x04, 0x03, "Audio",   "Audio controller (HDA)",   "hda",         audio_ok, "" },
     { 0x0C, 0x03, "USB",     "USB host controller",      "xhci",        usb_ok,   "" },
     { 0x0D, 0x11, "Wireless","Bluetooth controller",     "",            NULL,     "" },
     { 0x06, 0xFF, "System",  "System bridge",            "system",      NULL,     "" },
@@ -167,8 +168,12 @@ void devmgr_init(void)
 
         dev_entry_t *d;
         if (match >= 0) {
-            d = dev_add(g_drivers[match].name, g_drivers[match].type, loc,
-                        g_drivers[match].driver, irq, g_drivers[match].working,
+            const char *drv = g_drivers[match].driver, *nm = g_drivers[match].name;
+            if (p->class_code == 0x02 && p->subclass == 0x00) {        /* Ethernet: by maker */
+                drv = p->vendor_id == 0x8086 ? "e1000" : p->vendor_id == 0x10EC && p->device_id != 0x8139 ? "r8169" : "";
+                if (p->vendor_id == 0x10EC) nm = "Realtek Ethernet adapter";
+            }
+            d = dev_add(nm, g_drivers[match].type, loc, drv, irq, drv[0] ? g_drivers[match].working : NULL,
                         g_drivers[match].note);
         } else {
             snprintf(name, sizeof(name), "Unknown device (class %x/%x)", p->class_code, p->subclass);
@@ -417,6 +422,8 @@ void devmgr_driver_info(int id, char *out, size_t n)
     static const struct { const char *drv, *desc, *file; } info[] = {
         { "ahci", "Serial ATA (AHCI) storage driver", "drivers/ahci.c" },
         { "e1000", "Intel PRO/1000 Ethernet driver", "drivers/nic.c" },
+        { "r8169", "Realtek RTL8111/8168/8101/8125 Ethernet driver", "drivers/rtl8169.c" },
+        { "hda", "Intel High Definition Audio driver", "drivers/hda.c" },
         { "ac97", "AC'97 audio driver", "drivers/audio.c" },
         { "xhci", "USB 3 (xHCI) host controller driver", "drivers/usb.c" },
         { "usb-storage", "USB mass storage (bulk-only) driver", "drivers/usb.c" },

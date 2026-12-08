@@ -52,8 +52,18 @@ def _enum(*v):
     return {"type": "string", "enum": list(v)}
 
 APPS = ("Files, Terminal, Settings, Calculator, Tasks, Notepad, Apps, Security, Disks, Device Manager, Photos, "
-        "Clock, Run, Browser, Registry Editor, JARVIS")
+        "Clock, Run, Tor Browser, Registry Editor, Assistant")
 TOOLS = [
+    # --- memory and the record of what was done (concept document 4.4, 9, 16)
+    _tool("remember", "Keep one short fact about the owner or their work for later sessions (a preference, "
+          "a project, how they like something done). Only when it is worth keeping, and only what they would "
+          "be happy to see written down. They can read and delete all of it.", {"text": S}, ["text"]),
+    _tool("recall", "List, with numbers, everything you remember about this owner."),
+    _tool("forget", "Delete one remembered line by the number recall gave it.", {"number": I}, ["number"]),
+    _tool("my_actions", "Read the record of what you have already done on this PC and how each one ended "
+          "(done, failed, asked, allowed, denied, blocked). Use it to answer what you have done, and to avoid "
+          "repeating work or retrying something the owner refused.", {"count": I}),
+
     # --- any app: the AI drives the desktop like a person would
     _tool("open_app", f"Open an app ({APPS}) or bring it to the front. 'my computer' means Files.", {"name": S}, ["name"]),
     _tool("window", "Manage windows: open, close, focus, minimize, maximize, restore, snap_left, snap_right, show_desktop, list.",
@@ -72,11 +82,10 @@ TOOLS = [
           "discard true only if the user agreed to lose unsaved changes.",
           {"action": _enum("type", "append", "write", "read", "save", "save_as", "new", "open", "undo", "redo", "clear", "close", "status"),
            "text": S, "path": S, "discard": B}, ["action"]),
-    _tool("browser", "The Browser: open (url), search (text), read (the page text), links, click (link or button text), "
-          "fill / submit (text into the page's search box), find (text on the page), scroll (down/up/top/bottom), back, forward, "
-          "reload, home, history, zoom (in/out/reset), favorite, download (url), status.",
-          {"action": _enum("open", "search", "read", "links", "click", "fill", "submit", "find", "scroll", "back", "forward",
-                           "reload", "home", "history", "zoom", "favorite", "download", "status"), "text": S}, ["action"]),
+    _tool("browse", "Open a web address in Tor Browser, the browser of this PC (its window offers to install it first if needed).",
+          {"url": S}, ["url"]),
+    _tool("download", "Download a file from the internet into Downloads (any size; a notification says when it is done).",
+          {"url": S}, ["url"]),
     _tool("terminal", "Run a command in the visible Terminal window and get its output (ls, cd, cat, apt install, apt update, "
           "dpkg, ping, ps, df, git ...). Software installs: 'apt install -y <package>'.", {"command": S}, ["command"]),
     _tool("open_settings", "Open Settings at a page (system, display, bluetooth, network, personalization, apps, accounts, "
@@ -85,7 +94,7 @@ TOOLS = [
           "(e.g. 1920x1080), theme (dark/light/high_contrast), accent (blue/red/green/gold/purple/orange), wallpaper (bloom, aurora, "
           "mountains, dunes, night, waves, solid, or a picture path), transparency, taskbar_align (center/left), desktop_icons, "
           "clock_24h, clock_seconds, volume (0-100, up, down), mute, voice_volume, mouse_speed (slow/normal/fast/fastest), "
-          "scroll_lines, dnd, lock_after_min, screen_off_min, airplane, device_name, autoplay, search_engine.",
+          "scroll_lines, dnd, lock_after_min, screen_off_min, airplane, device_name, autoplay.",
           {"name": S, "value": S}, ["name", "value"]),
     _tool("get_settings", "All system settings and their current values."),
     # --- files
@@ -114,6 +123,10 @@ TOOLS = [
     _tool("check_disk", "Check the disk for errors in the background.", {"repair": B, "surface": B}),
     _tool("eject_drive", "Safely eject a USB drive.", {"name": S}),
     _tool("network_info", "Network connection details."),
+    _tool("print", "Print on the connected printer: a text file (path) or text you give (text). Says why if it cannot.",
+          {"path": S, "text": S}),
+    _tool("bluetooth", "Bluetooth: status (the adapter), scan (look for nearby devices, about 12 s), list (what the last scan found). "
+          "Pairing is not supported yet.", {"action": _enum("status", "scan", "list")}, ["action"]),
     _tool("screenshot", "Take a screenshot (saved in Pictures/Screenshots)."),
     _tool("notify", "Show a notification.", {"title": S, "text": S}, ["text"]),
     _tool("lock_screen", "Lock the computer."),
@@ -121,6 +134,25 @@ TOOLS = [
     _tool("list_packages", "Apps installed from .jpk packages."),
     _tool("install_package", "Install a .jpk app package file.", {"path": S}, ["path"]),
     _tool("uninstall_app", "Uninstall a .jpk app.", {"name": S}, ["name"]),
+    # --- the software layers this OS runs other systems' programs with
+    _tool("linux_software",
+          "Debian/Linux software in this OS. action: status (what is installed), search <query>, install <name>, "
+          "remove <name>, run <command>. This is how you add any Linux tool, compiler or language the owner asks for "
+          "(python3, gcc, git, php, nmap ...).",
+          {"action": _enum("status", "search", "install", "remove", "run"), "name": S}, ["action"]),
+    _tool("windows_software",
+          "Windows programs through the Windows layer (Wine). action: status, install (sets the layer up, a large "
+          "download unless it came with this system), list (what is in drive C:), run <name or path of an .exe/.msi>. "
+          "64-bit Windows programs only.",
+          {"action": _enum("status", "install", "list", "run"), "name": S}, ["action"]),
+    _tool("tor_browser",
+          "The Tor Browser, which is this OS's web browser. action: status, install, open (optionally at url). "
+          "Opening a page for the owner to read goes through here; read_webpage is for reading one yourself.",
+          {"action": _enum("status", "install", "open"), "url": S}, ["action"]),
+    _tool("builtin_layers",
+          "The Linux, Windows and Tor Browser software built into this system. action: status (whether it is in place "
+          "and what it holds), install (put it in place now).",
+          {"action": _enum("status", "install")}, ["action"]),
     # --- internet (runs on the host)
     _tool("web_search", "Quick internet search: headlines and snippets.", {"query": S}, ["query"]),
     _tool("research", "Research a question on the internet: searches, reads the best pages and returns the facts. Use for "
@@ -335,10 +367,10 @@ class LlamaServer:
 
 
 # Tools whose result the user wants to hear about (worded by the model).
-INFO_TOOLS = {"list_files", "find_files", "read_file", "system_status", "list_processes", "list_devices",
+INFO_TOOLS = {"recall", "my_actions", "bluetooth", "list_files", "find_files", "read_file", "system_status", "list_processes", "list_devices",
               "network_info", "web_search", "research", "read_webpage", "list_disks", "get_settings", "run_command",
               "read_screen", "terminal", "list_packages"}
-INFO_ACTIONS = {("browser", "read"), ("browser", "links"), ("notepad", "read"), ("window", "list")}
+INFO_ACTIONS = {("notepad", "read"), ("window", "list")}
 
 
 def tool_catalogue() -> str:
@@ -354,13 +386,14 @@ def tool_catalogue() -> str:
 # One system prompt for every call: llama-server keeps it cached, so only
 # the new words of each request are read (a second prompt for wording the
 # answer used to evict it, and each request then re-read ~1500 tokens).
-SYSTEM_PROMPT = """You are JARVIS, the AI that drives JARVIS OS for its owner. You operate every app on this PC the way a person would: open apps, type, click, press keys, read the screen, save files, run Terminal commands, browse and research the internet.
+SYSTEM_PROMPT = """You are {name}, the AI that drives Kryzen OS for its owner. You operate every app on this PC the way a person would: open apps, type, click, press keys, read the screen, save files, run Terminal commands, browse and research the internet.
 Answer each request with JSON only: {"intent": "act" | "answer" | "ignore", "steps": [{"tool": ..., "args": {...}}, ...], "say": ...}
 - act: list the steps that do EVERY part of the request, in order (at most 6); "and save it as X" needs its own save_as step. Example "open notepad, write a shopping list with milk and eggs and save it as shopping": [{"tool":"notepad","args":{"action":"write","text":"Shopping list\\n- milk\\n- eggs"}}, {"tool":"notepad","args":{"action":"save_as","path":"shopping"}}]. The notepad tool opens Notepad itself.
 - To work in an app with no special tool, use open_app, then read_screen to see it, click / type_text / press_keys.
 - "save it", "type ...", "write ..." right after Notepad was used mean the Notepad document. Writing a letter, story, list or notes: compose the full text yourself in the step's text.
 - Use "{result}" inside an argument to insert the previous step's result (e.g. research, then notepad write {"text":"{result}"}).
-- Questions about the internet, news, people, prices, how-to: research (or web_search for a quick fact). Installing Linux software: terminal "apt install -y <package>" (run "apt update" first if the user has never done it).
+- click works in every app: "click the Save button in Settings" = click {"app":"Settings","text":"Save"}.
+- Questions about the internet, news, people, prices, how-to: research (or web_search for a quick fact); use browse (Tor Browser) only when the user wants to see a page. "Research X and put it in Notepad" = research, then notepad write {"text":"{result}"}. Installing Linux software: terminal "apt install -y <package>" (run "apt update" first if the user has never done it).
 - answer: no tool needed (greetings, opinions, things you know): steps [], say = one or two short spoken sentences.
 - ignore: ONLY for words that are not a sentence meant for you, e.g. "It as in.", "The", "As ending.", "Oh no no no", a TV line, or someone talking to another person. Never guess an action from such words. Greetings, questions and every clear request are never ignored ("install wifite" = act, "hello" = answer).
 - Only delete, overwrite, end processes, uninstall, format or shut down when the user clearly asked for exactly that.
@@ -369,9 +402,16 @@ Folders: Documents, Downloads, Desktop, Pictures (paths like "Documents/notes.tx
 Tools:
 """ + tool_catalogue()
 
+def system_prompt(name: str) -> str:
+    """The instructions with the name the user gave the AI. A rename changes
+    the cached prefix once; after that it is cached again."""
+    return SYSTEM_PROMPT.replace("{name}", name or "the assistant", 1)
+
+
 WORDING_NOTE = ("Results of the steps you took are below. Reply to the user now as JSON {\"say\": ...}: plain spoken "
                 "sentences, no markdown or lists, using only these results. Say what was actually done; if a step failed, "
-                "say so and why. For research, give the facts asked for in two to four sentences.")
+                "say so and why. Only the numbered steps were done: never claim any other action. Never say something was done, installed or saved unless a result shows it; if a command "
+                "is still running, say it has started. For research, give the facts asked for in two to four sentences.")
 
 STEP_SCHEMA = {
     "type": "object",
@@ -394,7 +434,9 @@ SAY_SCHEMA = {"type": "object", "properties": {"say": {"type": "string"}}, "requ
 
 
 def _friendly(text: str) -> str:
-    """Paths and error prefixes as a person would say them."""
+    """Paths, addresses and error prefixes as a person would say them."""
+    text = _re.sub(r"\s*\((?:https?|file)://[^)]*\)", "", text)          # "(https://...)" is not spoken
+    text = _re.sub(r"https?://(?:www\.)?([^/\s]+)\S*", r"\1", text)      # a bare address: just the site
     for path, name in (("/kryzen/data/Downloads", "Downloads"), ("/kryzen/data/Pictures", "Pictures"),
                        ("/kryzen/data", "Documents"), ("/kryzen/desktop", "the Desktop"), ("/kryzen/trash", "the Recycle Bin")):
         text = text.replace(path, name)
@@ -414,12 +456,32 @@ class Brain:
     first failure, and the reply is built from what really happened.
     `run_tool(name, args) -> str` executes a tool in JARVIS OS."""
 
-    def __init__(self, server: "LlamaServer", run_tool, prefs: dict | None = None, log=None):
-        self.server = server
+    def __init__(self, server: "LlamaServer | None", run_tool, prefs: dict | None = None, log=None, online=None):
+        self.server = server                          # the built-in model (None: not on this PC)
+        self.online = online                          # online_models.Online, or None
         self.run_tool = run_tool
         self.prefs = prefs if prefs is not None else {"web": True}
         self.history: list[dict] = []                # recent exchanges, for follow-ups
         self.log = log or _log
+        self.local_ready = threading.Event()          # the built-in model has loaded
+        self.answered_by = ""
+
+    def complete(self, messages: list, schema: dict | None = None, max_tokens: int = 120) -> str:
+        """The online model when it is switched on and reachable; the built-in
+        model otherwise, or when the online one fails during this request."""
+        backend = self.online.backend() if self.online else None
+        if backend is not None:
+            try:
+                out = backend.complete(messages, schema=schema, max_tokens=max_tokens)
+                self.answered_by = backend.name
+                return out
+            except Exception as exc:                  # OnlineError, or anything unexpected
+                self.online.failed(exc)
+        if self.server is None or not self.local_ready.is_set():
+            raise RuntimeError("no language model is available (the online model is unreachable "
+                               "and the built-in one is not loaded)")
+        self.answered_by = LOCAL_NAME
+        return self.server.complete(messages, schema=schema, max_tokens=max_tokens)
 
     def _run_step(self, tool: str, args: dict) -> str:
         if tool in HOST_TOOLS:
@@ -431,6 +493,12 @@ class Brain:
                 result = f"error: the internet request failed ({exc})"
             self.log(f"[brain] {tool} {json.dumps(args)[:100]} -> {len(result)} chars")
             return result
+        if tool == "terminal":
+            # a command still running owns the Terminal's keyboard: typing the
+            # next one now would feed it to that program instead
+            deadline = time.time() + 20 * 60
+            while time.time() < deadline and self.run_tool("terminal_status", {}).startswith("BUSY"):
+                time.sleep(3)
         result = self.run_tool(tool, args)
         # a page or command still working: wait for it, as a person would
         waited = 0.0
@@ -438,21 +506,23 @@ class Brain:
             time.sleep(1.5)
             waited += 1.5
             result = self.run_tool(tool, args if args.get("action") in ("read", "links", "status") else {"action": "status"})
-        if tool == "browser" and args.get("action") in ("open", "search", "back", "forward", "click", "submit", "reload") \
-                and not result.startswith("error"):
-            for _ in range(16):                      # report the page that actually opened
-                time.sleep(1.5)
-                status = self.run_tool("browser", {"action": "status"})
-                if not status.startswith("LOADING:"):
-                    result = status
-                    break
+        if tool in ("terminal", "open_app") and " as PID " in result:
+            # a program was started: a few seconds later, is it running or did it crash?
+            time.sleep(3)
+            status = self.run_tool("terminal_status", {})
+            if "terminated" in status:
+                why = status.split("Output:", 1)[-1].strip().splitlines()[-1][-200:]
+                result = ("error: the program started but crashed at once, because the Linux compatibility layer "
+                          f"cannot run it yet ({why})")
+            elif status.startswith("BUSY"):
+                result += "\nIt is running in the Terminal."
         return result
 
     def ask(self, text: str) -> str:
         if self.prefs.pop("forget", False):         # Settings > Privacy: clear history
             self.history = []
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}] + self.history[-4:] + [{"role": "user", "content": text}]
-        decision = self.server.complete(messages, schema=DECISION_SCHEMA, max_tokens=700)
+        messages = [{"role": "system", "content": system_prompt(self.prefs.get("name", ""))}] + self.history[-4:] + [{"role": "user", "content": text}]
+        decision = self.complete(messages, schema=DECISION_SCHEMA, max_tokens=700)
         try:
             d = json.loads(decision)
         except json.JSONDecodeError:
@@ -462,13 +532,14 @@ class Brain:
         say = (d.get("say") or "").strip()
 
         if intent == "ignore" and not steps:
-            self.log(f"[brain] not a request for JARVIS, ignored: {text}")
+            self.log(f"[brain] not a request for the AI, ignored: {text}")
             return ""
         if not steps:
             answer = say or "Sorry, I didn't catch that. Could you say it again?"
             self._remember(text, answer)
             return answer
 
+        steps = self._fix_writes(self._complete_plan(text, steps))
         results: list[tuple[str, dict, str]] = []
         previous = ""
         for st in steps[:6]:
@@ -477,6 +548,7 @@ class Brain:
                 if isinstance(v, str):
                     # the model sometimes escapes twice: "\\n" meant a new line
                     v = v.replace("\\n", "\n").replace("\\t", "\t")
+                    v = _re.sub(r"\\(?=[A-Z0-9-])", "\n", v)     # "\\A soothing" (lost n)
                     if "{result}" in v:                # the previous step's output
                         v = v.replace("{result}", previous)
                     args[k] = v
@@ -491,7 +563,7 @@ class Brain:
         if wants_words:
             report = "\n".join(f"{i + 1}. {t} {json.dumps(a)[:160]} -> {r[:2400 if t in ('research', 'read_screen') else 1200]}"
                                for i, (t, a, r) in enumerate(results))
-            worded = self.server.complete(
+            worded = self.complete(
                 messages + [{"role": "assistant", "content": decision},
                             {"role": "user", "content": WORDING_NOTE + "\n" + report}],
                 schema=SAY_SCHEMA, max_tokens=160)
@@ -502,11 +574,72 @@ class Brain:
             if not answer:
                 answer = _first_sentences(results[-1][2])
         else:
-            # Actions: the OS's own reports, so nothing is claimed that did not happen.
-            answer = " ".join(_first_sentences(r, 1) for _, _, r in results)
+            # Actions: the OS's own report of where things ended up (the last
+            # step), so nothing is claimed that did not happen.
+            answer = _first_sentences(results[-1][2], 2)
         answer = _friendly(answer)
         self._remember(text, answer, results)
+        if any(t == "terminal" and "still running" in r for t, _, r in results) and self.on_finished:
+            threading.Thread(target=self._watch_terminal, args=(text,), daemon=True).start()
         return answer
+
+    on_finished = None                               # set by start_for_bridge: speaks a late result
+
+    def _watch_terminal(self, request: str) -> None:
+        """A Terminal command that takes minutes (apt install): wait for it
+        to end in JARVIS OS, then tell the user how it really went."""
+        deadline = time.time() + 45 * 60
+        while time.time() < deadline:
+            time.sleep(4)
+            status = self.run_tool("terminal_status", {})
+            if status.startswith("error") or status.startswith("BUSY"):
+                continue
+            tail = status[-1500:]
+            try:
+                worded = self.complete(
+                    [{"role": "system", "content": system_prompt(self.prefs.get("name", ""))},
+                     {"role": "user", "content": f"The Terminal command for my request \"{request}\" has finished. "
+                                                 f"Its last output:\n{tail}\n" + WORDING_NOTE}],
+                    schema=SAY_SCHEMA, max_tokens=90)
+                answer = json.loads(worded).get("say", "").strip()
+            except Exception:
+                answer = ""
+            if not answer:
+                answer = "The Terminal command has finished. " + _first_sentences(tail.splitlines()[-1] if tail else "", 1)
+            self.log(f"[brain] background command finished: {answer}")
+            self.on_finished(_friendly(answer))
+            return
+
+    @staticmethod
+    def _complete_plan(text: str, steps: list) -> list:
+        """The small model sometimes stops before the last part of a long
+        request: "... and save it as sea" with no save step. Add it."""
+        m = _re.search(r"\bsave (?:it |this |the (?:file|document|note) )?as ([\w .-]{1,40}?)(?:[.,!?]|$| and | then )",
+                       text, _re.I)
+        if not m:
+            return steps
+        used_notepad = any(st.get("tool") == "notepad" for st in steps)
+        saved = any(st.get("tool") == "notepad" and (st.get("args") or {}).get("action") in ("save", "save_as") for st in steps) \
+            or any(st.get("tool") in ("write_file", "press_keys") for st in steps)
+        if used_notepad and not saved:
+            steps = steps + [{"tool": "notepad", "args": {"action": "save_as", "path": m.group(1).strip()}}]
+        return steps
+
+    @staticmethod
+    def _fix_writes(steps: list) -> list:
+        """The model writes a document line by line with several "write"
+        steps, but write replaces all the text: only the last line survived.
+        After the first write, the next ones add to it."""
+        wrote = False
+        for st in steps:
+            a = st.get("args") or {}
+            if st.get("tool") == "notepad" and a.get("action") in ("write", "type") and wrote:
+                st["args"] = dict(a, action="append")
+            if st.get("tool") == "notepad" and a.get("action") in ("write", "append", "type"):
+                wrote = True
+            if st.get("tool") == "notepad" and a.get("action") in ("new", "open", "clear"):
+                wrote = False
+        return steps
 
     def _remember(self, text: str, answer: str, results=None) -> None:
         done = ""
@@ -540,7 +673,7 @@ class GuestLink:
         try:
             return q.get(timeout=180)                 # long enough for the user to click Allow
         except queue.Empty:
-            return "error: JARVIS OS did not answer (or the user did not respond)"
+            return "error: the OS did not answer (or the user did not respond)"
         finally:
             self.waiting.pop(cid, None)
 
@@ -555,41 +688,83 @@ class GuestLink:
             q.put(text.replace("\\n", "\n").replace("\\\\", "\\"))
 
 
-def start_for_bridge(sock: socket.socket, sock_lock: threading.Lock, model: str | None) -> tuple[GuestLink, "queue.Queue[str]"] | None:
-    """Start the model and the worker threads. Returns (link, ask_queue), or
-    None if the model cannot run (JARVIS OS then uses its built-in replies)."""
+LOCAL_NAME = "Llama 3.2 3B (local)"
+
+
+def start_for_bridge(sock: socket.socket, sock_lock: threading.Lock, model: str | None, online=None):
+    """Start the models and the worker threads. Returns
+    (link, ask_queue, prefs, stop, server, online). The built-in model is
+    loaded as the fallback even when an online model is in use; if it cannot
+    run on this PC, the online model alone answers when it is reachable."""
     try:
         server = LlamaServer(Path(model) if model else DEFAULT_MODEL, threads=physical_cores())
     except RuntimeError as exc:
-        _log(f"[brain] not available: {exc}", flush=True)
-        return None
+        _log(f"[brain] built-in model not available: {exc}", flush=True)
+        server = None
+        if online is None:
+            return None
     link = GuestLink(sock, sock_lock)
-    prefs = {"web": True}
-    brain = Brain(server, link.run_tool, prefs)
+    prefs = {"web": True, "name": ""}
+    stop = threading.Event()                          # stop_brain(): the user switched the AI off
+    brain = Brain(server, link.run_tool, prefs, online=online)
+
+    def late_reply(answer: str) -> None:
+        try:
+            link.send("REPLY:" + answer)
+        except OSError:
+            pass
+    brain.on_finished = late_reply
     BRAIN_SERVER[0] = server
     asks: "queue.Queue[str]" = queue.Queue()
-    name = "Llama 3.2 3B (local)"
+    local_failed = threading.Event()
 
-    def heartbeat() -> None:
-        print("[brain] loading the language model...", flush=True)
+    def load_local() -> None:
+        if server is None:
+            local_failed.set()
+            return
+        print("[brain] loading the built-in language model...", flush=True)
         if not server.wait():
+            local_failed.set()                       # it is not coming: stop saying it is
             print("[brain] llama-server did not start; see /tmp/jarvis-llama.log", flush=True)
             return
         # Read the (long) instructions once now, so they are cached and the
         # user's first request is as fast as the rest.
         started = time.time()
         try:
-            server.complete([{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": "hello"}],
+            server.complete([{"role": "system", "content": system_prompt(prefs.get("name", ""))}, {"role": "user", "content": "hello"}],
                             schema=DECISION_SCHEMA, max_tokens=8)
         except Exception as exc:
             _log(f"[brain] warm-up failed: {exc}", flush=True)
-        _log(f"[brain] {name} is ready (instructions loaded in {time.time() - started:.0f}s)", flush=True)
-        while True:
+        brain.local_ready.set()
+        _log(f"[brain] {LOCAL_NAME} is ready (instructions loaded in {time.time() - started:.0f}s)", flush=True)
+
+    def heartbeat() -> None:
+        """Every 2 s: which model answers now (AI:ONLINE <name>), or that the
+        built-in one is still loading (AI:LOADING), and the online model's
+        state for Settings (AI:CLOUD ...)."""
+        threading.Thread(target=load_local, daemon=True).start()
+        last = ""
+        while not stop.is_set():
+            backend = online.backend() if online else None
+            if backend is not None:
+                line = f"AI:ONLINE {backend.name}"
+            elif brain.local_ready.is_set():
+                line = f"AI:ONLINE {LOCAL_NAME}"
+            elif not local_failed.is_set():
+                line = "AI:LOADING"
+            else:
+                line = ""
             try:
-                link.send(f"AI:ONLINE {name}")
+                if line:
+                    link.send(line)
+                if online is not None:
+                    link.send(f"AI:CLOUD {online.status()}")
             except OSError:
                 return
-            time.sleep(2)
+            if line != last and line.startswith("AI:ONLINE"):
+                _log(f"[brain] answering with {line[10:]}", flush=True)
+            last = line
+            stop.wait(2)
 
     def log(msg: str) -> None:
         """Print without ever raising: the terminal may be in non-blocking mode
@@ -600,12 +775,14 @@ def start_for_bridge(sock: socket.socket, sock_lock: threading.Lock, model: str 
             pass
 
     def worker() -> None:
-        while True:
+        while not stop.is_set():
             try:
                 text = asks.get()
                 while not asks.empty():              # newer request: the old one is stale
                     dropped, text = text, asks.get()
                     log(f"[brain] skipped an older request: {dropped}")
+                if text is None or stop.is_set():    # stop_brain()
+                    return
                 started = time.time()
                 try:
                     link.send("AI:THINKING")
@@ -626,7 +803,23 @@ def start_for_bridge(sock: socket.socket, sock_lock: threading.Lock, model: str 
         pass
     threading.Thread(target=heartbeat, daemon=True).start()
     threading.Thread(target=worker, daemon=True).start()
-    return link, asks, prefs
+    return link, asks, prefs, stop, server, online
+
+
+def stop_brain(brain: tuple) -> None:
+    """The user switched the AI off: stop answering and unload the model
+    (frees its memory and CPU)."""
+    asks, stop, server = brain[1], brain[3], brain[4]
+    stop.set()
+    asks.put(None)
+    try:
+        if server is not None:
+            server.close()
+    except Exception:
+        pass
+    if BRAIN_SERVER[0] is server:
+        BRAIN_SERVER[0] = None
+    print("[brain] language model stopped", flush=True)
 
 
 def main() -> int:

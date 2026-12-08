@@ -154,7 +154,7 @@ public:
         /* ---- Fallback: ONNX Runtime not linked ----------------------------
          * Rebuild with:  -DJARVIS_ONNX_LINKED  link: -lonnxruntime
          * Until then, energy-threshold wake detection is used. */
-        if (vfs_stat(model_path) == 0)
+        if (vfs_size(model_path) > 0)
             terminal_printf("[WAKE] Model present: %s (ONNX not linked)\n", model_path);
         else
             terminal_printf("[WAKE] Model missing: %s\n", model_path);
@@ -260,7 +260,7 @@ public:
         /* ---- Fallback: whisper.cpp not linked -----------------------------
          * Rebuild with:  -DJARVIS_WHISPER_LINKED
          * Link:          tools/vendor/whisper.cpp/build/src/libwhisper.a */
-        if (vfs_stat(model_path) == 0)
+        if (vfs_size(model_path) > 0)
             terminal_printf("[STT] Model present: %s (whisper.cpp not linked)\n", model_path);
         else
             terminal_printf("[STT] Model missing: %s\n", model_path);
@@ -387,7 +387,7 @@ public:
         /* ---- Fallback: Kokoro not linked ----------------------------------
          * Rebuild with:  -DJARVIS_ONNX_LINKED  link: -lonnxruntime         
          * Phoneme synth fallback will produce robotic but intelligible audio. */
-        if (vfs_stat(model_path) == 0)
+        if (vfs_size(model_path) > 0)
             terminal_printf("[TTS] Model present: %s (ONNX not linked)\n", model_path);
         else
             terminal_printf("[TTS] Model missing: %s\n", model_path);
@@ -634,6 +634,12 @@ private:
                             float gain)
     {
         size_t frames = ((size_t)SAMPLE_RATE * (size_t)ms) / 1000u;
+        if (assistant_voice_female()) {          /* Settings > Assistant > Voice */
+            pitch_hz = pitch_hz * 7 / 4;         /* ~115 Hz -> ~200 Hz */
+            f1_hz = f1_hz * 23 / 20;             /* shorter vocal tract: formants ~15 % up */
+            f2_hz = f2_hz * 23 / 20;
+            f3_hz = f3_hz * 23 / 20;
+        }
         uint32_t pitch = 0, f1 = 0, f2 = 0, f3 = 0;
         uint32_t pitch_step = step_for_hz(pitch_hz);
         uint32_t f1_step = step_for_hz(f1_hz);
@@ -719,8 +725,8 @@ static void ensure_stt_ready(void)
 {
     if (g_stt_ready)
         return;
-    g_wwd.init("/jarvis/models/wake/wake_word.onnx");
-    g_stt.init("/jarvis/models/stt/ggml-medium.en.bin");
+    g_wwd.init("/kryzen/models/wake/wake_word.onnx");
+    g_stt.init("/kryzen/models/stt/ggml-medium.en.bin");
     g_stt_ready = true;
     terminal_puts("[SPEECH] STT service listening for microphone PCM\n");
 }
@@ -752,12 +758,70 @@ static void publish_transcript(const char *transcript)
 
 static void process_stt_chunk(const int16_t *chunk, size_t got)
 {
+    if (!assistant_mic_wanted()) {               /* no voice commands, no spoken passphrase */
+        ui_shell_set_mic_level(0);
+        capturing = false;
+        segment_frames = 0;
+        return;
+    }
     ui_shell_set_mic_level(pcm_level_percent(chunk, got));
 
     if (tts_echo_suppress_chunks > 0) {
         tts_echo_suppress_chunks--;
         if (tts_echo_suppress_chunks == 0)
             audio_flush_input();
+        return;
+    }
+
+    /* Online voice: every utterance heard on this PC's microphone goes to
+     * the online speech service; the AI's name in the text marks a command
+     * (kernel/ai_online.c). Not on the sign-in screen: a spoken passphrase
+     * never leaves the PC. */
+    if (ai_online_speech_ready() && ui_shell_is_desktop()) {
+        static int16_t preroll[2][CHUNK_FRAMES];
+        static size_t preroll_len[2];
+        static int speech_chunks = 0;
+        if (ai_online_speaking()) {                 /* do not hear our own voice */
+            capturing = false;
+            segment_frames = 0;
+            speech_chunks = 0;
+            audio_flush_input();
+            return;
+        }
+        bool speech = vad_is_speech(chunk, got);
+        if (!capturing) {
+            if (speech && ++speech_chunks >= 2) {
+                capturing = true;
+                segment_frames = 0;
+                silence_count = 0;
+                for (int i = 0; i < 2; i++) {       /* the start of the first word */
+                    memcpy(segment_buf + segment_frames, preroll[i], preroll_len[i] * sizeof(int16_t));
+                    segment_frames += preroll_len[i];
+                }
+                ui_shell_set_status("LISTENING");
+            } else if (!speech) {
+                speech_chunks = 0;
+            }
+            memcpy(preroll[0], preroll[1], sizeof(preroll[0]));
+            preroll_len[0] = preroll_len[1];
+            memcpy(preroll[1], chunk, got * sizeof(int16_t));
+            preroll_len[1] = got;
+            if (!capturing) return;
+        }
+        size_t copy = got;
+        if (segment_frames + copy > MAX_SEGMENT_FRAMES) copy = MAX_SEGMENT_FRAMES - segment_frames;
+        memcpy(segment_buf + segment_frames, chunk, copy * sizeof(int16_t));
+        segment_frames += copy;
+        silence_count = speech ? 0 : silence_count + 1;
+        if (silence_count >= 8 || segment_frames >= MAX_SEGMENT_FRAMES) {      /* 0.8 s of silence */
+            if (segment_frames > SAMPLE_RATE * 6 / 10)
+                ai_online_hear(segment_buf, segment_frames);
+            capturing = false;
+            segment_frames = 0;
+            silence_count = 0;
+            speech_chunks = 0;
+            ui_shell_set_status("READY");
+        }
         return;
     }
 
@@ -850,10 +914,10 @@ static void ensure_tts_ready(void)
 {
     if (g_tts_ready)
         return;
-    const char *model_path = "/jarvis/models/tts/kokoro-v1.0.onnx";
-    if (vfs_stat(model_path) != 0 &&
-        vfs_stat("/jarvis/models/tts/kokoro-v1_0.pth") == 0) {
-        model_path = "/jarvis/models/tts/kokoro-v1_0.pth";
+    const char *model_path = "/kryzen/models/tts/kokoro-v1.0.onnx";
+    if (vfs_size(model_path) <= 0 &&
+        vfs_size("/kryzen/models/tts/kokoro-v1_0.pth") > 0) {
+        model_path = "/kryzen/models/tts/kokoro-v1_0.pth";
     }
     g_tts.init(model_path);
     g_tts_ready = true;
@@ -861,6 +925,12 @@ static void ensure_tts_ready(void)
 
 static void render_tts_text(const char *text)
 {
+    /* The online voice, when it is on (kernel/ai_online.c plays it). */
+    if (ai_online_speak(text) == 0) {
+        audio_flush_input();
+        terminal_printf("[TTS] Online voice: %s\n", text);
+        return;
+    }
     ensure_tts_ready();
     g_tts_is_playing = true;
     ui_shell_set_status("SPEAKING");

@@ -22,9 +22,14 @@
  * /etc/dpkg/dpkg.cfg.d/excludes (manuals, translations, docs) are skipped,
  * as on Debian's minimal images.
  *
- * Honest limits: package maintainer scripts (preinst/postinst ...) are not
- * run, because the Linux layer cannot start child processes (fork/exec) yet;
- * apt reports which packages had one. Release files are fetched over HTTPS
+ * Maintainer scripts run as on Debian: preinst before unpacking, postinst
+ * (configure) once every package of the transaction is unpacked, prerm and
+ * postrm around removal, each as a Linux process with dpkg's environment
+ * (DPKG_MAINTSCRIPT_*). A package whose postinst fails stays
+ * "half-configured" and `dpkg --configure -a` retries it. apt installs
+ * Debian's Essential tools (sh, coreutils, sed, the real dpkg helpers ...)
+ * the first time a transaction needs them, since every script assumes them.
+ * Release files are fetched over HTTPS
  * from the configured mirror and each .deb is checked against the SHA-256
  * in the index, but the index's GPG signature is not verified.
  * =============================================================================
@@ -252,7 +257,7 @@ static const char *parse_dep(const char *p, const char *end, dep_t *d)
 
 /* ---- installed packages (/var/lib/dpkg/status) ------------------------------------------- */
 #define MAX_INST 4096
-typedef struct { char name[96], ver[64]; char *stanza; size_t len; } inst_t;
+typedef struct { char name[96], ver[64], status[40]; char *stanza; size_t len; } inst_t;
 static inst_t g_inst[MAX_INST];
 static int g_ninst;
 static char *g_status;
@@ -274,7 +279,9 @@ static void status_load(void)
         inst_t *e = &g_inst[g_ninst];
         char status[64];
         field(s, (size_t)(p - s), "Status", status, sizeof(status));
-        if (!field(s, (size_t)(p - s), "Package", e->name, sizeof(e->name)) || !strstr(status, "installed") || strstr(status, "not-installed")) continue;
+        if (!field(s, (size_t)(p - s), "Package", e->name, sizeof(e->name)) || strstr(status, "not-installed") ||
+            !(strstr(status, "installed") || strstr(status, "unpacked") || strstr(status, "half-configured"))) continue;
+        snprintf(e->status, sizeof(e->status), "%s", status);
         field(s, (size_t)(p - s), "Version", e->ver, sizeof(e->ver));
         e->stanza = s;
         e->len = (size_t)(p - s);
@@ -349,6 +356,8 @@ static int glob(const char *pat, const char *s)
 static char *g_excl;
 static size_t g_excl_len;
 
+static int script_mentions(const char *path);
+
 static int excluded(const char *path)
 {
     if (!g_excl) return 0;
@@ -365,6 +374,10 @@ static int excluded(const char *path)
         }
         p = eol ? eol + 1 : p + l;
     }
+    /* A file the package's own setup scripts name is kept even if it is a
+     * manual: update-alternatives fails when its master path is missing
+     * (bash's builtins.7.gz). */
+    if (ex && script_mentions(path)) ex = 0;
     return ex;
 }
 
@@ -580,11 +593,17 @@ typedef struct {
     char md5sums[65536];
     size_t md5_len;
     char scripts[96];               /* names of maintainer scripts present */
-    char script_text[5][8192];
+    char script_text[5][65536];     /* libc6's postinst is over 8 KB; the biggest Debian ones ~40 KB */
     size_t script_len[5];
+    char script_too_big[16];        /* a script that did not fit: the package is refused, not cut */
+    char templates[196608];         /* debconf questions (with their translations); scripts ask them */
+    size_t templates_len;
+    char triggers[4096];
+    size_t triggers_len;
 } ctl_t;
 
 static const char *const g_script_names[5] = { "preinst", "postinst", "prerm", "postrm", "config" };
+
 
 static int ctl_entry(void *ctx, int type, const char *path, const char *link, const uint8_t *data, size_t size)
 {
@@ -595,10 +614,16 @@ static int ctl_entry(void *ctx, int type, const char *path, const char *link, co
     if (!strcmp(n, "control") && size < sizeof(c->control)) { memcpy(c->control, data, size); c->control[size] = 0; c->control_len = size; }
     else if (!strcmp(n, "conffiles") && size < sizeof(c->conffiles)) { memcpy(c->conffiles, data, size); c->conffiles[size] = 0; }
     else if (!strcmp(n, "md5sums") && size < sizeof(c->md5sums)) { memcpy(c->md5sums, data, size); c->md5sums[size] = 0; c->md5_len = size; }
+    else if (!strcmp(n, "templates")) {
+        if (size >= sizeof(c->templates)) { snprintf(c->script_too_big, sizeof(c->script_too_big), "templates"); return 0; }
+        memcpy(c->templates, data, size); c->templates[size] = 0; c->templates_len = size;
+    }
+    else if (!strcmp(n, "triggers") && size < sizeof(c->triggers)) { memcpy(c->triggers, data, size); c->triggers[size] = 0; c->triggers_len = size; }
     else
         for (int i = 0; i < 5; i++)
             if (!strcmp(n, g_script_names[i])) {
-                size_t l = size < sizeof(c->script_text[i]) ? size : sizeof(c->script_text[i]) - 1;
+                if (size >= sizeof(c->script_text[i])) { snprintf(c->script_too_big, sizeof(c->script_too_big), "%s", n); continue; }
+                size_t l = size;
                 memcpy(c->script_text[i], data, l);
                 c->script_text[i][l] = 0;
                 c->script_len[i] = l;
@@ -611,6 +636,19 @@ static int ctl_entry(void *ctx, int type, const char *path, const char *link, co
 }
 
 static ctl_t g_ctl;
+
+static int script_mentions(const char *path)
+{
+    if (!path || !path[0]) return 0;
+    const char *p = path[0] == '.' ? path + 1 : path;          /* ./usr/... in some tars */
+    for (int i = 0; i < 4; i++) {
+        if (!g_ctl.script_len[i]) continue;
+        const char *t = g_ctl.script_text[i], *end = t + g_ctl.script_len[i];
+        size_t l = strlen(p);
+        for (; t + l <= end; t++) if (*t == *p && !memcmp(t, p, l)) return 1;
+    }
+    return 0;
+}
 
 static int read_control(const uint8_t *deb, size_t len, ctl_t *c, char *err, size_t en)
 {
@@ -772,6 +810,191 @@ static void deps_missing(const char *control, size_t len, char *out, size_t on)
 }
 
 /* Installs one .deb held in memory. quiet: apt prints its own lines. */
+/* Packages whose job Kryzen OS itself does in the Linux root: base-files
+ * (/etc/os-release and the folder layout), base-passwd (/etc/passwd and
+ * /etc/group), and the merged /usr (usrmerge, usr-is-merged). They are
+ * registered as installed so apt does not fetch the Debian ones, which
+ * would replace Kryzen's files or try to convert /usr again. */
+static void ensure_provided(void)
+{
+    static const char *const provided[][2] = {
+        { "base-files", "Kryzen's own /etc/os-release, /etc/hostname and Linux folder layout" },
+        { "base-passwd", "Kryzen's own /etc/passwd and /etc/group" },
+        { "usr-is-merged", "the Linux root of Kryzen OS has a merged /usr" },
+        { "usrmerge", "the Linux root of Kryzen OS has a merged /usr" },
+    };
+    status_load();
+    for (size_t i = 0; i < sizeof(provided) / sizeof(provided[0]); i++) {
+        inst_t *have = inst_find(provided[i][0]);
+        if (have && strcmp(have->ver, "99:kryzen")) continue;  /* the real package, or already right */
+        char st[512];
+        int n = snprintf(st, sizeof(st),
+            "Package: %s\nStatus: install ok installed\nPriority: required\nSection: admin\n"
+            "Maintainer: Kryzen OS\nArchitecture: all\nVersion: 99:1.0+kryzen\n"
+            "Description: provided by Kryzen OS\n %s.\n", provided[i][0], provided[i][1]);
+        status_write(provided[i][0], st, (size_t)n);
+        status_load();
+    }
+}
+
+/* ---- maintainer scripts ------------------------------------------------------------------- */
+/* Debian's scripts start with #!/bin/sh. Debian 12 ships /bin/sh as a link
+ * made by dash's own postinst, which itself needs /bin/sh: make it here. */
+static int ensure_sh(void)
+{
+    char jp[256];
+    if (linux_find_command("sh", jp, sizeof(jp))) return 1;
+    if (!linux_find_command("dash", jp, sizeof(jp))) return 0;
+    linux_link_set("/usr/bin/sh", "dash");
+    linux_links_save();
+    return linux_find_command("sh", jp, sizeof(jp));
+}
+
+/* Runs /var/lib/dpkg/info/<pkg>.<script> with up to two arguments, waits up
+ * to 10 minutes. Returns 0 (done, or there is no such script), its exit
+ * status (>0), or -1 if it cannot run (no /bin/sh yet). Its output goes to
+ * the Terminal, as with Debian's dpkg. */
+static int run_maint(const char *pkg, const char *script, const char *a1, const char *a2)
+{
+    char jp[256], lpath[256];
+    info_path(pkg, script, jp, sizeof(jp));
+    if (!vfs_exists(jp)) return 0;
+    if (!ensure_sh()) return -1;
+    snprintf(lpath, sizeof(lpath), "/var/lib/dpkg/info/%s.%s", pkg, script);
+    char *argv[5];
+    int argc = 0;
+    char sh_jp[256];
+    if (!linux_is_script(jp)) {                         /* no #! line: Debian runs it with sh */
+        linux_find_command("sh", sh_jp, sizeof(sh_jp));
+        argv[argc++] = (char *)"sh";
+        argv[argc++] = lpath;
+    } else {
+        argv[argc++] = (char *)script;
+    }
+    if (a1 && *a1) argv[argc++] = (char *)a1;
+    if (a2 && *a2) argv[argc++] = (char *)a2;
+    argv[argc] = NULL;
+    char e_pkg[128], e_name[64];
+    snprintf(e_pkg, sizeof(e_pkg), "DPKG_MAINTSCRIPT_PACKAGE=%s", pkg);
+    snprintf(e_name, sizeof(e_name), "DPKG_MAINTSCRIPT_NAME=%s", script);
+    const char *const env[] = {
+        e_pkg, e_name, "DPKG_MAINTSCRIPT_ARCH=amd64", "DPKG_MAINTSCRIPT_PACKAGE_REFCOUNT=1",
+        "DPKG_ROOT=", "DPKG_ADMINDIR=/var/lib/dpkg", "DPKG_RUNNING_VERSION=1.21.22", "DPKG_FRONTEND_LOCKED=1",
+        "DEBIAN_FRONTEND=noninteractive", "DEBCONF_NONINTERACTIVE_SEEN=true",
+    };
+    uint32_t pid = linux_exec_env(linux_is_script(jp) ? jp : sh_jp, argc, argv, LXR, env, (int)(sizeof(env) / sizeof(env[0])));
+    if (!pid) return -1;
+    uint32_t me = kthread_current_pid();
+    uint64_t deadline = g_kstate.uptime_ticks + 600 * 100;     /* 10 minutes by the clock (100 ticks a second) */
+    while (g_kstate.uptime_ticks < deadline) {
+        int code = 0;
+        int r = proc_wait_child(me, (int32_t)pid, 1, NULL, &code);
+        if (r == 1) return code;
+        if (r < 0) return 0;                            /* gone without a record: treat as done */
+        kthread_sleep(1);
+    }
+    proc_kill(pid);
+    say("dpkg: %s's %s script took more than 10 minutes and was stopped\n", pkg, script);
+    return 124;
+}
+
+/* Rewrites a package's Status line. */
+static void set_status(const char *pkg, const char *status)
+{
+    status_load();
+    inst_t *e = inst_find(pkg);
+    if (!e) return;
+    static char st[17000];
+    size_t o = 0;
+    const char *p = e->stanza, *end = e->stanza + e->len;
+    while (p < end && o < sizeof(st) - 64) {
+        const char *eol = memchr(p, '\n', (size_t)(end - p));
+        if (!eol) eol = end;
+        if (!strncmp(p, "Status:", 7)) o += (size_t)snprintf(st + o, sizeof(st) - o, "Status: %s\n", status);
+        else if (eol > p) { size_t l = (size_t)(eol - p); if (o + l + 1 >= sizeof(st)) break; memcpy(st + o, p, l); o += l; st[o++] = '\n'; }
+        p = eol < end ? eol + 1 : end;
+    }
+    status_write(pkg, st, o);
+}
+
+/* Packages unpacked in this run whose postinst has not run yet, in order. */
+#define PENDING_MAX 512
+static struct { char name[96], oldver[64]; } g_pending[PENDING_MAX];
+static int g_npending;
+
+/* postinst configure for every pending package. Returns how many failed. */
+static int configure_pending(void)
+{
+    int failed = 0, no_shell = 0;
+    for (int i = 0; i < g_npending; i++) {
+        const char *pkg = g_pending[i].name;
+        char sp[256];
+        info_path(pkg, "postinst", sp, sizeof(sp));
+        if (vfs_size(sp) == 8191) {                     /* cut off by Kryzen OS before 2026-11-20 */
+            say("dpkg: %s's setup script was saved incompletely by an older Kryzen OS. Fix it with: apt reinstall %s\n", pkg, pkg);
+            set_status(pkg, "install ok half-configured");
+            failed++;
+            continue;
+        }
+        int r = run_maint(pkg, "postinst", "configure", g_pending[i].oldver);
+        if (r == 0) {
+            set_status(pkg, "install ok installed");
+        } else if (r < 0) {
+            set_status(pkg, "install ok installed");     /* nothing else can be done for it */
+            no_shell++;
+        } else {
+            say("dpkg: error processing package %s (--configure):\n installed %s package post-installation script subprocess returned error exit status %d\n",
+                pkg, pkg, r);
+            set_status(pkg, "install ok half-configured");
+            failed++;
+        }
+    }
+    if (no_shell)
+        say("  note: %d configuration script(s) were not run: /bin/sh is not installed (apt install dash)\n", no_shell);
+    if (failed) {
+        say("Errors were encountered while processing:\n");
+        for (int i = 0; i < g_npending; i++) {
+            inst_t *e = (status_load(), inst_find(g_pending[i].name));
+            if (e && strstr(e->status, "half-configured")) say(" %s\n", g_pending[i].name);
+        }
+        say("Fix the problem shown above, then run: dpkg --configure -a\n");
+    }
+    g_npending = 0;
+    return failed;
+}
+
+/* Packages installed before maintainer scripts could run (Kryzen OS 2026-11
+ * and earlier) never had their postinst run: do it once. */
+#define MAINT_MARK DPKG_DIR "/.kryzen-postinst-done"
+static int configure_legacy(void)
+{
+    if (vfs_exists(MAINT_MARK)) return 0;
+    status_load();
+    static char names[MAX_INST][96];
+    int n = 0;
+    for (int i = 0; i < g_ninst && n < MAX_INST; i++) {
+        char jp[256];
+        info_path(g_inst[i].name, "postinst", jp, sizeof(jp));
+        if (vfs_exists(jp) && strstr(g_inst[i].status, "installed")) snprintf(names[n++], 96, "%s", g_inst[i].name);
+    }
+    if (n) say("Running the setup scripts of %d package(s) installed before Kryzen OS could run them...\n", n);
+    int failed = 0;
+    for (int i = 0; i < n && ensure_sh(); i++) {
+        char sp[256];
+        info_path(names[i], "postinst", sp, sizeof(sp));
+        if (vfs_size(sp) == 8191) {
+            say("  %s: its setup script was saved incompletely by an older Kryzen OS. Fix it with: apt reinstall %s\n", names[i], names[i]);
+            set_status(names[i], "install ok half-configured");
+            failed++;
+            continue;
+        }
+        int r = run_maint(names[i], "postinst", "configure", "");
+        if (r > 0) { say("  %s: setup script failed (exit status %d)\n", names[i], r); set_status(names[i], "install ok half-configured"); failed++; }
+    }
+    if (ensure_sh()) vfs_write_file(MAINT_MARK, "1\n", 2);
+    return failed;
+}
+
 static int dpkg_install_buf(const uint8_t *deb, size_t len, int check_deps, char *pkg_out, size_t pn)
 {
     char err[160];
@@ -782,6 +1005,7 @@ static int dpkg_install_buf(const uint8_t *deb, size_t len, int check_deps, char
     field(g_ctl.control, g_ctl.control_len, "Architecture", arch, sizeof(arch));
     if (pkg_out) snprintf(pkg_out, pn, "%s", pkg);
     if (!pkg[0]) { say("dpkg: error: the package has no name\n"); return -1; }
+    if (g_ctl.script_too_big[0]) { say("dpkg: error: %s's %s script is larger than 64 KB, which dpkg here cannot hold\n", pkg, g_ctl.script_too_big); return -1; }
     if (strcmp(arch, "amd64") && strcmp(arch, "all")) { say("dpkg: error: %s is built for %s, not amd64 (x86-64)\n", pkg, arch); return -1; }
     status_load();
     inst_t *old = inst_find(pkg);
@@ -794,6 +1018,17 @@ static int dpkg_install_buf(const uint8_t *deb, size_t len, int check_deps, char
     }
     if (old) say("Preparing to unpack %s (%s) over (%s) ...\n", pkg, ver, oldver);
     else say("Selecting previously unselected package %s.\n", pkg);
+    if (g_ctl.script_len[0]) {                          /* preinst install | upgrade <old> */
+        char lp0[256];
+        info_path(pkg, "preinst", lp0, sizeof(lp0));
+        vfs_write_file(lp0, g_ctl.script_text[0], g_ctl.script_len[0]);
+        int r = run_maint(pkg, "preinst", old ? "upgrade" : "install", old ? oldver : "");
+        if (r > 0) {
+            say("dpkg: error processing archive %s:\n new %s package pre-installation script subprocess returned error exit status %d\n", pkg, pkg, r);
+            if (!old) vfs_delete(lp0);
+            return -1;
+        }
+    }
     say("Unpacking %s (%s) ...\n", pkg, ver);
 
     member_t m;
@@ -828,6 +1063,8 @@ static int dpkg_install_buf(const uint8_t *deb, size_t len, int check_deps, char
     if (g_ctl.conffiles[0]) { info_path(pkg, "conffiles", lp, sizeof(lp)); vfs_write_file(lp, g_ctl.conffiles, strlen(g_ctl.conffiles)); }
     for (int i = 0; i < 5; i++)
         if (g_ctl.script_len[i]) { info_path(pkg, g_script_names[i], lp, sizeof(lp)); vfs_write_file(lp, g_ctl.script_text[i], g_ctl.script_len[i]); }
+    if (g_ctl.templates_len) { info_path(pkg, "templates", lp, sizeof(lp)); vfs_write_file(lp, g_ctl.templates, g_ctl.templates_len); }
+    if (g_ctl.triggers_len) { info_path(pkg, "triggers", lp, sizeof(lp)); vfs_write_file(lp, g_ctl.triggers, g_ctl.triggers_len); }
 
     /* registration: the control stanza with a Status line after Package */
     static char st[17000];
@@ -836,7 +1073,9 @@ static int dpkg_install_buf(const uint8_t *deb, size_t len, int check_deps, char
     while (end > c && (end[-1] == '\n')) end--;
     const char *eol = memchr(c, '\n', (size_t)(end - c));
     if (!eol) eol = end;
-    o += (size_t)snprintf(st + o, sizeof(st) - o, "%.*s\nStatus: install ok installed\n", (int)(eol - c), c);
+    int has_postinst = g_ctl.script_len[1] != 0;
+    o += (size_t)snprintf(st + o, sizeof(st) - o, "%.*s\nStatus: install ok %s\n", (int)(eol - c), c,
+                          has_postinst ? "unpacked" : "installed");
     if (eol < end) {
         size_t rest = (size_t)(end - eol - 1);
         if (o + rest + 2 < sizeof(st)) { memcpy(st + o, eol + 1, rest); o += rest; st[o++] = '\n'; }
@@ -844,8 +1083,11 @@ static int dpkg_install_buf(const uint8_t *deb, size_t len, int check_deps, char
     status_write(pkg, st, o);
     say("Setting up %s (%s) ...\n", pkg, ver);
     if (u.skipped) say("  (%d file(s) not unpacked: manuals/translations/docs, see /etc/dpkg/dpkg.cfg.d/excludes)\n", u.skipped);
-    if (g_ctl.scripts[0] && strstr(g_ctl.scripts, "postinst"))
-        say("  note: %s's configuration script (postinst) was saved but not run: the Linux layer cannot start shell scripts yet\n", pkg);
+    if (has_postinst && g_npending < PENDING_MAX) {        /* configured once everything is unpacked */
+        snprintf(g_pending[g_npending].name, sizeof(g_pending[0].name), "%s", pkg);
+        snprintf(g_pending[g_npending].oldver, sizeof(g_pending[0].oldver), "%s", oldver);
+        g_npending++;
+    }
     g_storage_generation++;
     return 0;
 }
@@ -879,13 +1121,22 @@ static int dpkg_remove(const char *pkg, int purge, int force)
     char ver[64];
     snprintf(ver, sizeof(ver), "%s", e->ver);
     say("Removing %s (%s) ...\n", pkg, ver);
+    {
+        int r = run_maint(pkg, "prerm", "remove", "");
+        if (r > 0 && !force) {
+            say("dpkg: error processing package %s (--remove):\n installed %s package pre-removal script subprocess returned error exit status %d\n", pkg, pkg, r);
+            return -1;
+        }
+    }
     char lp[256];
     info_path(pkg, "list", lp, sizeof(lp));
     size_t ll;
     char *list = read_all(lp, &ll);
     if (list) { remove_files(list, NULL); big_free(list, ll + 1); }
     linux_links_save();
-    const char *exts[] = { "list", "md5sums", "conffiles", "preinst", "postinst", "prerm", "postrm", "config" };
+    if (run_maint(pkg, "postrm", "remove", "") > 0) say("dpkg: warning: %s's post-removal script failed\n", pkg);
+    if (purge && run_maint(pkg, "postrm", "purge", "") > 0) say("dpkg: warning: %s's purge script failed\n", pkg);
+    const char *exts[] = { "list", "md5sums", "conffiles", "preinst", "postinst", "prerm", "postrm", "config", "templates", "triggers" };
     for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
         info_path(pkg, exts[i], lp, sizeof(lp));
         if (vfs_exists(lp)) vfs_delete(lp);
@@ -937,14 +1188,35 @@ static int cmd_dpkg(int argc, char **argv, const char *cwd)
             char arch[16], desc[80];
             field(g_inst[i].stanza, g_inst[i].len, "Architecture", arch, sizeof(arch));
             field(g_inst[i].stanza, g_inst[i].len, "Description", desc, sizeof(desc));
-            say("ii  %-30s %-24s %-6s %s\n", g_inst[i].name, g_inst[i].ver, arch, desc);
+            const char *st = g_inst[i].status;
+            say("i%c  %-30s %-24s %-6s %s\n", strstr(st, "half-configured") ? 'F' : strstr(st, "unpacked") ? 'U' : 'i',
+                g_inst[i].name, g_inst[i].ver, arch, desc);
             shown++;
         }
         if (!shown) say(argc > 2 ? "dpkg-query: no packages found matching %s\n" : "(no packages installed: try apt update, then apt install <name>)\n", argc > 2 ? argv[2] : "");
         return 0;
     }
+    if (!strcmp(op, "--configure")) {
+        int all = argc > 2 && (!strcmp(argv[2], "-a") || !strcmp(argv[2], "--pending"));
+        if (argc < 3) { say("dpkg: error: --configure needs -a or package names\n"); return 1; }
+        status_load();
+        g_npending = 0;
+        for (int i = 0; i < g_ninst && g_npending < PENDING_MAX; i++) {
+            int want = all ? !strstr(g_inst[i].status, "ok installed") : 0;
+            for (int a = 2; a < argc && !all; a++) if (!strcmp(argv[a], g_inst[i].name)) want = 1;
+            if (!want) continue;
+            snprintf(g_pending[g_npending].name, sizeof(g_pending[0].name), "%s", g_inst[i].name);
+            g_pending[g_npending].oldver[0] = 0;
+            say("Setting up %s (%s) ...\n", g_inst[i].name, g_inst[i].ver);
+            g_npending++;
+        }
+        int failed = configure_pending();
+        if (all) failed += configure_legacy();
+        return failed ? 1 : 0;
+    }
     if (argc < 3) { say("dpkg: error: %s needs an argument\n", op); return 1; }
     int rc = 0;
+    g_npending = 0;
     for (int a = 2; a < argc; a++) {
         const char *arg = argv[a];
         if (!strncmp(arg, "--", 2)) continue;
@@ -991,18 +1263,21 @@ static int cmd_dpkg(int argc, char **argv, const char *cwd)
             big_free(deb, len + 1);
         } else { say("dpkg: error: unknown option %s\n", op); return 1; }
     }
+    if (g_npending && configure_pending()) rc = 1;      /* dpkg -i: configure what was unpacked */
     return rc;
 }
 
 /* ---- apt: sources and the package index ------------------------------------------------------ */
 typedef struct { char uri[200], suite[48], comp[48]; } src_t;
+#define APT_SOURCES_MAX 64
+#define SOURCES_D    LXR "/etc/apt/sources.list.d"
 
-static int sources(src_t *out, int max)
+/* The "deb URI suite component..." lines of one file, one entry per component. */
+static int sources_parse(const char *path, src_t *out, int n, int max)
 {
     size_t l;
-    char *s = read_all(SOURCES, &l);
-    if (!s) return 0;
-    int n = 0;
+    char *s = read_all(path, &l);
+    if (!s) return n;
     for (char *p = s; *p && n < max;) {
         char *eol = strchr(p, '\n');
         if (eol) *eol = 0;
@@ -1025,10 +1300,38 @@ static int sources(src_t *out, int max)
                 snprintf(out[n].comp, sizeof(out[n].comp), "%s", w[c]);
                 n++;
             }
+        else if (nw == 3 && !strcmp(w[0], "deb"))
+            say("W: %s: \"deb %s %s\" is a flat repository, which this apt cannot read yet; skipped\n", path, w[1], w[2]);
         if (!eol) break;
         p = eol + 1;
     }
     big_free(s, l + 1);
+    return n;
+}
+
+typedef struct { char *paths; size_t used, cap; } dirlist_t;
+static void list_dot_list(void *ctx, const char *name, size_t len, int is_dir)
+{
+    dirlist_t *d = (dirlist_t *)ctx;
+    if (is_dir || len < 6 || strcmp(name + len - 5, ".list") || d->used + len + 2 > d->cap) return;
+    memcpy(d->paths + d->used, name, len);
+    d->used += len;
+    d->paths[d->used++] = 0;
+}
+
+/* /etc/apt/sources.list, then every /etc/apt/sources.list.d/NAME.list (as apt does). */
+static int sources(src_t *out, int max)
+{
+    int n = sources_parse(SOURCES, out, 0, max);
+    static char names[4096];
+    dirlist_t d = { names, 0, sizeof(names) };
+    vfs_dir_entries(SOURCES_D, list_dot_list, &d);
+    for (size_t o = 0; o < d.used && n < max; o += strlen(names + o) + 1) {
+        char path[300];
+        const char *leaf = strrchr(names + o, '/');
+        snprintf(path, sizeof(path), SOURCES_D "/%s", leaf ? leaf + 1 : names + o);
+        n = sources_parse(path, out, n, max);
+    }
     return n;
 }
 
@@ -1042,11 +1345,15 @@ static void list_name(const src_t *s, char *out, size_t n)
 
 /* Downloads a URL into memory, printing progress. 0 = ok. */
 static http_req_t g_req;
-static int fetch(const char *url, int show_progress)
+static char g_fetch_to[300];            /* set: the download goes into this file, not memory */
+/* One download attempt. 1 = failed in a way worth retrying (connection
+ * refused or dropped, server busy), -1 = failed for good, 0 = done. */
+static int fetch_once(const char *url, int show_progress, int last_try)
 {
     memset(&g_req, 0, sizeof(g_req));
     snprintf(g_req.url, sizeof(g_req.url), "%s", url);
-    if (http_start(&g_req) != 0) { say("E: could not start the download of %s\n", url); return -1; }
+    snprintf(g_req.save_path, sizeof(g_req.save_path), "%s", g_fetch_to);
+    if (http_start(&g_req) != 0) { if (last_try) say("E: could not start the download of %s\n", url); return 1; }
     int last = -1;
     while (g_req.state != HTTP_DONE && g_req.state != HTTP_FAILED) {
         kthread_sleep(10);
@@ -1055,9 +1362,83 @@ static int fetch(const char *url, int show_progress)
             if (pct / 20 != last / 20) { say("  %d%% [%u of %u kB]\n", pct, (unsigned)(g_req.len / 1024), (unsigned)(g_req.expected / 1024)); last = pct; }
         }
     }
-    if (g_req.state == HTTP_FAILED) { say("E: Failed to fetch %s  %s\n", url, g_req.err); http_free(&g_req); return -1; }
-    if (g_req.status != 200) { say("E: Failed to fetch %s  %d %s\n", url, g_req.status, g_req.status == 404 ? "Not Found" : "error"); http_free(&g_req); return -1; }
+    if (g_req.state == HTTP_FAILED) {
+        if (last_try) say("E: Failed to fetch %s  %s\n", url, g_req.err);
+        else say("W: %s: %s; trying again\n", url, g_req.err);
+        http_free(&g_req);
+        return 1;
+    }
+    if (g_req.status != 200 && !(g_req.status == 206 && g_req.streamed)) {     /* 206: a resumed download, completed */
+        int busy = g_req.status >= 500 || g_req.status == 429 || g_req.status == 408;
+        if (!busy || last_try) say("E: Failed to fetch %s  %d %s\n", url, g_req.status, g_req.status == 404 ? "Not Found" : "error");
+        else say("W: %s: server answered %d; trying again\n", url, g_req.status);
+        http_free(&g_req);
+        return busy ? 1 : -1;
+    }
     return 0;
+}
+
+/* Networks drop connections now and then (a mirror refuses one, Wi-Fi
+ * blips): try up to 4 times, waiting a little longer each time, before an
+ * install of 100+ packages is given up for one failed file. */
+static int fetch(const char *url, int show_progress);
+
+/* Downloads into a file (any size: it streams to disk and resumes). */
+static int fetch_to(const char *url, const char *path, int show_progress)
+{
+    snprintf(g_fetch_to, sizeof(g_fetch_to), "%s", path);
+    int rc = fetch(url, show_progress);
+    g_fetch_to[0] = 0;
+    http_free(&g_req);
+    return rc;
+}
+
+/* SHA-256 of a file, read in pieces. 0 ok. */
+static int file_sha256_hex(const char *path, char hex[65], uint64_t *size)
+{
+    int fd = vfs_open(path, VFS_FLAG_READ);
+    if (fd < 0) return -1;
+    static uint8_t piece[65536];
+    hash_ctx_t c;
+    hash_init(&c, HASH_SHA256);
+    uint64_t total = 0;
+    int n;
+    while ((n = vfs_read(fd, piece, sizeof(piece))) > 0) { hash_update(&c, piece, (size_t)n); total += (uint64_t)n; }
+    vfs_close(fd);
+    if (n < 0) return -1;
+    uint8_t d[32];
+    hash_final(&c, d);
+    for (int k = 0; k < 32; k++) snprintf(hex + k * 2, 3, "%02x", d[k]);
+    *size = total;
+    return 0;
+}
+
+/* A whole file in one buffer (big_alloc'd, len + 1). */
+static uint8_t *file_load(const char *path, size_t *len)
+{
+    long size = vfs_size(path);
+    if (size < 0) return NULL;
+    uint8_t *b = (uint8_t *)big_alloc((size_t)size + 1);
+    if (!b) return NULL;
+    int fd = vfs_open(path, VFS_FLAG_READ);
+    size_t got = 0;
+    int n = 0;
+    while (fd >= 0 && got < (size_t)size && (n = vfs_read(fd, b + got, (size_t)size - got)) > 0) got += (size_t)n;
+    if (fd >= 0) vfs_close(fd);
+    if (got != (size_t)size) { big_free(b, (size_t)size + 1); return NULL; }
+    b[got] = 0;
+    *len = got;
+    return b;
+}
+
+static int fetch(const char *url, int show_progress)
+{
+    for (int attempt = 0; attempt < 4; attempt++) {
+        int rc = fetch_once(url, show_progress, attempt == 3);
+        if (rc <= 0) return rc;
+        kthread_sleep(100 * (attempt + 1) * (attempt + 1));     /* 1 s, 4 s, 9 s */
+    }
+    return -1;
 }
 
 /* Packages -> one line per package:
@@ -1134,42 +1515,111 @@ static int idx_feed(void *ctx, const uint8_t *p, size_t n)
     return b->fail;
 }
 
+/* gzip in memory -> a new buffer (big_alloc'd, *out_len + 1). */
+static uint8_t *gunzip_buf(const uint8_t *g, size_t len, size_t *out_len, char *err, size_t en)
+{
+    if (len < 18 || g[0] != 0x1F || g[1] != 0x8B || g[2] != 8) { snprintf(err, en, "damaged gzip data"); return NULL; }
+    size_t p = 10;
+    uint8_t fl = g[3];
+    if (fl & 4) p += 2 + (size_t)(g[p] | g[p + 1] << 8);
+    if (fl & 8) { while (p < len && g[p]) p++; p++; }
+    if (fl & 16) { while (p < len && g[p]) p++; p++; }
+    if (fl & 2) p += 2;
+    size_t isize = (size_t)(g[len - 4] | g[len - 3] << 8 | g[len - 2] << 16 | (uint32_t)g[len - 1] << 24);
+    uint8_t *out = (uint8_t *)big_alloc(isize + 1);
+    if (!out) { snprintf(err, en, "out of memory"); return NULL; }
+    size_t got = 0;
+    if (p >= len || inflate_raw(g + p, len - 8 - p, out, isize, &got) || got != isize ||
+        xz_crc32(out, isize, 0) != (uint32_t)(g[len - 8] | g[len - 7] << 8 | g[len - 6] << 16 | (uint32_t)g[len - 5] << 24)) {
+        big_free(out, isize + 1);
+        snprintf(err, en, "damaged gzip data");
+        return NULL;
+    }
+    *out_len = isize;
+    return out;
+}
+
+/* The SHA256 line for `name` (e.g. "main/binary-amd64/Packages.xz") in a
+ * Release file. 1 found. */
+static int release_sha(const char *rel, const char *name, char sha[65], uint64_t *size)
+{
+    char key[200];
+    snprintf(key, sizeof(key), " %s", name);
+    const char *sec = strstr(rel, "\nSHA256:");
+    for (const char *p = sec; p && *p;) {
+        const char *eol = strchr(p + 1, '\n');
+        if (!eol) eol = p + 1 + strlen(p + 1);
+        const char *line = p + 1;
+        if (line[0] != ' ' && line != sec + 1) break;           /* end of the SHA256 section */
+        size_t kl = strlen(key);
+        if ((size_t)(eol - line) > kl && !strncmp(eol - kl, key, kl) && eol - line > 66) {
+            memcpy(sha, line + 1, 64);
+            sha[64] = 0;
+            *size = dec(line + 66);
+            return 1;
+        }
+        if (!*eol) break;
+        p = eol;
+    }
+    return 0;
+}
+
 static int apt_update(void)
 {
-    static src_t src[16];
-    int ns = sources(src, 16);
-    if (!ns) { say("E: no sources in /etc/apt/sources.list (add a line like: deb https://deb.debian.org/debian bookworm main)\n"); return 1; }
+    static src_t src[APT_SOURCES_MAX];
+    int ns = sources(src, APT_SOURCES_MAX);
+    if (!ns) { say("E: no sources in /etc/apt/sources.list (Settings > Update > Software sources, or a line like: deb https://deb.debian.org/debian bookworm main)\n"); return 1; }
     int total = 0, failed = 0;
     uint64_t fetched = 0;
+    /* one Release file per repository and suite, shared by its components */
+    static char *rel_text;
+    static size_t rel_cap;
+    char rel_for[260] = "";
+    int rel_ok = 0, not_auto = 0;
     for (int i = 0; i < ns; i++) {
         char url[400], ln[300];
         list_name(&src[i], ln, sizeof(ln));
         /* InRelease lists the SHA-256 of every index: an unchanged index is
          * not downloaded again, and a changed one is checked against it */
-        char want_sha[65] = "", rel[400], key[160];
+        char want_sha[65] = "", rel[400], which[96] = "", this_rel[260];
         uint64_t want_size = 0;
-        snprintf(rel, sizeof(rel), "%s/dists/%s/InRelease", src[i].uri, src[i].suite);
-        say("Get:%d %s %s InRelease\n", i + 1, src[i].uri, src[i].suite);
-        if (fetch(rel, 0)) { failed++; continue; }
-        fetched += g_req.len;
-        snprintf(key, sizeof(key), " %s/binary-amd64/Packages.xz", src[i].comp);
-        const char *sha = strstr((const char *)g_req.data, "\nSHA256:");
-        for (const char *p = sha; p && *p;) {
-            const char *eol = strchr(p + 1, '\n');
-            if (!eol) break;
-            const char *line = p + 1;
-            if (line[0] != ' ' && line != sha + 1) break;           /* end of the SHA256 section */
-            size_t kl = strlen(key);
-            if ((size_t)(eol - line) > kl && !strncmp(eol - kl, key, kl) && eol - line > 66) {
-                memcpy(want_sha, line + 1, 64);
-                want_sha[64] = 0;
-                want_size = dec(line + 66);
-                break;
+        snprintf(this_rel, sizeof(this_rel), "%s %s", src[i].uri, src[i].suite);
+        if (strcmp(this_rel, rel_for)) {
+            snprintf(rel_for, sizeof(rel_for), "%s", this_rel);
+            rel_ok = 0;
+            snprintf(rel, sizeof(rel), "%s/dists/%s/InRelease", src[i].uri, src[i].suite);
+            say("Get:%d %s %s InRelease\n", i + 1, src[i].uri, src[i].suite);
+            int r = fetch(rel, 0);
+            if (r) {                                    /* some repositories have only Release */
+                snprintf(rel, sizeof(rel), "%s/dists/%s/Release", src[i].uri, src[i].suite);
+                r = fetch(rel, 0);
             }
-            p = eol;
+            if (!r) {
+                fetched += g_req.len;
+                if (g_req.len + 1 > rel_cap) {
+                    if (rel_text) big_free(rel_text, rel_cap);
+                    rel_cap = g_req.len + 1;
+                    rel_text = (char *)big_alloc(rel_cap);
+                }
+                if (rel_text) {
+                    memcpy(rel_text, g_req.data, g_req.len);
+                    rel_text[g_req.len] = 0;
+                    rel_ok = 1;
+                    /* backports: used only for what the other repositories do not have, as apt does */
+                    not_auto = strstr(rel_text, "\nNotAutomatic: yes") != NULL;
+                }
+                http_free(&g_req);
+            }
         }
-        http_free(&g_req);
-        if (!want_sha[0]) { say("E: %s/dists/%s has no %s/binary-amd64/Packages.xz (check /etc/apt/sources.list)\n", src[i].uri, src[i].suite, src[i].comp); failed++; continue; }
+        if (!rel_ok) { failed++; continue; }
+        /* the index: Packages.xz, else Packages.gz, else plain Packages */
+        static const char *const kinds[] = { "Packages.xz", "Packages.gz", "Packages" };
+        int kind = -1;
+        for (int k = 0; k < 3 && kind < 0; k++) {
+            snprintf(which, sizeof(which), "%s/binary-amd64/%s", src[i].comp, kinds[k]);
+            if (release_sha(rel_text, which, want_sha, &want_size)) kind = k;
+        }
+        if (kind < 0) { say("E: %s/dists/%s has no %s/binary-amd64 package list (check the software sources)\n", src[i].uri, src[i].suite, src[i].comp); failed++; continue; }
         {   /* the saved index records the hash it was built from */
             char head[512];
             int hn = vfs_read_file(ln, head, sizeof(head));
@@ -1185,7 +1635,7 @@ static int apt_update(void)
                 }
             }
         }
-        snprintf(url, sizeof(url), "%s/dists/%s/%s/binary-amd64/Packages.xz", src[i].uri, src[i].suite, src[i].comp);
+        snprintf(url, sizeof(url), "%s/dists/%s/%s", src[i].uri, src[i].suite, which);
         char sz[24];
         human(want_size, sz, sizeof(sz));
         say("Get:%d %s %s/%s amd64 Packages [%s]\n", i + 1, src[i].uri, src[i].suite, src[i].comp, sz);
@@ -1209,10 +1659,19 @@ static int apt_update(void)
         b.cap = 4u << 20;
         b.out = (char *)big_alloc(b.cap);
         if (!b.out) { say("E: out of memory\n"); http_free(&g_req); return 1; }
-        /* header: #source uri suite comp sha256 count (count filled in below) */
-        b.len = (size_t)snprintf(b.out, b.cap, "#source\t%s\t%s\t%s\t%s\t%10u\n", src[i].uri, src[i].suite, src[i].comp, want_sha, 0u);
-        char err[128];
-        int rc = xz_decode(g_req.data, g_req.len, idx_feed, &b, xz_alloc, xz_release, err, sizeof(err));
+        /* header: #source uri suite comp flags sha256 count (count filled in below);
+         * flags "na" = NotAutomatic (backports) */
+        b.len = (size_t)snprintf(b.out, b.cap, "#source\t%s\t%s\t%s\t%s\t%s\t%10u\n", src[i].uri, src[i].suite, src[i].comp,
+                                 not_auto ? "na" : "-", want_sha, 0u);
+        char err[128] = "";
+        int rc;
+        if (kind == 0) rc = xz_decode(g_req.data, g_req.len, idx_feed, &b, xz_alloc, xz_release, err, sizeof(err));
+        else if (kind == 1) {
+            size_t pl = 0;
+            uint8_t *plain = gunzip_buf(g_req.data, g_req.len, &pl, err, sizeof(err));
+            rc = plain ? idx_feed(&b, plain, pl) : -1;
+            if (plain) big_free(plain, pl + 1);
+        } else rc = idx_feed(&b, g_req.data, g_req.len);
         http_free(&g_req);
         if (!rc) { b.ll = 0; idx_emit(&b); }
         if (rc || b.fail) { say("E: the package list from %s is damaged: %s\n", src[i].uri, b.fail ? "out of memory" : err); big_free(b.out, b.cap); failed++; continue; }
@@ -1225,6 +1684,24 @@ static int apt_update(void)
         if (vfs_write_file(ln, b.out, b.len) != 0) { say("E: could not save the package list (disk full?)\n"); big_free(b.out, b.cap); failed++; continue; }
         big_free(b.out, b.cap);
         total += b.count;
+    }
+    /* lists of repositories that were removed from the sources go too, as with apt */
+    {
+        static char listing[16384];
+        vfs_list(APT_LISTS, listing, sizeof(listing));
+        for (char *p = listing; *p;) {
+            char *eol = strchr(p, '\n');
+            if (!eol) eol = p + strlen(p);
+            char *full = strchr(p, '/');
+            if (full && full < eol && eol - full > 4 && !strncmp(eol - 4, ".idx", 4)) {
+                char fp[300], ln[300];
+                snprintf(fp, sizeof(fp), "%.*s", (int)(eol - full), full);
+                int keep = 0;
+                for (int i = 0; i < ns && !keep; i++) { list_name(&src[i], ln, sizeof(ln)); keep = !strcmp(ln, fp); }
+                if (!keep) vfs_delete(fp);
+            }
+            p = *eol ? eol + 1 : eol;
+        }
     }
     char h[32];
     human(fetched, h, sizeof(h));
@@ -1239,8 +1716,16 @@ static size_t g_idx_len;
 static uint32_t *g_idx_hash;          /* offset + 1 */
 #define IDX_HASH 262144
 typedef struct { const char *f[F_COUNT]; size_t l[F_COUNT]; char uri[200]; } rec_t;
-static struct { size_t off; char uri[200]; } g_src[16];
+static struct { size_t off; char uri[200]; int low; } g_src[APT_SOURCES_MAX];
 static int g_nsrc;
+
+/* 1 if the record at `off` comes from a NotAutomatic (backports) source. */
+static int src_low(size_t off)
+{
+    int low = 0;
+    for (int i = 0; i < g_nsrc; i++) if (g_src[i].off <= off) low = g_src[i].low;
+    return low;
+}
 
 static uint32_t name_hash(const char *s, size_t n)
 {
@@ -1292,10 +1777,14 @@ static int idx_load(void)
         const char *line = g_idx + o;
         const char *tab = strchr(line, '\t'), *eol = strchr(line, '\n');
         if (!eol) break;
-        if (!strncmp(line, "#source\t", 8) && g_nsrc < 16) {
+        if (!strncmp(line, "#source\t", 8) && g_nsrc < APT_SOURCES_MAX) {
             const char *u = line + 8, *t = strchr(u, '\t');
             g_src[g_nsrc].off = o;
             snprintf(g_src[g_nsrc].uri, sizeof(g_src[0].uri), "%.*s", (int)((t && t < eol ? t : eol) - u), u);
+            /* uri suite comp FLAGS sha count: "na" = NotAutomatic (older lists have no flags field) */
+            const char *f = t;
+            for (int k = 0; k < 2 && f && f < eol; k++) f = strchr(f + 1, '\t');
+            g_src[g_nsrc].low = f && f < eol && !strncmp(f + 1, "na\t", 3);
             g_nsrc++;
         }
         if (line[0] != '#' && tab && tab < eol) {
@@ -1309,7 +1798,10 @@ static int idx_load(void)
                     char a[64], b[64];
                     snprintf(a, sizeof(a), "%.*s", (int)(strchr(ov, '\t') - ov), ov);
                     snprintf(b, sizeof(b), "%.*s", (int)(strchr(nv, '\t') - nv), nv);
-                    if (dpkg_vercmp(b, a) > 0) g_idx_hash[k] = (uint32_t)o + 1;
+                    /* a backports version only when no normal repository has the package */
+                    int old_low = src_low(g_idx_hash[k] - 1), new_low = g_nsrc ? g_src[g_nsrc - 1].low : 0;
+                    if (old_low != new_low) { if (old_low) g_idx_hash[k] = (uint32_t)o + 1; }
+                    else if (dpkg_vercmp(b, a) > 0) g_idx_hash[k] = (uint32_t)o + 1;
                     break;
                 }
             }
@@ -1373,6 +1865,7 @@ static plan_t g_plan[PLAN_MAX];
 static int g_nplan;
 static char g_visiting[PLAN_MAX][96];
 static int g_nvisit;
+static int g_reinstall;                     /* apt reinstall / install --reinstall: fetch the named ones again */
 
 static int planned(const char *name)
 {
@@ -1414,8 +1907,8 @@ static int resolve(const char *name, const dep_t *want, int requested, int upgra
     }
     char ver[64];
     fcopy(&r, F_VER, ver, sizeof(ver));
-    if (in && requested && !upgrade && !dpkg_vercmp(in->ver, ver)) return 0;          /* already newest */
-    if (in && dpkg_vercmp(in->ver, ver) >= 0 && (!want || ver_ok(in->ver, want->op, want->ver))) return 0;
+    if (in && requested && !upgrade && !g_reinstall && !dpkg_vercmp(in->ver, ver)) return 0;          /* already newest */
+    if (in && !(g_reinstall && requested) && dpkg_vercmp(in->ver, ver) >= 0 && (!want || ver_ok(in->ver, want->op, want->ver))) return 0;
     if (want && !ver_ok(ver, want->op, want->ver)) {
         snprintf(why, wn, "%s %s is available, but %s %s is needed", name, ver, want->op, want->ver);
         return -1;
@@ -1479,11 +1972,29 @@ static int apt_install(int nnames, char **names, int assume_yes, int upgrade_all
 {
     if (idx_load()) { say("E: no package lists yet. Run: apt update\n"); return 1; }
     say("Reading package lists... Done\nBuilding dependency tree... Done\n");
+    ensure_provided();
     status_load();
     g_nplan = 0;
     g_nvisit = 0;
     char why[256];
     int bad = 0;
+    /* Debian's Essential tools: every package's setup scripts assume them
+     * (sh, coreutils, sed, grep, update-alternatives and dpkg-maintscript-
+     * helper from the real dpkg, perl-base for debconf ...). Installed the
+     * first time a transaction finds them missing. base-files and
+     * base-passwd are left out: they would replace Kryzen's /etc files. */
+    {
+        static const char *const essential[] = {
+            "dash", "bash", "coreutils", "sed", "grep", "debianutils", "dpkg", "perl-base", "libc-bin",
+            "findutils", "diffutils", "gzip", "tar", "init-system-helpers", "hostname",
+        };
+        int added = 0;
+        for (size_t i = 0; i < sizeof(essential) / sizeof(essential[0]); i++) {
+            if (inst_find(essential[i]) || planned(essential[i])) continue;
+            if (!resolve(essential[i], NULL, 0, 0, 0, why, sizeof(why))) added++;
+        }
+        if (added) say("Also installing Debian's base tools, which package setup scripts need (once).\n");
+    }
     if (upgrade_all) {
         for (int i = 0; i < g_ninst; i++) {
             rec_t r;
@@ -1540,10 +2051,13 @@ static int apt_install(int nnames, char **names, int assume_yes, int upgrade_all
         upgrades, g_nplan - upgrades, a, b);
     if ((extra || upgrade_all) && !ask_yes(assume_yes)) return 1;
 
-    /* download everything first, like apt */
-    static uint8_t *debs[PLAN_MAX];
-    static size_t deb_len[PLAN_MAX];
+    /* download everything first, like apt: into /var/cache/apt/archives,
+     * checked against the index, so no package is ever held in memory
+     * until it is unpacked (one at a time) */
+    static char debs[PLAN_MAX][160];
     int rc = 0;
+    vfs_mkdir(LXR "/var/cache/apt");
+    vfs_mkdir(LXR "/var/cache/apt/archives");
     for (int i = 0; i < g_nplan; i++) {
         rec_t *r = &g_plan[i].r;
         char file[300], url[600], ver[64], s[24];
@@ -1551,39 +2065,44 @@ static int apt_install(int nnames, char **names, int assume_yes, int upgrade_all
         fcopy(r, F_VER, ver, sizeof(ver));
         fcopy(r, F_SIZE, s, sizeof(s));
         snprintf(url, sizeof(url), "%s/pool/%s", r->uri, file);
-        human((uint64_t)dec(s), a, sizeof(a));
-        say("Get:%d %s %s amd64 %s [%s]\n", i + 1, r->uri, g_plan[i].name, ver, a);
-        if (fetch(url, 1)) { rc = 1; break; }
+        const char *leaf = strrchr(file, '/');
+        snprintf(debs[i], sizeof(debs[i]), LXR "/var/cache/apt/archives/%s", leaf ? leaf + 1 : file);
         /* integrity: size and SHA-256 from the index */
         char sha[80], hex[65];
+        uint64_t got = 0;
         fcopy(r, F_SHA, sha, sizeof(sha));
-        uint8_t d[32];
-        hash_once(HASH_SHA256, g_req.data, g_req.len, d);
-        for (int k = 0; k < 32; k++) snprintf(hex + k * 2, 3, "%02x", d[k]);
-        if ((uint64_t)g_req.len != dec(s) || (sha[0] && strcmp(sha, hex))) {
+        human((uint64_t)dec(s), a, sizeof(a));
+        if (vfs_exists(debs[i]) && file_sha256_hex(debs[i], hex, &got) == 0 && got == dec(s) && (!sha[0] || !strcmp(sha, hex))) {
+            say("Hit:%d %s %s amd64 %s [%s, already downloaded]\n", i + 1, r->uri, g_plan[i].name, ver, a);
+            continue;
+        }
+        say("Get:%d %s %s amd64 %s [%s]\n", i + 1, r->uri, g_plan[i].name, ver, a);
+        if (fetch_to(url, debs[i], 1)) { rc = 1; break; }
+        if (file_sha256_hex(debs[i], hex, &got) != 0 || got != dec(s) || (sha[0] && strcmp(sha, hex))) {
             say("E: Failed to fetch %s  Hash Sum mismatch\n   Expected SHA256 %s, got %s\n", url, sha, hex);
-            http_free(&g_req);
+            vfs_delete(debs[i]);
             rc = 1;
             break;
         }
-        debs[i] = (uint8_t *)big_alloc(g_req.len + 1);
-        if (!debs[i]) { say("E: out of memory\n"); http_free(&g_req); rc = 1; break; }
-        memcpy(debs[i], g_req.data, g_req.len);
-        deb_len[i] = g_req.len;
-        http_free(&g_req);
     }
     if (!rc) {
         human(dl, a, sizeof(a));
         say("Fetched %s\n", a);
-        int scripts = 0;
+        g_npending = 0;
         for (int i = 0; i < g_nplan && !rc; i++) {
             char got[96];
-            if (dpkg_install_buf(debs[i], deb_len[i], 0, got, sizeof(got))) rc = 1;
-            if (g_ctl.scripts[0] && strstr(g_ctl.scripts, "postinst")) scripts++;
+            size_t len = 0;
+            uint8_t *deb = file_load(debs[i], &len);
+            if (!deb) { say("E: could not read %s\n", debs[i]); rc = 1; break; }
+            if (dpkg_install_buf(deb, len, 0, got, sizeof(got))) rc = 1;
+            big_free(deb, len + 1);
+            if (!rc && !apt_keep_debs()) vfs_delete(debs[i]);   /* installed: apt does not keep it (unless asked to) */
         }
-        (void)scripts;
+        /* everything unpacked: now each package's postinst, dependencies first */
+        if (g_npending && configure_pending()) rc = 1;
+        if (!rc && configure_legacy()) rc = 1;
     }
-    for (int i = 0; i < g_nplan; i++) if (debs[i]) { big_free(debs[i], deb_len[i] + 1); debs[i] = NULL; }
+    for (int i = 0; i < g_nplan; i++) debs[i][0] = 0;
     return rc;
 }
 
@@ -1646,6 +2165,7 @@ static int cmd_apt(int argc, char **argv)
     int nn = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-y") || !strcmp(argv[i], "--yes") || !strcmp(argv[i], "--assume-yes")) yes = 1;
+        else if (!strcmp(argv[i], "--reinstall")) g_reinstall = 1;
         else if (!strcmp(argv[i], "--installed")) installed = 1;
         else if (!strcmp(argv[i], "--upgradable")) upgradable = 1;
         else if (argv[i][0] == '-') continue;
@@ -1664,7 +2184,10 @@ static int cmd_apt(int argc, char **argv)
     if (!strcmp(op, "update")) return apt_update();
     if (!strcmp(op, "install") || !strcmp(op, "reinstall")) {
         if (!nn) { say("E: give at least one package name, e.g. apt install hello\n"); return 1; }
-        return apt_install(nn, names, yes, 0);
+        if (!strcmp(op, "reinstall")) g_reinstall = 1;
+        int r = apt_install(nn, names, yes, 0);
+        g_reinstall = 0;
+        return r;
     }
     if (!strcmp(op, "upgrade") || !strcmp(op, "full-upgrade") || !strcmp(op, "dist-upgrade")) return apt_install(0, names, yes, 1);
     if (!strcmp(op, "remove") || !strcmp(op, "purge") || !strcmp(op, "autoremove")) {
@@ -1776,6 +2299,7 @@ static void dpkg_worker(void)
 {
     const char *cmd = g_argv[0];
     int rc;
+    ensure_provided();                                  /* also for the real dpkg tools scripts call */
     if (!strcmp(cmd, "dpkg") || !strcmp(cmd, "dpkg-query") || !strcmp(cmd, "dpkg-deb")) {
         if (!strcmp(cmd, "dpkg-deb") && g_argc > 1 && !strcmp(g_argv[1], "-x")) { say("dpkg-deb -x is not supported; use dpkg -i\n"); rc = 1; }
         else rc = cmd_dpkg(g_argc, g_argv, g_cwd);
@@ -1811,4 +2335,210 @@ uint32_t dpkg_start(int argc, char **argv, const char *cwd)
     g_worker = proc_spawn(!strcmp(g_argv[0], "apt") ? "apt" : "dpkg", dpkg_worker, PRIO_USER, 0);
     if (irq & 0x200) __asm__ volatile ("sti");
     return g_worker;
+}
+
+/* ---- Software sources and options (Settings > Update) ----------------------------------------
+ * The same files apt and dpkg read, so a change made here and one made by
+ * editing the files in the Terminal are the same thing:
+ *   /etc/apt/sources.list                     Debian's own repositories
+ *   /etc/apt/sources.list.d/kryzen-added.list repositories the user added
+ *   /etc/apt/apt.conf.d/01kryzen-keep         APT::Keep-Downloaded-Packages
+ *   /etc/dpkg/dpkg.cfg.d/excludes             leave out manuals and docs */
+#define DEB_MIRROR   "https://deb.debian.org/debian"
+#define DEB_SECURITY "https://deb.debian.org/debian-security"
+#define DEB_CODENAME "bookworm"
+#define ADDED_LIST   SOURCES_D "/kryzen-added.list"
+#define KEEP_DEBS    LXR "/etc/apt/apt.conf.d/01kryzen-keep"
+
+/* Which Debian areas and suites sources.list turns on (APT_SRC_*). */
+int apt_sources_get(void)
+{
+    size_t l;
+    char *s = read_all(SOURCES, &l);
+    if (!s) return 0;
+    int flags = 0;
+    for (char *p = s; *p;) {
+        char *eol = strchr(p, '\n');
+        if (eol) *eol = 0;
+        char *w[16];
+        int nw = 0;
+        for (char *q = p; *q && nw < 16;) {
+            while (*q == ' ' || *q == '\t') q++;
+            if (!*q || *q == '#') break;
+            w[nw++] = q;
+            if (*q == '[') { while (*q && *q != ']') q++; if (*q) q++; nw--; }
+            else while (*q && *q != ' ' && *q != '\t') q++;
+            if (*q) *q++ = 0;
+        }
+        if (nw >= 4 && !strcmp(w[0], "deb") && strstr(w[1], "deb.debian.org")) {
+            const char *suite = w[2];
+            if (!strcmp(suite, DEB_CODENAME)) flags |= APT_SRC_MAIN;
+            else if (!strcmp(suite, DEB_CODENAME "-updates")) flags |= APT_SRC_UPDATES;
+            else if (!strcmp(suite, DEB_CODENAME "-security")) flags |= APT_SRC_SECURITY;
+            else if (!strcmp(suite, DEB_CODENAME "-backports")) flags |= APT_SRC_BACKPORTS;
+            for (int c = 3; c < nw; c++) {
+                if (!strcmp(w[c], "contrib")) flags |= APT_SRC_CONTRIB;
+                else if (!strcmp(w[c], "non-free")) flags |= APT_SRC_NONFREE;
+                else if (!strcmp(w[c], "non-free-firmware")) flags |= APT_SRC_FIRMWARE;
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    big_free(s, l + 1);
+    return flags;
+}
+
+/* Rewrites sources.list for these flags; lines for other repositories in it are kept. */
+int apt_sources_set(int flags)
+{
+    static char out[8192];
+    size_t o = (size_t)snprintf(out, sizeof(out),
+        "# Debian " DEB_CODENAME " for the Kryzen OS Linux layer. Settings > Update > Software sources\n"
+        "# changes these lines; other repositories: sources.list.d/*.list.\n");
+    char comps[96];
+    snprintf(comps, sizeof(comps), "main%s%s%s", flags & APT_SRC_CONTRIB ? " contrib" : "",
+             flags & APT_SRC_NONFREE ? " non-free" : "", flags & APT_SRC_FIRMWARE ? " non-free-firmware" : "");
+    o += (size_t)snprintf(out + o, sizeof(out) - o, "deb " DEB_MIRROR " " DEB_CODENAME " %s\n", comps);
+    if (flags & APT_SRC_UPDATES)   o += (size_t)snprintf(out + o, sizeof(out) - o, "deb " DEB_MIRROR " " DEB_CODENAME "-updates %s\n", comps);
+    if (flags & APT_SRC_SECURITY)  o += (size_t)snprintf(out + o, sizeof(out) - o, "deb " DEB_SECURITY " " DEB_CODENAME "-security %s\n", comps);
+    if (flags & APT_SRC_BACKPORTS) o += (size_t)snprintf(out + o, sizeof(out) - o, "deb " DEB_MIRROR " " DEB_CODENAME "-backports %s\n", comps);
+    /* keep anything else the file had (another mirror, a vendor's repository) */
+    size_t l;
+    char *s = read_all(SOURCES, &l);
+    for (char *p = s; p && *p;) {
+        char *eol = strchr(p, '\n');
+        size_t ll = eol ? (size_t)(eol - p) : strlen(p);
+        char line[400];
+        snprintf(line, sizeof(line), "%.*s", (int)(ll < sizeof(line) - 1 ? ll : sizeof(line) - 1), p);
+        const char *q = line;
+        while (*q == ' ' || *q == '\t') q++;
+        int ours = *q == '#' || !*q || strstr(q, "deb.debian.org") != NULL;      /* comments and Debian's lines are rewritten above */
+        if (!ours && o + ll + 2 < sizeof(out)) { memcpy(out + o, p, ll); o += ll; out[o++] = '\n'; }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    if (s) big_free(s, l + 1);
+    return vfs_write_file(SOURCES, out, o);
+}
+
+/* The "deb ..." lines of the files in sources.list.d, with the file each is in. */
+int apt_extra_list(char lines[][200], char files[][64], int max)
+{
+    static char names[4096];
+    dirlist_t d = { names, 0, sizeof(names) };
+    vfs_dir_entries(SOURCES_D, list_dot_list, &d);
+    int n = 0;
+    for (size_t o = 0; o < d.used && n < max; o += strlen(names + o) + 1) {
+        char path[300];
+        snprintf(path, sizeof(path), SOURCES_D "/%s", names + o);
+        size_t l;
+        char *s = read_all(path, &l);
+        for (char *p = s; p && *p && n < max;) {
+            char *eol = strchr(p, '\n');
+            if (eol) *eol = 0;
+            const char *q = p;
+            while (*q == ' ' || *q == '\t') q++;
+            if (!strncmp(q, "deb ", 4)) { snprintf(lines[n], 200, "%s", q); snprintf(files[n], 64, "%s", names + o); n++; }
+            if (!eol) break;
+            p = eol + 1;
+        }
+        if (s) big_free(s, l + 1);
+    }
+    return n;
+}
+
+/* Adds a repository line ("deb https://... suite component"). 0 ok. */
+int apt_extra_add(const char *line, char *err, size_t en)
+{
+    while (*line == ' ') line++;
+    char w[4][200];
+    int nw = 0;
+    const char *q = line;
+    while (*q && nw < 4) {
+        while (*q == ' ') q++;
+        if (!*q) break;
+        if (*q == '[') { while (*q && *q != ']') q++; if (*q) q++; continue; }
+        size_t k = 0;
+        while (*q && *q != ' ' && k < 199) w[nw][k++] = *q++;
+        w[nw++][k] = 0;
+    }
+    if (nw < 3 || strcmp(w[0], "deb")) { snprintf(err, en, "A repository line looks like: deb https://example.com/debian stable main"); return -1; }
+    if (strncmp(w[1], "https://", 8) && strncmp(w[1], "http://", 7)) { snprintf(err, en, "The address must start with https:// (or http://)"); return -1; }
+    if (nw < 4) { snprintf(err, en, "Name a component too (usually main): flat repositories are not supported yet"); return -1; }
+    size_t l = 0;
+    char *s = read_all(ADDED_LIST, &l);
+    if (s && strstr(s, line)) { big_free(s, l + 1); snprintf(err, en, "That repository is already in the list"); return -1; }
+    static char out[16384];
+    size_t o = 0;
+    if (s) { o = l < sizeof(out) - 300 ? l : sizeof(out) - 300; memcpy(out, s, o); big_free(s, l + 1); }
+    else o = (size_t)snprintf(out, sizeof(out), "# Repositories added in Settings > Update > Software sources\n");
+    if (o && out[o - 1] != '\n') out[o++] = '\n';
+    o += (size_t)snprintf(out + o, sizeof(out) - o, "%s\n", line);
+    vfs_mkdir(SOURCES_D);
+    return vfs_write_file(ADDED_LIST, out, o) == 0 ? 0 : (snprintf(err, en, "could not save the list"), -1);
+}
+
+/* Removes a line from its sources.list.d file. */
+int apt_extra_remove(const char *file, const char *line)
+{
+    char path[300];
+    snprintf(path, sizeof(path), SOURCES_D "/%s", file);
+    size_t l;
+    char *s = read_all(path, &l);
+    if (!s) return -1;
+    static char out[16384];
+    size_t o = 0;
+    int removed = 0;
+    for (char *p = s; *p;) {
+        char *eol = strchr(p, '\n');
+        size_t ll = eol ? (size_t)(eol - p) : strlen(p);
+        const char *q = p;
+        while (*q == ' ' || *q == '\t') q++;
+        if (!removed && !strncmp(q, line, strlen(line)) && (size_t)(q - p) + strlen(line) == ll) removed = 1;
+        else if (o + ll + 2 < sizeof(out)) { memcpy(out + o, p, ll); o += ll; out[o++] = '\n'; }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    big_free(s, l + 1);
+    if (!removed) return -1;
+    return vfs_write_file(path, out, o);
+}
+
+/* Keep downloaded .deb files in /var/cache/apt/archives after installing. */
+int apt_keep_debs(void)
+{
+    char b[128];
+    return vfs_read_file(KEEP_DEBS, b, sizeof(b)) > 0 && strstr(b, "\"true\"") != NULL;
+}
+
+void apt_set_keep_debs(int on)
+{
+    vfs_mkdir(LXR "/etc/apt/apt.conf.d");
+    const char *t = on ? "APT::Keep-Downloaded-Packages \"true\";\n" : "APT::Keep-Downloaded-Packages \"false\";\n";
+    vfs_write_file(KEEP_DEBS, t, strlen(t));
+}
+
+/* Leave manuals, translations and docs out of installed packages. */
+int dpkg_slim(void)
+{
+    size_t l;
+    char *s = read_all(EXCLUDES, &l);
+    if (!s) return 0;
+    int on = 0;
+    for (char *p = s; *p;) { if (!strncmp(p, "path-exclude=", 13)) on = 1; p = strchr(p, '\n'); if (!p) break; p++; }
+    big_free(s, l + 1);
+    return on;
+}
+
+void dpkg_set_slim(int on)
+{
+    static const char *const lines[] = { "path-exclude=/usr/share/man/*", "path-exclude=/usr/share/info/*",
+        "path-exclude=/usr/share/locale/*", "path-exclude=/usr/share/doc/*", "path-include=/usr/share/doc/*/copyright",
+        "path-exclude=/usr/share/lintian/*", "path-exclude=/usr/share/groff/*", "path-exclude=/usr/share/linda/*" };
+    char out[1024];
+    size_t o = (size_t)snprintf(out, sizeof(out), "# files dpkg does not unpack (Settings > Update; %s)\n", on ? "on" : "off: everything is unpacked");
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++)
+        o += (size_t)snprintf(out + o, sizeof(out) - o, "%s%s\n", on ? "" : "#", lines[i]);
+    vfs_write_file(EXCLUDES, out, o);
 }

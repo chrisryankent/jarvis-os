@@ -115,6 +115,19 @@ static void secret_hash(const char *salt, const char *secret, char out_hex[65])
     to_hex(d, 32, out_hex);
 }
 
+/* Compare two hex hashes without letting the time taken reveal how many
+ * leading characters matched. strcmp() stops at the first difference, which
+ * on a shared or scripted sign-in path leaks the hash a character at a
+ * time. Always reads both strings to the end of the shorter one. */
+static int hash_eq(const char *a, const char *b)
+{
+    size_t la = strlen(a), lb = strlen(b);
+    unsigned diff = (unsigned)(la ^ lb);
+    size_t n = la < lb ? la : lb;
+    for (size_t i = 0; i < n; i++) diff |= (unsigned)(unsigned char)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
 static void new_salt(char out_hex[33])
 {
     uint8_t seed[32];
@@ -598,6 +611,7 @@ int user_session_begin(void)
     hkcu_switch(u->uid);
     vfs_set_session(home, u->admin);
     pkg_place_samples();                    /* sample packages in this user's Downloads */
+    ai_memory_reload();                     /* this owner's memory, never the last one's */
     sync_kstate();
     terminal_printf("[AUTH] Session started: %s (uid %d, %s)\n", u->name, u->uid, u->admin ? "administrator" : "standard user");
     return changed;
@@ -611,6 +625,7 @@ void user_session_end(void)
     reg_flush();
     hkcu_save(g_users[g_session].uid);
     g_session = -1;
+    ai_memory_reload();                     /* nothing of theirs stays loaded */
     vfs_set_session(NULL, 1);
 }
 
@@ -858,19 +873,21 @@ static void typed_result(user_t *u, int ok)
 static int secret_matches(const user_t *u, const char *secret)
 {
     char h[65];
+    int ok = 0;
     if (u->pass_hash[0]) {
         secret_hash(u->pass_salt, secret, h);
-        if (!strcmp(h, u->pass_hash)) return 1;
+        ok |= hash_eq(h, u->pass_hash);
     }
     if (u->pin_hash[0] && valid_pin(secret)) {
         secret_hash(u->pin_salt, secret, h);
-        if (!strcmp(h, u->pin_hash)) return 1;
+        ok |= hash_eq(h, u->pin_hash);
     }
     if (u->old_hash[0]) {
         secret_hash(u->old_salt, secret, h);
-        if (!strcmp(h, u->old_hash)) return 1;
+        ok |= hash_eq(h, u->old_hash);
     }
-    return 0;
+    memset(h, 0, sizeof(h));
+    return ok;
 }
 
 /* Typed secret of the selected user: the password, or the PIN if it is
@@ -984,6 +1001,9 @@ int auth_check_voice(const char *transcript)
     int ok = dist * 5 <= len || win * 5 <= len || (fl >= 8 && fdist * 6 <= fl);
     int pct = len ? 100 - (dist < win ? dist : win) * 100 / len : 0;
     terminal_printf("[AUTH] Voice attempt: %d%% match%s\n", pct < 0 ? 0 : pct, ok ? " (accepted)" : "");
+    /* far from the passphrase: someone talking, a TV, not an attempt. Not
+     * answered and not counted, so the room cannot pause voice sign-in. */
+    if (!ok && pct < 55) return -2;
     if (ok) u->voice_misses = 0; else u->voice_misses++;
     return ok;
 }

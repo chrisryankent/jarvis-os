@@ -588,7 +588,35 @@ uint64_t irq_count(int irq_line)
     return (irq_line >= 0 && irq_line < 16) ? g_irq_counts[irq_line] : 0;
 }
 
+static void interrupt_dispatch_inner(uint64_t vector, uint64_t error_code, uint64_t *frame, const void *fpu);
+int linux_interrupt_signal(uint64_t vector, uint64_t error_code, uint64_t cr2, uint64_t *frame, const void *fx);   /* kernel/linux.c */
+
+/*
+ * Every interrupt AND exception preserves the interrupted code's FPU/SSE
+ * state. It used to be saved only for hardware interrupts, after the
+ * exception path had already returned: a page fault (the first touch of a
+ * new heap page, all the time in big programs) ran the memory manager -
+ * compiled C that zeroes frames with SSE - and handed the program back
+ * with its vector registers changed. glibc's memcpy/memset keep data in
+ * those registers, so heap blocks were silently overwritten with zeros
+ * (vim and python3 crashed in malloc). Nothing here may touch SSE before
+ * the fxsave, hence general-regs-only. The buffer lives on the interrupted
+ * process's own stack, so it also survives a process switch made inside
+ * the handler.
+ */
+__attribute__((target("general-regs-only")))
 void interrupt_dispatch(uint64_t vector, uint64_t error_code, uint64_t *frame)
+{
+    /* fxsave needs a 16-byte aligned buffer; the stub does not promise the
+     * C ABI's alignment, so align by hand */
+    uint8_t fpu_raw[512 + 16];
+    uint8_t *fpu_state = (uint8_t *)(((uintptr_t)fpu_raw + 15) & ~(uintptr_t)15);
+    __asm__ volatile ("fxsave (%0)" : : "r"(fpu_state) : "memory");
+    interrupt_dispatch_inner(vector, error_code, frame, fpu_state);
+    __asm__ volatile ("fxrstor (%0)" : : "r"(fpu_state) : "memory");
+}
+
+static void interrupt_dispatch_inner(uint64_t vector, uint64_t error_code, uint64_t *frame, const void *fpu)
 {
     if (vector < 0x20) {
         /*
@@ -613,6 +641,10 @@ void interrupt_dispatch(uint64_t vector, uint64_t error_code, uint64_t *frame)
                 return;
         }
 
+        /* a Linux program with a handler for this signal (SIGSEGV, SIGFPE ...): it runs it */
+        if (!proc_current_is_system() && linux_interrupt_signal(vector, error_code, cr2, frame, fpu))
+            return;
+
         if (!proc_current_is_system()) {
             char reason[96];
             const char *what = exception_name(vector);
@@ -625,6 +657,34 @@ void interrupt_dispatch(uint64_t vector, uint64_t error_code, uint64_t *frame)
                          proc_current_name(), kthread_current_pid(), what,
                          (unsigned long long)cr2);
                 terminal_printf("[FAULT] faulting instruction at 0x%llx\n", (unsigned long long)rip);
+                if (frame) {
+                    /* frame: r15 r14 r13 r12 r11 r10 r9 r8 rdi rsi rbp rdx rcx rbx rax vec err rip cs rfl rsp ss */
+                    terminal_printf("[FAULT] rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx rbp=%llx rsp=%llx\n",
+                        (unsigned long long)frame[14], (unsigned long long)frame[13], (unsigned long long)frame[12],
+                        (unsigned long long)frame[11], (unsigned long long)frame[9], (unsigned long long)frame[8],
+                        (unsigned long long)frame[10], (unsigned long long)frame[20]);
+                    terminal_printf("[FAULT] r8=%llx r9=%llx r12=%llx r13=%llx r14=%llx r15=%llx\n",
+                        (unsigned long long)frame[7], (unsigned long long)frame[6], (unsigned long long)frame[3],
+                        (unsigned long long)frame[2], (unsigned long long)frame[1], (unsigned long long)frame[0]);
+                    /* memory around the registers that hold user pointers */
+                    for (int r = 0; r < 3; r++) {
+                        uint64_t a = (r == 0 ? frame[11] : r == 1 ? frame[9] : frame[7]) & ~7ULL;   /* rdx, rsi, r8 */
+                        if (a < 0x10000 || !vm_user_range_ok(proc_current_space(), a - 32, 96, 0)) continue;
+                        const uint64_t *m = (const uint64_t *)(a - 32);
+                        terminal_printf("[FAULT] mem %s-32:", r == 0 ? "rdx" : r == 1 ? "rsi" : "r8");
+                        for (int i = 0; i < 12; i++) terminal_printf(" %llx", (unsigned long long)m[i]);
+                        terminal_puts("\n");
+                    }
+                    /* return addresses on the user stack, for a backtrace */
+                    uint64_t usp = frame[20];
+                    if (vm_user_range_ok(proc_current_space(), usp, 8 * 48, 0)) {
+                        const uint64_t *st = (const uint64_t *)usp;
+                        terminal_puts("[FAULT] stack:");
+                        for (int i = 0; i < 48; i++)
+                            if ((st[i] >> 40) == 0x7f || (st[i] >> 40) == 0x55) terminal_printf(" %llx", (unsigned long long)st[i]);
+                        terminal_puts("\n");
+                    }
+                }
             } else {
                 snprintf(reason, sizeof(reason), "%s (PID %u) terminated: %s at 0x%llx",
                          proc_current_name(), kthread_current_pid(), what,
@@ -662,25 +722,17 @@ void interrupt_dispatch(uint64_t vector, uint64_t error_code, uint64_t *frame)
         outb(PIC2_CMD, 0x20);
     }
 
-    /*
-     * Preserve the interrupted code's FPU/SSE state. The buffer lives on the
-     * interrupted process's own stack, so it also survives a process switch
-     * made inside the handler.
-     */
-    /* fxsave needs a 16-byte aligned buffer. The interrupt stub does not
-     * guarantee the C ABI's stack alignment, so align by hand rather than
-     * trusting __attribute__((aligned)). */
-    uint8_t fpu_raw[512 + 16];
-    uint8_t *fpu_state = (uint8_t *)(((uintptr_t)fpu_raw + 15) & ~(uintptr_t)15);
-    __asm__ volatile ("fxsave (%0)" : : "r"(fpu_state) : "memory");
-
+    /* (FPU/SSE state: saved by interrupt_dispatch around all of this) */
     if (vector >= 0x20 && vector < 0x30)
         g_irq_counts[vector - 0x20]++;
 
     if (g_irq_handlers[vector])
         g_irq_handlers[vector]();
 
-    __asm__ volatile ("fxrstor (%0)" : : "r"(fpu_state) : "memory");
+    /* back into a Linux program that never makes system calls: a signal
+     * waiting for it runs its handler now */
+    if (vector == g_pic_master_offset && frame && (frame[18] & 3) == 3)
+        linux_interrupt_signal(vector, 0, 0, frame, fpu);
 }
 
 /*
@@ -738,6 +790,101 @@ static const char sc1_to_ascii_shift[128] = {
     '7','8','9','-','4','5','6','+','1','2','3','0','.',   /* 0x47-0x53: keypad */
     0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 };
+
+/*
+ * Keyboard layouts. The two tables above are US QWERTY; every other layout is
+ * a short list of the keys that differ from it, applied on top. Only keys that
+ * produce a plain ASCII character are remapped: accented and dead keys need
+ * the compose handling the input stack does not have yet, so a layout that
+ * normally puts one there keeps the US character instead of producing nothing.
+ */
+typedef struct { uint8_t sc; char plain, shifted; } kbd_override_t;
+
+/* UK: 2 -> ", 3 -> GBP (kept as #), ' -> @, # key, backslash/pipe swap. */
+static const kbd_override_t kbd_uk[] = {
+    { 0x03, '2', '"' }, { 0x04, '3', '#' }, { 0x28, '\'', '@' },
+    { 0x2B, '#', '~' }, { 0x56, '\\', '|' },
+};
+/* German QWERTZ: y/z swapped, punctuation moved, umlauts fall back to US. */
+static const kbd_override_t kbd_de[] = {
+    { 0x15, 'z', 'Z' }, { 0x2C, 'y', 'Y' },
+    { 0x03, '2', '"' }, { 0x07, '6', '&' }, { 0x08, '7', '/' },
+    { 0x09, '8', '(' }, { 0x0A, '9', ')' }, { 0x0B, '0', '=' },
+    { 0x0C, '-', '_' }, { 0x35, '-', '_' }, { 0x34, '.', ':' },
+    { 0x33, ',', ';' }, { 0x2B, '#', '\'' }, { 0x56, '<', '>' },
+};
+/* French AZERTY: a/q and z/w swapped, m moved, digits need shift. */
+static const kbd_override_t kbd_fr[] = {
+    { 0x10, 'a', 'A' }, { 0x1E, 'q', 'Q' },
+    { 0x11, 'z', 'Z' }, { 0x2C, 'w', 'W' },
+    { 0x27, 'm', 'M' }, { 0x32, ',', '?' }, { 0x33, ';', '.' },
+    { 0x34, ':', '/' }, { 0x35, '!', '!' },
+    { 0x02, '&', '1' }, { 0x04, '"', '3' }, { 0x05, '\'', '4' },
+    { 0x06, '(', '5' }, { 0x08, '-', '7' }, { 0x0A, '_', '9' },
+    { 0x0D, '=', '+' }, { 0x56, '<', '>' },
+};
+/* Spanish: n-tilde and accents fall back to US; the rest moves. */
+static const kbd_override_t kbd_es[] = {
+    { 0x03, '2', '"' }, { 0x07, '6', '&' }, { 0x08, '7', '/' },
+    { 0x09, '8', '(' }, { 0x0A, '9', ')' }, { 0x0B, '0', '=' },
+    { 0x0C, '\'', '?' }, { 0x28, '\'', '"' }, { 0x2B, '#', '~' },
+    { 0x33, ',', ';' }, { 0x34, '.', ':' }, { 0x35, '-', '_' },
+    { 0x56, '<', '>' },
+};
+
+typedef struct {
+    const char *id;                 /* stored in settings */
+    const char *name;               /* shown in the installer and Settings */
+    const kbd_override_t *over;
+    int n;
+} kbd_layout_def_t;
+
+static const kbd_layout_def_t kbd_layouts[] = {
+    { "us", "English (US)",     NULL,    0 },
+    { "uk", "English (UK)",     kbd_uk,  (int)(sizeof(kbd_uk) / sizeof(kbd_uk[0])) },
+    { "de", "German (QWERTZ)",  kbd_de,  (int)(sizeof(kbd_de) / sizeof(kbd_de[0])) },
+    { "fr", "French (AZERTY)",  kbd_fr,  (int)(sizeof(kbd_fr) / sizeof(kbd_fr[0])) },
+    { "es", "Spanish",          kbd_es,  (int)(sizeof(kbd_es) / sizeof(kbd_es[0])) },
+};
+#define KBD_LAYOUT_COUNT ((int)(sizeof(kbd_layouts) / sizeof(kbd_layouts[0])))
+
+static int kbd_layout_id = 0;
+
+int  kbd_layout_count(void) { return KBD_LAYOUT_COUNT; }
+int  kbd_layout_get(void)   { return kbd_layout_id; }
+
+const char *kbd_layout_name(int i)
+{
+    return (i >= 0 && i < KBD_LAYOUT_COUNT) ? kbd_layouts[i].name : "";
+}
+
+const char *kbd_layout_id_of(int i)
+{
+    return (i >= 0 && i < KBD_LAYOUT_COUNT) ? kbd_layouts[i].id : "us";
+}
+
+void kbd_layout_set(int i)
+{
+    if (i >= 0 && i < KBD_LAYOUT_COUNT) kbd_layout_id = i;
+}
+
+/* "de" -> its index, so a stored setting can be applied at boot. */
+int kbd_layout_by_id(const char *id)
+{
+    if (!id || !id[0]) return 0;
+    for (int i = 0; i < KBD_LAYOUT_COUNT; i++)
+        if (!strcmp(kbd_layouts[i].id, id)) return i;
+    return 0;
+}
+
+/* The character this scancode makes under the chosen layout. */
+static char kbd_char(uint8_t sc, int shifted)
+{
+    const kbd_layout_def_t *l = &kbd_layouts[kbd_layout_id];
+    for (int i = 0; i < l->n; i++)
+        if (l->over[i].sc == sc) return shifted ? l->over[i].shifted : l->over[i].plain;
+    return shifted ? sc1_to_ascii_shift[sc] : sc1_to_ascii[sc];
+}
 
 /* Non-printable key codes, matching the WM's expected uint32_t key space.
  * Printable keys are passed through as their ASCII value; these use a high
@@ -843,8 +990,9 @@ void kbd_handle_scancode(uint8_t code)
     } else if (sc == 0x57 || sc == 0x58) {
         key = (uint32_t)(KEY_F1 + 10 + (sc - 0x57)); /* F11, F12 */
     } else if (sc < 128) {
-        int use_shift = kbd_shift ^ (kbd_caps && sc1_to_ascii[sc] >= 'a' && sc1_to_ascii[sc] <= 'z');
-        char ch = use_shift ? sc1_to_ascii_shift[sc] : sc1_to_ascii[sc];
+        char base = kbd_char(sc, 0);
+        int use_shift = kbd_shift ^ (kbd_caps && base >= 'a' && base <= 'z');
+        char ch = kbd_char(sc, use_shift);
         if (ch != 0)
             key = (uint32_t)(unsigned char)ch;
     }
@@ -883,10 +1031,13 @@ void task_executor_run(const char *cmd)
     (void)cmd;
 }
 
+/* "Shut down" from the built-in assistant, the serial console or the speech
+ * engine. It used to halt the CPU on the spot: unsynced files were lost and
+ * the machine never powered off. Now it takes the same path as the Power
+ * menu: save settings and files, notify the SSD, power off. */
 void system_shutdown(void)
 {
-    for (;;)
-        __asm__ volatile ("hlt");
+    desktop_system_shutdown();
 }
 
 /*

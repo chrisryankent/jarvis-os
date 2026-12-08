@@ -28,11 +28,7 @@
 #define VFS_TYPE_RAMFS  1
 #define VFS_TYPE_EXT4   2
 
-#define VFS_FLAG_READ   0x01
-#define VFS_FLAG_WRITE  0x02
-#define VFS_FLAG_CREATE 0x04
-#define VFS_FLAG_APPEND 0x08
-#define VFS_FLAG_TRUNC  0x10
+/* VFS_FLAG_* (vfs_open) are in kernel.h */
 
 typedef struct vfs_node vfs_node_t;
 typedef struct vfs_ops  vfs_ops_t;
@@ -106,7 +102,20 @@ typedef struct {
     int      disk_idx;/* its entry in the on-disk file table, -1 = none yet */
     uint32_t gen;     /* bumped on every change (detects a change mid-save) */
     int      hnext;   /* next slot + 1 in the same hash bucket, 0 = end */
+    int      ondisk;  /* contents are on disk (entry disk_idx), not in data[]: see below */
+    int      opens;   /* open descriptors (vfs_open .. vfs_close) */
+    int      orphan;  /* deleted while open: nameless until the last close, as on Linux */
 } ramfs_file_t;
+
+/* Files on the data disk are not all held in memory. At boot only their
+ * names and sizes are read (vfs_restore_meta). A small file (up to
+ * VFS_CACHE_MAX) is read into memory the first time it is used and stays
+ * there; a file over VFS_DIRECT_MAX is never held in memory: it is read and
+ * written in place on disk (diskfs_pread / diskfs_pwrite), so a file can be
+ * as big as the disk. Files that are not saved to disk (/kryzen/models,
+ * /kryzen/bin, or no disk at all) are always in memory. */
+#define VFS_CACHE_MAX  (256u * 1024)
+#define VFS_DIRECT_MAX (1024u * 1024)
 
 /* On-disk entries whose file was deleted; cleared by the next disk sync. */
 static int ramfs_deleted[RAMFS_MAX_FILES];
@@ -202,69 +211,116 @@ static ramfs_file_t *ramfs_create(const char *path, size_t initial_cap)
     return ramfs_create_node(path, initial_cap, 0);
 }
 
-static int ramfs_read(vfs_node_t *node, uint64_t offset,
-                       void *buf, size_t len)
+static int ramfs_mem_reserve(ramfs_file_t *f, size_t end);
+static void ramfs_release(ramfs_file_t *f);
+
+/* Reads the contents of an on-disk file into memory (it is then an ordinary
+ * in-memory file, still matching its disk copy). */
+static int ramfs_load(ramfs_file_t *f)
 {
-    ramfs_file_t *f = (ramfs_file_t *)node->priv;
-    if (!f || offset >= f->size) return 0;
+    if (!f->ondisk) return 0;
+    size_t size = f->size;
+    int large = 0;
+    uint8_t *d = size ? ramfs_alloc(size, &large) : NULL;
+    if (size && !d) return -1;
+    if (size && diskfs_pread(f->disk_idx, 0, d, size) != (int)size) {
+        if (large) kfree_large(d, size); else kfree(d);
+        return -1;
+    }
+    f->data = d;
+    f->capacity = size;
+    f->large = large;
+    f->ondisk = 0;
+    return 0;
+}
+
+/* Moves an in-memory file that grew past VFS_DIRECT_MAX onto the disk. */
+static int ramfs_to_disk(ramfs_file_t *f)
+{
+    int idx = diskfs_direct_create(f->disk_idx, f->path, f->data, f->size);
+    if (idx < 0) return idx;
+    if (f->data) { if (f->large) kfree_large(f->data, f->capacity); else kfree(f->data); }
+    f->data = NULL;
+    f->capacity = 0;
+    f->large = 0;
+    f->disk_idx = idx;
+    f->ondisk = 1;
+    f->dirty = 0;                       /* its entry was just written */
+    f->gen++;
+    return 0;
+}
+
+static int ramfs_pread(ramfs_file_t *f, uint64_t offset, void *buf, size_t len)
+{
+    if (!f || f->is_dir || offset >= f->size) return 0;
+    if (f->ondisk && f->size <= VFS_CACHE_MAX) ramfs_load(f);     /* small: keep it in memory from now on */
+    if (f->ondisk) return diskfs_pread(f->disk_idx, offset, buf, len);
     size_t avail = f->size - (size_t)offset;
     size_t to_read = avail < len ? avail : len;
     memcpy(buf, f->data + offset, to_read);
     return (int)to_read;
 }
 
-static int ramfs_write(vfs_node_t *node, uint64_t offset,
-                        const void *buf, size_t len)
+static int ramfs_pwrite(ramfs_file_t *f, uint64_t offset, const void *buf, size_t len)
 {
-    ramfs_file_t *f = (ramfs_file_t *)node->priv;
-    if (!f) return -1;
-
-    size_t end = (size_t)offset + len;
-    if (end > f->capacity) {
-        /* Grow. Once a file crosses the large-allocation threshold it
-         * switches (one time) from the small heap to PMM-backed pages —
-         * this is what actually lets a file outgrow the 16 MB heap at
-         * all. A file that's already large-backed keeps growing through
-         * the same path. Only a file that will REMAIN small-backed after
-         * this growth is held to RAMFS_MAX_SIZE; large files are bounded
-         * only by available physical memory, exactly like a real model
-         * file should be. */
-        /* a file written in one go gets exactly its size; growing files double */
-        size_t new_cap = (f->size == 0 && offset == 0) ? end : (end > f->capacity * 2 ? end : f->capacity * 2);
-        if (new_cap < 64) new_cap = 64;
-        int new_cap_is_large = new_cap >= RAMFS_PAGE_ALLOC;
-
-        if (!new_cap_is_large && new_cap > RAMFS_MAX_SIZE) {
-            terminal_printf("[VFS] ramfs_write: %s would exceed the %d MB "
-                             "small-file ceiling\n", f->path,
-                             RAMFS_MAX_SIZE / (1024 * 1024));
-            return -1;
-        }
-
-        uint8_t *new_buf = new_cap_is_large ? (uint8_t *)kmalloc_large(new_cap)
-                                             : (uint8_t *)kmalloc(new_cap);
-        if (!new_buf) return -1;
-
-        if (f->size) memcpy(new_buf, f->data, f->size);
-
-        /* Free the OLD buffer with whichever allocator actually produced
-         * it — these two allocators are not interchangeable. */
-        if (f->data) {
-            if (f->large)
-                kfree_large(f->data, f->capacity);
-            else
-                kfree(f->data);
-        }
-
-        f->data     = new_buf;
-        f->capacity = new_cap;
-        f->large    = new_cap_is_large;
+    if (!f || f->is_dir) return -1;
+    uint64_t end = offset + len;
+    if (!f->ondisk && end > VFS_DIRECT_MAX && diskfs_direct_ok(f->path)) {
+        int rc = ramfs_to_disk(f);
+        if (rc == -2) return -1;        /* disk full */
     }
+    if (f->ondisk && end <= VFS_DIRECT_MAX && f->size <= VFS_DIRECT_MAX && ramfs_load(f) != 0) return -1;
+    if (f->ondisk) {
+        if (diskfs_pwrite(f->disk_idx, offset, buf, len) != 0) return -1;
+        f->size = diskfs_file_size(f->disk_idx);
+        ramfs_touch(f);                 /* the next sync stores its entry */
+        return (int)len;
+    }
+    if (ramfs_mem_reserve(f, (size_t)end) != 0) return -1;
     memcpy(f->data + offset, buf, len);
     ramfs_touch(f);
-    if (end > f->size) f->size = end;
-    node->size = f->size;
+    if (end > f->size) f->size = (size_t)end;
     return (int)len;
+}
+
+static int ramfs_read(vfs_node_t *node, uint64_t offset, void *buf, size_t len)
+{
+    return ramfs_pread((ramfs_file_t *)node->priv, offset, buf, len);
+}
+
+static int ramfs_write(vfs_node_t *node, uint64_t offset, const void *buf, size_t len)
+{
+    ramfs_file_t *f = (ramfs_file_t *)node->priv;
+    int n = ramfs_pwrite(f, offset, buf, len);
+    if (n > 0) node->size = f->size;
+    return n;
+}
+
+/* Room in memory for `end` bytes. */
+static int ramfs_mem_reserve(ramfs_file_t *f, size_t end)
+{
+    if (end <= f->capacity) return 0;
+    /* A file written in one go gets exactly its size; a growing file doubles.
+     * From a page up, the buffer comes from whole pages (PMM) rather than
+     * the small kernel heap, which holds only files under RAMFS_MAX_SIZE. */
+    size_t new_cap = f->size == 0 ? end : (end > f->capacity * 2 ? end : f->capacity * 2);
+    if (new_cap < 64) new_cap = 64;
+    int new_cap_is_large = new_cap >= RAMFS_PAGE_ALLOC;
+    if (!new_cap_is_large && new_cap > RAMFS_MAX_SIZE) {
+        terminal_printf("[VFS] %s would exceed the %d MB small-file ceiling\n", f->path, RAMFS_MAX_SIZE / (1024 * 1024));
+        return -1;
+    }
+    uint8_t *new_buf = new_cap_is_large ? (uint8_t *)kmalloc_large(new_cap) : (uint8_t *)kmalloc(new_cap);
+    if (!new_buf) return -1;
+    if (f->size) memcpy(new_buf, f->data, f->size);
+    if (f->data) {                      /* the two allocators are not interchangeable */
+        if (f->large) kfree_large(f->data, f->capacity);
+        else          kfree(f->data);
+    }
+    f->data     = new_buf;
+    f->capacity = new_cap;
+    f->large    = new_cap_is_large;
+    return 0;
 }
 
 static vfs_ops_t ramfs_ops = {
@@ -433,12 +489,16 @@ int vfs_open(const char *path, uint32_t flags)
     node->ops    = &ramfs_ops;
     node->priv   = rf;
 
+    rf->opens++;
     fd_table[fd].node   = node;
     fd_table[fd].offset = (flags & VFS_FLAG_APPEND) ? rf->size : 0;
     fd_table[fd].flags  = flags;
     fd_table[fd].used   = 1;
 
     if (flags & VFS_FLAG_TRUNC) {
+        /* an on-disk file becomes an empty in-memory one; the next save
+         * replaces its entry and releases the old blocks */
+        rf->ondisk = 0;
         ramfs_touch(rf);
         rf->size   = 0;
         node->size = 0;
@@ -447,14 +507,14 @@ int vfs_open(const char *path, uint32_t flags)
     return fd;
 }
 
-int vfs_lseek(int fd, int64_t off, int whence)
+int64_t vfs_lseek(int fd, int64_t off, int whence)
 {
     if (fd < 0 || fd >= MAX_FDS || !fd_table[fd].used) return -1;
     fd_t *f = &fd_table[fd];
     int64_t base = whence == 1 ? (int64_t)f->offset : whence == 2 ? (int64_t)f->node->size : 0;
     if (base + off < 0) return -1;
-    f->offset = (size_t)(base + off);
-    return (int)f->offset;
+    f->offset = (uint64_t)(base + off);
+    return (int64_t)f->offset;
 }
 
 int vfs_read(int fd, void *buf, size_t len)
@@ -464,6 +524,43 @@ int vfs_read(int fd, void *buf, size_t len)
     int   n  = f->node->ops->read(f->node, f->offset, buf, len);
     if (n > 0) f->offset += (size_t)n;
     return n;
+}
+
+/* At an offset, leaving the descriptor's own position alone (Linux pread /
+ * pwrite: two processes sharing a descriptor must not move each other's). */
+int vfs_pread(int fd, void *buf, size_t len, uint64_t off)
+{
+    if (fd < 0 || fd >= MAX_FDS || !fd_table[fd].used) return -1;
+    return fd_table[fd].node->ops->read(fd_table[fd].node, off, buf, len);
+}
+
+int vfs_pwrite(int fd, const void *buf, size_t len, uint64_t off)
+{
+    if (fd < 0 || fd >= MAX_FDS || !fd_table[fd].used) return -1;
+    return fd_table[fd].node->ops->write(fd_table[fd].node, off, buf, len);
+}
+
+/* A new size for a file: cut, or grown with zeros (any size: big files stay on disk). */
+int vfs_truncate(const char *path, uint64_t size)
+{
+    char path_phys[VFS_PATH_MAX];
+    if (vfs_user_path(path, path_phys, sizeof(path_phys), NULL) != 0) return -1;
+    ramfs_file_t *f = ramfs_find(path_phys);
+    if (!f || f->is_dir) return -1;
+    if (!f->ondisk && size > VFS_DIRECT_MAX && diskfs_direct_ok(f->path) && ramfs_to_disk(f) != 0) return -1;
+    if (f->ondisk) {
+        if (diskfs_truncate(f->disk_idx, size) != 0) return -1;
+        f->size = (size_t)diskfs_file_size(f->disk_idx);
+        ramfs_touch(f);
+        return 0;
+    }
+    if (size > f->size) {
+        if (ramfs_mem_reserve(f, (size_t)size) != 0) return -1;
+        memset(f->data + f->size, 0, (size_t)size - f->size);
+    }
+    f->size = (size_t)size;
+    ramfs_touch(f);
+    return 0;
 }
 
 int vfs_write(int fd, const void *buf, size_t len)
@@ -480,6 +577,15 @@ void vfs_close(int fd)
     if (fd < 0 || fd >= MAX_FDS || !fd_table[fd].used) return;
     if (fd_table[fd].node->ops->close)
         fd_table[fd].node->ops->close(fd_table[fd].node);
+    if (fd_table[fd].node->type == VFS_TYPE_RAMFS) {
+        ramfs_file_t *rf = (ramfs_file_t *)fd_table[fd].node->priv;
+        if (rf && rf->used) {
+            if ((fd_table[fd].flags & VFS_FLAG_WRITE) && rf->ondisk && !rf->orphan)
+                diskfs_trim(rf->disk_idx);  /* give back the room it was growing into */
+            if (rf->opens > 0) rf->opens--;
+            if (rf->orphan && !rf->opens) ramfs_release(rf);    /* deleted earlier: now it goes */
+        }
+    }
     kfree(fd_table[fd].node);
     fd_table[fd].used = 0;
 }
@@ -528,9 +634,10 @@ int vfs_read_file(const char *path, char *buf, size_t max)
     size_t len = rf->size;
     if (len >= max)
         len = max - 1;
-    memcpy(buf, rf->data, len);
-    buf[len] = '\0';
-    return (int)len;
+    int got = len ? ramfs_pread(rf, 0, buf, len) : 0;
+    if (got < 0) return -1;
+    buf[got] = '\0';
+    return got;
 }
 
 /* Folders backed by another file system (USB drives, kernel/fatfs.c). They
@@ -683,9 +790,25 @@ static int path_is_under(const char *path, const char *dir, size_t dlen)
     return strncmp(path, dir, dlen) == 0 && (path[dlen] == '/' || path[dlen] == '\0');
 }
 
+/* Deleting a file that a program still has open (ldconfig replacing
+ * ld.so.cache, apt replacing a library in use) must not pull it from under
+ * that program: like Linux, the name goes now and the contents (and its
+ * disk blocks) at the last close. */
 static void ramfs_free_node(ramfs_file_t *f)
 {
-    ramfs_unhash(f);
+    if (f->opens > 0) {
+        ramfs_unhash(f);
+        f->orphan = 1;
+        f->path[0] = 0;                 /* matches no lookup or listing */
+        f->dirty = 0;
+        return;
+    }
+    ramfs_release(f);
+}
+
+static void ramfs_release(ramfs_file_t *f)
+{
+    if (!f->orphan) ramfs_unhash(f);
     if (f->disk_idx >= 0 && ramfs_deleted_count < RAMFS_MAX_FILES)
         ramfs_deleted[ramfs_deleted_count++] = f->disk_idx;
     if (f->data) {
@@ -945,13 +1068,19 @@ int vfs_copy(const char *from, const char *to)
 
         size_t size = src->size;
         int is_dir = src->is_dir;
-        ramfs_file_t *dst = ramfs_create_node(dst_path, is_dir ? 0 : size, is_dir);
-        if (!dst || (!is_dir && size && !dst->data)) return -1;
+        ramfs_file_t *dst = ramfs_create_node(dst_path, 0, is_dir);
+        if (!dst) return -1;
 
         src = &ramfs_files[i];
-        if (!is_dir && size) {
-            memcpy(dst->data, src->data, size);
-            dst->size = size;
+        if (!is_dir && size) {                  /* in pieces: big files go straight to disk */
+            uint8_t *chunk = (uint8_t *)kmalloc_large(65536);
+            if (!chunk) return -1;
+            for (uint64_t at = 0; at < size;) {
+                int n = ramfs_pread(src, at, chunk, 65536);
+                if (n <= 0 || ramfs_pwrite(dst, at, chunk, (size_t)n) != n) { kfree_large(chunk, 65536); return -1; }
+                at += (uint64_t)n;
+            }
+            kfree_large(chunk, 65536);
         }
         ramfs_touch(dst);
         copied++;
@@ -1003,7 +1132,7 @@ int vfs_slot_max(void)
 
 int vfs_slot_info(int slot, vfs_slot_info_t *out)
 {
-    if (slot < 0 || slot >= ramfs_count || !ramfs_files[slot].used) return -1;
+    if (slot < 0 || slot >= ramfs_count || !ramfs_files[slot].used || ramfs_files[slot].orphan) return -1;
     uint64_t irq = vfs_irq_save();
     ramfs_file_t *f = &ramfs_files[slot];
     strncpy(out->path, f->path, sizeof(out->path) - 1);
@@ -1012,6 +1141,7 @@ int vfs_slot_info(int slot, vfs_slot_info_t *out)
     out->is_dir = f->is_dir;
     out->dirty = f->dirty;
     out->disk_idx = f->disk_idx;
+    out->direct = f->ondisk;
     out->gen = f->gen;
     vfs_irq_restore(irq);
     return 0;
@@ -1025,7 +1155,7 @@ int vfs_slot_read(int slot, uint64_t offset, void *buf, size_t len, uint32_t gen
     uint64_t irq = vfs_irq_save();
     ramfs_file_t *f = &ramfs_files[slot];
     int n = -1;
-    if (f->used && f->gen == gen) {
+    if (f->used && f->gen == gen && !f->ondisk) {
         size_t avail = offset < f->size ? f->size - (size_t)offset : 0;
         if (len > avail) len = avail;
         memcpy(buf, f->data + offset, len);
@@ -1056,36 +1186,29 @@ int vfs_take_deleted(int *disk_idx)
     return had;
 }
 
-/* Recreate a file or folder read back from disk. Returns the buffer to fill
- * with `size` bytes of content (NULL on failure). */
-uint8_t *vfs_restore_node(const char *path, int is_dir, size_t size, int disk_idx)
+/* A file or folder found on disk at mount. Only its name and size are kept
+ * now; the contents are read when it is first used. */
+int vfs_restore_meta(const char *path, int is_dir, uint64_t size, int disk_idx)
 {
-    static uint8_t empty_buf[1];            /* folders and empty files: nothing to fill */
-    if (is_dir) size = 0;
-    ramfs_file_t *f = ramfs_create_node(path, size, is_dir);
-    if (!f || (size && !f->data)) return NULL;
-
-    if (f->capacity < size) {               /* existed already, but smaller */
-        int large;
-        uint8_t *bigger = ramfs_alloc(size, &large);
-        if (!bigger) return NULL;
-        if (f->data) { if (f->large) kfree_large(f->data, f->capacity); else kfree(f->data); }
-        f->data = bigger;
-        f->capacity = size;
-        f->large = large;
-    }
+    ramfs_file_t *f = ramfs_create_node(path, 0, is_dir);
+    if (!f) return -1;
+    if (f->data) { if (f->large) kfree_large(f->data, f->capacity); else kfree(f->data); }
+    f->data = NULL;
+    f->capacity = 0;
+    f->large = 0;
     f->is_dir = is_dir;
-    f->size = is_dir ? 0 : size;
+    f->size = is_dir ? 0 : (size_t)size;
+    f->ondisk = !is_dir && size > 0;
     f->disk_idx = disk_idx;
     f->dirty = 0;
-    return f->data ? f->data : empty_buf;
+    return 0;
 }
 
 /* Memory-map a model file into the model pool (zero-copy for large weights) */
 void *vfs_model_map(const char *path)
 {
     ramfs_file_t *rf = ramfs_find(path);
-    if (!rf) return NULL;
+    if (!rf || ramfs_load(rf) != 0) return NULL;
     /*
      * In production: the file data IS already in kernel memory (ramfs).
      * For disk-backed files: DMA read into model_pool and return pointer.

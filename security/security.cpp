@@ -16,7 +16,7 @@
  *     - Autoencoder trained on benign syscall N-grams (custom train)
  *     - DistilBERT fine-tuned on ADFA-LD syscall dataset
  *     - IsolationForest (scikit-learn → ONNX export)
- *   Place ONNX model at: /jarvis/models/security/anomaly.onnx
+ *   Place ONNX model at: /kryzen/models/security/anomaly.onnx
  *   Training data: ADFA-LD, UNSW-NB15, or custom recording from your system
  *
  * [MODEL_SLOT:VOICE_AUTH]
@@ -24,10 +24,10 @@
  *   Options:
  *     - SpeechBrain ECAPA-TDNN: speechbrain/spkrec-ecapa-voxceleb
  *     - Resemblyzer (cosine similarity on d-vectors)
- *   Place model at: /jarvis/models/security/speaker_verify.onnx
+ *   Place model at: /kryzen/models/security/speaker_verify.onnx
  *
  * [MODEL_SLOT:FACE_AUTH] (optional, requires camera)
- *   - Arcface (Insightface): /jarvis/models/security/arcface.onnx
+ *   - Arcface (Insightface): /kryzen/models/security/arcface.onnx
  *   - HuggingFace: deepinsight/insightface
  * =============================================================================
  */
@@ -87,42 +87,53 @@ static SyscallCategory categorize_syscall(uint64_t nr)
  * Anomaly Detector
  * [MODEL_SLOT:SECURITY_ANOMALY]
  * ============================================================================ */
+/* Deterministic, no model needed. An ONNX anomaly model can score the same
+ * ring later ([MODEL_SLOT:SECURITY_ANOMALY]); until one is linked this is
+ * what actually runs, and it says so rather than reporting a model it has
+ * not loaded.
+ *
+ * It counts how much of the recent window is privileged work instead of
+ * firing on a single call. The old version returned 0.95 whenever ptrace
+ * appeared anywhere in the 64-entry ring, so ONE ptrace kept every later
+ * syscall over the alert threshold until it aged out — up to 64 identical
+ * alerts, each one spoken aloud by the daemon. */
 class AnomalyDetector {
 public:
     bool init(const char *model_path)
     {
-        terminal_printf("[SEC] Loading anomaly model: %s\n", model_path);
-        /*
-         * Real implementation:
-         *   Load ONNX model via ONNX Runtime (same as TTS/STT).
-         *   Input: float32 [1, SYSCALL_HISTORY] — normalised syscall IDs
-         *   Output: float32 scalar — anomaly score (0=normal, 1=anomalous)
-         *
-         *   Training process (offline, on developer machine):
-         *     python train/train_anomaly.py --dataset adfa_ld --output anomaly.onnx
-         */
+        if (vfs_size(model_path) > 0)
+            terminal_printf("[SEC] Anomaly model found at %s (ONNX not linked; using the built-in rules)\n",
+                            model_path);
+        else
+            terminal_puts("[SEC] Anomaly detection: built-in syscall rules (no model in this build)\n");
         loaded_ = true;
-        terminal_puts("[SEC] Anomaly detector ready (stub)\n");
         return true;
     }
 
-    /* Returns anomaly score 0.0–1.0 */
+    /* Returns anomaly score 0.0–1.0 over the window. */
     float score(const uint64_t *syscall_seq, size_t len)
     {
-        if (!loaded_) return 0.0f;
-        /*
-         * Real implementation:
-         *   1. Normalise syscall IDs → float32 in [0,1]
-         *   2. Run ONNX inference
-         *   3. Return output scalar
-         */
-        (void)syscall_seq; (void)len;
+        if (!loaded_ || !len) return 0.0f;
 
-        /* Stub: flag if we see ptrace (101) anywhere in sequence */
+        size_t dangerous = 0, sensitive = 0, used = 0;
         for (size_t i = 0; i < len; i++) {
-            if (syscall_seq[i] == 101) return 0.95f;
+            if (syscall_seq[i] == 0 && i) continue;          /* ring not full yet */
+            used++;
+            switch (categorize_syscall(syscall_seq[i])) {
+            case SyscallCategory::DANGEROUS: dangerous++; break;
+            case SyscallCategory::SENSITIVE: sensitive++; break;
+            default: break;
+            }
         }
-        return 0.02f;
+        if (used < 8) return 0.0f;                           /* too little to judge */
+
+        /* Privileged calls are normal in ones and twos (a package installing,
+         * a service dropping privileges). A window that is mostly privileged
+         * work is not. */
+        float d = (float)dangerous / (float)used;
+        float sc = d * 1.6f + ((float)sensitive / (float)used) * 0.25f;
+        if (dangerous < 3) sc *= 0.35f;                      /* isolated calls stay quiet */
+        return sc > 1.0f ? 1.0f : sc;
     }
 
 private:
@@ -137,8 +148,11 @@ class VoiceAuthenticator {
 public:
     bool init(const char *model_path)
     {
-        terminal_printf("[SEC] Loading voice auth model: %s\n", model_path);
+        model_available_ = vfs_size(model_path) > 0;
         loaded_ = true;
+        terminal_printf("[SEC] Speaker verification: %s\n", model_available_
+            ? "model found but ONNX is not linked; voiceprint checks stay off"
+            : "no model in this build; voiceprint checks are off");
         return true;
     }
 
@@ -153,50 +167,45 @@ public:
          *   3. Return true on success
          */
         (void)pcm; (void)frames;
+        if (!model_available_) return false;     /* nothing to compute an embedding with */
         enrolled_ = true;
         return true;
     }
 
-    /* Verify: compare new speech against stored voiceprint */
+    /* Verify: compare new speech against the stored voiceprint.
+     *
+     * There is no speaker-verification model in this build, so this cannot
+     * tell one speaker from another and MUST NOT say yes. It used to return
+     * true unconditionally (marked "stub: always pass"), which would have
+     * accepted any voice the moment anything called it — it is not wired to
+     * sign-in
+     * today, but left like that it was one call site away from being an
+     * authentication bypass. Spoken sign-in is handled by the passphrase
+     * match in kernel/accounts.c instead. */
     bool verify(const int16_t *pcm, size_t frames, float threshold = 0.85f)
     {
-        if (!loaded_ || !enrolled_) return false;
-        /*
-         * Real implementation:
-         *   1. Compute d-vector for new audio
-         *   2. Cosine similarity with stored embedding
-         *   3. Return similarity > threshold
-         */
         (void)pcm; (void)frames; (void)threshold;
-        return true; /* stub: always pass */
+        if (!model_available_) return false;        /* fail closed, always */
+        return false;
     }
+
+    bool can_verify() const { return model_available_; }
 
 private:
     bool loaded_   = false;
     bool enrolled_ = false;
+    bool model_available_ = false;
     float enrolled_embedding_[256] = {}; /* d-vector dimension */
 };
 
 /* ============================================================================
- * Disk Encryption (AES-256-XTS)
- * Key derived from: user voiceprint hash + hardware TPM seal
+ * Disk Encryption
+ * Not implemented. disk_encryption_init() below says so at boot. The stub
+ * key buffer and derive_disk_key() that used to sit here were never called
+ * (two build warnings) and only described a KDF that does not exist; a real
+ * one needs an encrypting block layer under KryzenFS plus a key from the
+ * passphrase and the TPM.
  * ============================================================================ */
-static uint8_t disk_key[64] = {}; /* 512-bit for XTS (two 256-bit halves) */
-
-static void derive_disk_key(const float *voiceprint_embedding, size_t emb_len)
-{
-    /*
-     * Real implementation:
-     *   1. Compute SHA-3-512 of voiceprint_embedding bytes
-     *   2. XOR with TPM2_Unseal() output (hardware-bound)
-     *   3. Result is disk_key — never stored on disk
-     *
-     *   LUKS-compatible: use cryptsetup with external key supplier or
-     *   implement dm-crypt layer in kernel virtual block device.
-     */
-    (void)voiceprint_embedding; (void)emb_len;
-    terminal_puts("[SEC] Disk key derived (stub — replace with real KDF)\n");
-}
 
 /* ============================================================================
  * Network Packet Monitor
@@ -258,6 +267,47 @@ static AnomalyDetector g_anomaly;
 static VoiceAuthenticator g_voice_auth;
 static constexpr float ALERT_THRESHOLD = 0.80f;
 
+/* Alerts are rate limited. Every syscall in the system passes through here,
+ * and the payload is spoken aloud and appended to the audit log by the
+ * daemon, so an unthrottled alert is a denial of service that any program
+ * can trigger from user space just by calling mount() in a loop. What is
+ * suppressed is counted, not lost: the next alert carries the count. */
+#define ALERT_COOLDOWN_TICKS  (100 * 30)        /* 30 s between alerts */
+#define LOG_COOLDOWN_TICKS    (100 * 2)         /* 2 s between console lines */
+
+static uint64_t g_last_alert_tick;
+static uint64_t g_last_log_tick;
+static uint32_t g_alerts_suppressed;
+static uint32_t g_dangerous_seen;
+
+static void raise_alert(const char *what, float score)
+{
+    uint64_t now = g_kstate.uptime_ticks;
+    if (g_last_alert_tick && now - g_last_alert_tick < ALERT_COOLDOWN_TICKS) {
+        g_alerts_suppressed++;
+        return;
+    }
+    g_last_alert_tick = now;
+
+    ipc_message_t alert{};
+    alert.type = IPC_SECURITY_ALERT;
+    char msg[256];
+    /* Say what was seen and nothing more. The old text claimed "Process
+     * suspended." and "Locking session." — neither of which this code does. */
+    if (g_alerts_suppressed)
+        snprintf(msg, sizeof(msg),
+                 "Unusual system activity: %s, score %.2f. %u more since the last warning.",
+                 what, (double)score, g_alerts_suppressed);
+    else
+        snprintf(msg, sizeof(msg), "Unusual system activity: %s, score %.2f.",
+                 what, (double)score);
+    g_alerts_suppressed = 0;
+    strncpy((char *)alert.payload, msg, sizeof(alert.payload) - 1);
+    alert.payload[sizeof(alert.payload) - 1] = 0;
+    alert.payload_len = strlen((const char *)alert.payload);
+    ipc_send(&alert);
+}
+
 extern "C" void security_audit(uint64_t syscall_nr, uint64_t *args)
 {
     (void)args;
@@ -266,32 +316,23 @@ extern "C" void security_audit(uint64_t syscall_nr, uint64_t *args)
     syscall_history[syscall_head % SYSCALL_HISTORY] = syscall_nr;
     syscall_head++;
 
-    /* Pre-filter: immediately flag DANGEROUS syscalls */
     SyscallCategory cat = categorize_syscall(syscall_nr);
     if (cat == SyscallCategory::DANGEROUS) {
-        terminal_printf("[SEC] DANGEROUS syscall: %llu\n", syscall_nr);
-        float score = g_anomaly.score(syscall_history, SYSCALL_HISTORY);
-        if (score > ALERT_THRESHOLD) {
-            ipc_message_t alert{};
-            alert.type = IPC_SECURITY_ALERT;
-            const char *msg = "Suspicious system call sequence detected. Process suspended.";
-            strncpy((char *)alert.payload, msg, sizeof(alert.payload)-1);
-            ipc_send(&alert);
+        g_dangerous_seen++;
+        uint64_t now = g_kstate.uptime_ticks;
+        if (!g_last_log_tick || now - g_last_log_tick >= LOG_COOLDOWN_TICKS) {
+            terminal_printf("[SEC] Privileged syscall %llu (%u so far)\n",
+                            syscall_nr, g_dangerous_seen);
+            g_last_log_tick = now;
         }
+        float score = g_anomaly.score(syscall_history, SYSCALL_HISTORY);
+        if (score > ALERT_THRESHOLD) raise_alert("privileged system calls", score);
     }
 
-    /* Periodic full scan every 256 syscalls */
+    /* Periodic look at the whole window */
     if ((syscall_head & 0xFF) == 0) {
         float score = g_anomaly.score(syscall_history, SYSCALL_HISTORY);
-        if (score > ALERT_THRESHOLD) {
-            ipc_message_t alert{};
-            alert.type = IPC_SECURITY_ALERT;
-            char msg[256];
-            snprintf(msg, sizeof(msg),
-                "Anomaly score %.2f — possible intrusion. Locking session.", score);
-            strncpy((char *)alert.payload, msg, sizeof(alert.payload)-1);
-            ipc_send(&alert);
-        }
+        if (score > ALERT_THRESHOLD) raise_alert("a run of privileged system calls", score);
     }
 }
 
@@ -300,22 +341,26 @@ extern "C" void security_audit(uint64_t syscall_nr, uint64_t *args)
  * ============================================================================ */
 extern "C" void security_daemon_thread(void)
 {
-    g_anomaly.init("/jarvis/models/security/anomaly.onnx");
-    g_voice_auth.init("/jarvis/models/security/speaker_verify.onnx");
+    g_anomaly.init("/kryzen/models/security/anomaly.onnx");
+    g_voice_auth.init("/kryzen/models/security/speaker_verify.onnx");
 
     terminal_puts("[SEC] Security daemon running\n");
 
+    vfs_mkdir("/kryzen/logs");          /* the log is written below; make sure it has a home */
+
     for (;;) {
-        if (ipc_has_message(IPC_SECURITY_ALERT)) {
+        while (ipc_has_message(IPC_SECURITY_ALERT)) {
             ipc_message_t alert = ipc_recv_next();
-            /* Voice-announce the alert */
             tts_speak((const char *)alert.payload, alert.payload_len);
-            /* Log to encrypted audit file */
-            vfs_append("/jarvis/logs/security.log",
+            /* Plain text, not encrypted: the disk is not encrypted either
+             * (see disk_encryption_init), so do not imply that it is. */
+            vfs_append("/kryzen/logs/security.log",
                        (const char *)alert.payload, alert.payload_len);
+            vfs_append("/kryzen/logs/security.log", "\n", 1);
         }
-        /* Periodic threat intel update (if network available) */
-        cpu_relax();
+        /* Sleep rather than spin: this used to be a bare cpu_relax() loop,
+         * which kept a core busy for the whole uptime. */
+        kthread_sleep(25);              /* 250 ms */
     }
 }
 
@@ -332,8 +377,10 @@ void security_respond(void *msg_void)
 
 void disk_encryption_init(void)
 {
-    terminal_puts("[SEC] Disk encryption init (AES-256-XTS stub)\n");
-    /* Real: derive key from voiceprint + TPM, mount dm-crypt device */
+    /* Not implemented: the disk is not encrypted. Say so plainly, so no one
+     * relies on protection that is not there. (Planned: key from the
+     * passphrase + TPM, an encrypting block layer under KryzenFS.) */
+    terminal_puts("[SEC] Disk encryption: not available yet; files on the disk are stored unencrypted\n");
 }
 
 } /* extern "C" */

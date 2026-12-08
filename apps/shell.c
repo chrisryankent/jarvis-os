@@ -38,7 +38,8 @@ void desktop_take_screenshot(char *saved, size_t n);                  /* desktop
 void notepad_open_file(const char *path);
 void file_explorer_navigate_to(const char *path);
 void photos_open_file(const char *path);
-void browser_open_file(const char *path);
+void torbrowser_open_file(const char *path);
+void winapps_open_file(const char *path);
 void shell_open_path(const char *p);
 void desktop_apply_settings(void);
 void shell_disk_command(int argc, char **argv);                       /* apps/disks.c */
@@ -1193,7 +1194,8 @@ void shell_open_path(const char *p)
     if (user_is_program(p)) { desktop_app_launch(desktop_app_find("Terminal")); user_exec(p); }
     else if (!strcasecmp_s(app, "Photos")) photos_open_file(p);
     else if (!strcasecmp_s(app, "Apps")) apps_store_show_install(p);
-    else if (!strcasecmp_s(app, "Browser")) browser_open_file(p);
+    else if (!strcasecmp_s(app, "Tor Browser") || !strcasecmp_s(app, "Browser")) torbrowser_open_file(p);   /* "Browser": older registries */
+    else if (!strcasecmp_s(app, "Windows programs") || windows_is_program(p)) winapps_open_file(p);
     else if (!strcasecmp_s(app, "Registry Editor")) {
         const char *d;
         char err[160];
@@ -1306,23 +1308,29 @@ static int c_nice(int argc, char **argv)
 
 static int sh_background;           /* the line ended in '&' */
 
+/* argv[0] for the next Linux program c_run starts: the path as typed
+ * (/root/v/bin/python3), as Linux passes it. Python finds its venv by it. */
+static const char *sh_next_argv0;
+
 static int c_run(int argc, char **argv)
 {
     if (argc < 2) { sh_err("usage: run <program> [&]   (programs: ls /kryzen/bin)\n"); return 1; }
     char p[256];
     if (strchr(argv[1], '/') || argv[1][0] == '.') sh_path(argv[1], p, sizeof(p));
     else snprintf(p, sizeof(p), "/kryzen/bin/%s", argv[1]);
-    if (!user_is_program(p)) {
+    int script = linux_is_script(p);
+    if (!user_is_program(p) && !script) {
         if (pkg_run(argv[1])) return 0;                 /* an installed app */
         sh_err("run: %s is not a program\n", argv[1]);
         return 1;
     }
     uint32_t pid;
-    if (linux_is_program(p)) {
-        /* a Linux program: arguments and the current folder go with it */
+    if (script || linux_is_program(p)) {
+        /* a Linux program or script: arguments and the current folder go with it */
         char *lav[64];
         int lac = 0;
-        lav[lac++] = (char *)sh_basename(p);
+        lav[lac++] = (char *)(sh_next_argv0 ? sh_next_argv0 : sh_basename(p));
+        sh_next_argv0 = NULL;
         for (int i = 2; i < argc && lac < 63; i++) lav[lac++] = argv[i];
         pid = linux_exec(p, lac, lav, sh.cwd);
     } else pid = user_exec(p);
@@ -1362,6 +1370,7 @@ static int c_apt(int argc, char **argv)
 /* run <path> with the words after the command as its arguments */
 static int sh_run_with(const char *p, int argc, char **argv)
 {
+    sh_next_argv0 = strchr(argv[0], '/') ? argv[0] : NULL;
     char *a[66];
     int n = 0;
     a[n++] = (char *)"run";
@@ -1376,9 +1385,28 @@ static int sh_linux_find(const char *name, char *out, size_t n)
 {
     static const char *const dirs[] = { "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin" };
     if (strchr(name, '/')) return 0;
+    /* programs, scripts and symbolic links (python3 -> python3.11) */
+    if (linux_find_command(name, out, n)) return 1;
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
         snprintf(out, n, "/kryzen/linux%s/%s", dirs[i], name);
         if (user_is_program(out)) return 1;
+    }
+    /* Debian names like vim, editor, vi or awk are links that the package's
+     * setup script (update-alternatives) makes; those scripts cannot run
+     * here yet, so look for the program the link would point to */
+    static const struct { const char *name, *alt[3]; } alternatives[] = {
+        { "vim",  { "vim.basic", "vim.tiny", NULL } },   { "vi",     { "vim.basic", "vim.tiny", "nvi" } },
+        { "view", { "vim.basic", "vim.tiny", NULL } },   { "editor", { "nano", "vim.basic", "vim.tiny" } },
+        { "awk",  { "mawk", "gawk", NULL } },            { "nawk",   { "mawk", "gawk", NULL } },
+        { "pager", { "less", "more", NULL } },           { "python", { "python3.11", "python3", NULL } },
+    };
+    for (size_t a = 0; a < sizeof(alternatives) / sizeof(alternatives[0]); a++) {
+        if (strcmp(name, alternatives[a].name)) continue;
+        for (int k = 0; k < 3 && alternatives[a].alt[k]; k++)
+            for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+                snprintf(out, n, "/kryzen/linux%s/%s", dirs[i], alternatives[a].alt[k]);
+                if (user_is_program(out)) return 1;
+            }
     }
     return 0;
 }
@@ -1396,8 +1424,59 @@ static int c_linux(int argc, char **argv)
     char p[256];
     if (strchr(argv[1], '/') || argv[1][0] == '.') sh_path(argv[1], p, sizeof(p));
     else if (!sh_linux_find(argv[1], p, sizeof(p))) { sh_err("linux: %s: not found on the Linux PATH (/kryzen/linux/usr/bin, /bin ...)\n", argv[1]); return 127; }
-    if (!linux_is_program(p)) { sh_err("linux: %s is not a Linux program\n", argv[1]); return 1; }
+    if (!linux_is_program(p) && !linux_is_script(p)) { sh_err("linux: %s is not a Linux program\n", argv[1]); return 1; }
     return sh_run_with(p, argc - 1, argv + 1);
+}
+
+/* windows: the Windows layer (Wine on the Linux layer) from the Terminal. */
+static int c_windows(int argc, char **argv)
+{
+    char msg[200];
+    int st = windows_state(msg, sizeof(msg));
+    const char *what = argc > 1 ? argv[1] : "";
+    if (!what[0] || !strcasecmp_s(what, "status")) {
+        sh_printf("Windows layer: %s\n", st == WIN_INSTALLING ? "installing" : st == WIN_RUNNING ? "a program is running"
+                                       : st == WIN_READY ? "ready" : st == WIN_FAILED ? "the install stopped" : "not installed");
+        if (msg[0]) sh_printf("  %s\n", msg);
+        if (st == WIN_NONE || st == WIN_FAILED) sh_printf("Install it with: windows install\n");
+        else sh_printf("usage: windows list | run <file.exe|file.msi> | status\n");
+        return 0;
+    }
+    if (!strcasecmp_s(what, "install")) {
+        if (st == WIN_INSTALLING) { sh_printf("It is already being installed: %s\n", msg); return 0; }
+        if (windows_install() != 0) { sh_err("windows: the install could not be started\n"); return 1; }
+        sh_printf("Installing Wine and building the Windows drive C:. This takes a while;\n"
+                  "progress shows here and in the Windows programs window.\n");
+        return 0;
+    }
+    if (!strcasecmp_s(what, "list")) {
+        static char list[16384];
+        int n = windows_programs(list, sizeof(list));
+        if (!windows_installed()) { sh_err("windows: the Windows layer is not installed (windows install)\n"); return 1; }
+        if (!n) { sh_printf("No Windows programs are installed in drive C: yet.\n"); return 0; }
+        for (char *l = list; *l;) {
+            char *eol = strchr(l, '\n'), *tab = strchr(l, '\t');
+            if (!eol) break;
+            *eol = 0;
+            if (tab && tab < eol) { *tab = 0; sh_printf("%-40s %s\n", l, tab + 1); }
+            l = eol + 1;
+        }
+        sh_printf("%d program(s). Start one with: windows run <path>\n", n);
+        return 0;
+    }
+    if (!strcasecmp_s(what, "run") && argc > 2) {
+        char p[256];
+        sh_path(argv[2], p, sizeof(p));
+        if (!vfs_exists(p)) { sh_err("windows: %s: no such file\n", argv[2]); return 1; }
+        if (!windows_is_program(p)) { sh_err("windows: %s is not a Windows program (.exe, .msi or a shortcut)\n", argv[2]); return 1; }
+        if (!windows_installed()) { sh_err("windows: the Windows layer is not installed (windows install)\n"); return 1; }
+        if (windows_program_bits(p) == 0) { sh_err("windows: %s is a 32-bit Windows program; this layer is 64-bit\n", argv[2]); return 1; }
+        winapps_open_file(p);
+        sh_printf("Starting %s. Its window opens in Linux display.\n", sh_basename(p));
+        return 0;
+    }
+    sh_err("usage: windows install | list | run <file.exe|file.msi> | status\n");
+    return 1;
 }
 
 static int c_spawn(int argc, char **argv)
@@ -1409,13 +1488,26 @@ static int c_spawn(int argc, char **argv)
 }
 
 /* ---- system information ---- */
+/* shortcuts [group]: every keyboard shortcut (desktop/shortcuts.c) */
+static int c_shortcuts(int argc, char **argv)
+{
+    const char *group = "";
+    for (int i = 0; i < shortcut_count(); i++) {
+        const shortcut_t *sc = shortcut_get(i);
+        if (argc > 1 && strcasecmp_s(sc->group, argv[1])) continue;
+        if (strcmp(sc->group, group)) { group = sc->group; sh_printf("%s%s\n", i ? "\n" : "", group); }
+        sh_printf("  %-28s %s\n", sc->keys, sc->what);
+    }
+    return 0;
+}
+
 static int c_uname(int argc, char **argv)
 {
     char host[48];
     prefs_get("device_name", host, sizeof(host));
     if (argc > 1 && (!strcmp(argv[1], "-a") || !strcmp(argv[1], "--all")))
-        sh_printf("Kryzen OS 2026 x86_64 (built %s)\n", host, __DATE__);
-    else sh_printf("JARVIS\n");
+        sh_printf("Kryzen %s 2026 x86_64 (built %s)\n", host, __DATE__);
+    else sh_printf("Kryzen\n");
     return 0;
 }
 
@@ -1830,6 +1922,47 @@ static int c_calc(int argc, char **argv)
 static int c_true(int argc, char **argv) { (void)argc; return argv[0][0] == 'f'; }
 
 /* ---- network ---- */
+static int c_printers(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    char name[64], langs[96];
+    int can = 0, n = 0;
+    for (int i = 0; usb_printer_info(i, name, sizeof(name), langs, sizeof(langs), &can) == 0; i++, n++)
+        sh_printf("%s\n    languages: %s\n    %s\n", name, langs[0] ? langs : "(not reported)",
+                  can ? "can print text" : "cannot print yet (IPP over USB only)");
+    if (!n) sh_printf("No printer connected. USB printers are detected when plugged in.\n");
+    return 0;
+}
+
+static int c_print(int argc, char **argv)
+{
+    char msg[200], path[256];
+    if (argc < 2) { sh_err("usage: print <file>\n"); return 1; }
+    sh_path(argv[1], path, sizeof(path));
+    int rc = print_file(path, msg, sizeof(msg));
+    sh_printf("%s: %s\n", rc ? "Not printed" : "Printing", msg);
+    return rc ? 1 : 0;
+}
+
+static int c_bluetooth(int argc, char **argv)
+{
+    char st[96], name[64], addr[24];
+    const char *kind;
+    int rssi, r = bt_status(st, sizeof(st));
+    sh_printf("Bluetooth: %s\n", st);
+    if (r < 0) return 1;
+    if (argc > 1 && !strcmp(argv[1], "scan")) {
+        if (bt_scan() != 0) { sh_err("The adapter is not ready yet.\n"); return 1; }
+        sh_printf("Scanning for about 12 seconds; run 'bluetooth' afterwards to see what was found.\n");
+        return 0;
+    }
+    int n = 0;
+    for (int i = 0; bt_device(i, name, sizeof(name), addr, sizeof(addr), &kind, &rssi) == 0; i++, n++)
+        sh_printf("  %-28s %s  %-14s %d dBm\n", name, addr, kind, rssi);
+    if (!n) sh_printf("No devices found yet. Run 'bluetooth scan'. (Pairing is not supported yet.)\n");
+    return 0;
+}
+
 static int c_ifconfig(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -1873,7 +2006,7 @@ static int c_netcmd(int argc, char **argv)
 
 /* curl / wget: HTTP and HTTPS through kernel/http.c. They run in a network
  * process; the Terminal prints the result when it arrives. */
-static struct { http_req_t req; int active, save, quiet, head_only; char path[256]; } g_sh_dl[4];
+static struct { http_req_t req; int active, save, quiet, head_only, notify; char path[256]; } g_sh_dl[4];
 
 void shell_poll_downloads(void)
 {
@@ -1881,7 +2014,17 @@ void shell_poll_downloads(void)
         if (!g_sh_dl[i].active || (g_sh_dl[i].req.state != HTTP_DONE && g_sh_dl[i].req.state != HTTP_FAILED)) continue;
         http_req_t *r = &g_sh_dl[i].req;
         char line[400];
-        if (r->state == HTTP_FAILED) { snprintf(line, sizeof(line), "curl: %s: %s\n", r->url, r->err); terminal_app_write_err(line); }
+        if (g_sh_dl[i].notify) {                    /* shell_download(): not from the Terminal */
+            if (r->state == HTTP_FAILED || r->status >= 400) {
+                snprintf(line, sizeof(line), "%s: %s", sh_basename(g_sh_dl[i].path), r->err[0] ? r->err : "the server refused it");
+                notification_show("Download failed", line, NOTIF_WARNING, 6000);
+            } else {
+                snprintf(line, sizeof(line), "%s is in Downloads (%llu KB).", sh_basename(g_sh_dl[i].path), (unsigned long long)(r->len >> 10));
+                notification_show("Download complete", line, NOTIF_INFO, 6000);
+                desktop_files_changed();
+            }
+        }
+        else if (r->state == HTTP_FAILED) { snprintf(line, sizeof(line), "curl: %s: %s\n", r->url, r->err); terminal_app_write_err(line); }
         else if (g_sh_dl[i].head_only) {
             snprintf(line, sizeof(line), "HTTP %d  %s\ncontent-type: %s\ncontent-length: %u\n%s%s\n", r->status, r->url, r->ctype,
                      (unsigned)r->len, r->tls[0] ? "security: " : "", r->tls);
@@ -1904,6 +2047,29 @@ void shell_poll_downloads(void)
         g_sh_dl[i].active = 0;
         desktop_invalidate();
     }
+}
+
+/* A download into Downloads for the AI and the rest of the desktop (any
+ * size: it streams to disk and resumes); a notification says when it is
+ * done. 0 started, -1 not (message in err). */
+int shell_download(const char *url, char *saved, size_t n, char *err, size_t en)
+{
+    if (net_is_offline()) { snprintf(err, en, "the network is off"); return -1; }
+    int slot = -1;
+    for (int i = 0; i < 4; i++) if (!g_sh_dl[i].active) { slot = i; break; }
+    if (slot < 0) { snprintf(err, en, "four downloads are already running"); return -1; }
+    memset(&g_sh_dl[slot], 0, sizeof(g_sh_dl[slot]));
+    http_req_t *r = &g_sh_dl[slot].req;
+    snprintf(r->url, sizeof(r->url), "%s", url);
+    char name[96];
+    http_suggest_name(r, name, sizeof(name));
+    vfs_mkdir("/kryzen/data/Downloads");
+    snprintf(g_sh_dl[slot].path, sizeof(g_sh_dl[slot].path), "/kryzen/data/Downloads/%s", name);
+    snprintf(r->save_path, sizeof(r->save_path), "%s", g_sh_dl[slot].path);
+    g_sh_dl[slot].save = g_sh_dl[slot].notify = g_sh_dl[slot].active = 1;
+    if (http_start(r) != 0) { snprintf(err, en, "%s", r->err); g_sh_dl[slot].active = 0; return -1; }
+    snprintf(saved, n, "%s", g_sh_dl[slot].path);
+    return 0;
 }
 
 static int c_curl(int argc, char **argv)
@@ -2186,6 +2352,135 @@ static int c_power(int argc, char **argv)
     return 0;
 }
 
+/* Small decimal parser: the kernel's freestanding libc has no atoi. */
+static int sh_int(const char *s)
+{
+    int v = 0, neg = 0;
+    if (!s) return 0;
+    while (*s == ' ') s++;
+    if (*s == '-') { neg = 1; s++; } else if (*s == '+') s++;
+    for (; *s >= '0' && *s <= '9'; s++) v = v * 10 + (*s - '0');
+    return neg ? -v : v;
+}
+
+/* ---- AI memory, the action record, stopping, and resetting this PC -------
+ * Concept document 4.4 (memory the owner can review and clear), 9 (stop an
+ * active task, inspect a history of important actions) and 16 (an
+ * inspectable record; recovery). */
+static int c_memory(int argc, char **argv)
+{
+    static char buf[4096];
+    char err[96];
+    const char *sub = argc > 1 ? argv[1] : "list";
+
+    if (!strcmp(sub, "list")) {
+        ai_memory_list(buf, sizeof(buf));
+        sh_printf("%s", buf);
+        if (ai_memory_count())
+            sh_printf("\n%d remembered. \"memory forget <number>\" removes one, \"memory clear\" removes all.\n",
+                      ai_memory_count());
+        return 0;
+    }
+    if (!strcmp(sub, "on") || !strcmp(sub, "off")) {
+        setting_set_int("ai_memory", !strcmp(sub, "on"));
+        sh_printf("The AI %s remember things about you.\n",
+                  !strcmp(sub, "on") ? "may now" : "will no longer");
+        if (!strcmp(sub, "off")) sh_printf("What it already remembers is kept; \"memory clear\" deletes it.\n");
+        return 0;
+    }
+    if (!strcmp(sub, "add")) {
+        char t[256] = "";
+        for (int i = 2; i < argc; i++) snprintf(t + strlen(t), sizeof(t) - strlen(t), "%s%s", i > 2 ? " " : "", argv[i]);
+        if (ai_memory_add(t, err, sizeof(err)) != 0) { sh_err("%s\n", err); return 1; }
+        sh_printf("Remembered.\n");
+        return 0;
+    }
+    if (!strcmp(sub, "forget")) {
+        if (argc < 3) { sh_err("usage: memory forget <number>   (see \"memory\" for the numbers)\n"); return 1; }
+        if (ai_memory_forget(sh_int(argv[2]), err, sizeof(err)) != 0) { sh_err("%s\n", err); return 1; }
+        sh_printf("Forgotten.\n");
+        return 0;
+    }
+    if (!strcmp(sub, "clear")) {
+        if (ai_memory_forget(0, err, sizeof(err)) != 0) { sh_err("%s\n", err); return 1; }
+        sh_printf("Everything the AI remembered about you is deleted.\n");
+        return 0;
+    }
+    sh_err("usage: memory [list | add <text> | forget <n> | clear | on | off]\n");
+    return 1;
+}
+
+static int c_actions(int argc, char **argv)
+{
+    static char buf[8192];
+    const char *sub = argc > 1 ? argv[1] : "";
+
+    if (!strcmp(sub, "clear")) {
+        ai_history_clear();
+        sh_printf("The record of the AI's actions is deleted.\n");
+        return 0;
+    }
+    if (!strcmp(sub, "all")) {
+        ai_history_read_log(buf, sizeof(buf));
+        sh_printf("%s", buf);
+        return 0;
+    }
+    int n = sub[0] ? sh_int(sub) : 20;
+    if (n <= 0) n = 20;
+    ai_history_list(buf, sizeof(buf), n);
+    sh_printf("%s", buf);
+    int done = 0, failed = 0, refused = 0;
+    ai_history_counts(&done, &failed, &refused);
+    if (done || failed || refused)
+        sh_printf("\n%d finished, %d could not be done, %d refused. \"actions all\" shows the whole record, "
+                  "\"actions clear\" deletes it.\n", done, failed, refused);
+    return 0;
+}
+
+static int c_stop(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    if (ai_tools_pending(NULL, 0)) {            /* an Allow / Deny prompt is up */
+        ai_tools_confirm(0);
+        sh_printf("The action waiting for your approval was refused.\n");
+        return 0;
+    }
+    if (!ai_online_cancel()) { sh_printf("The AI is not doing anything.\n"); return 0; }
+    sh_printf("Stopping.\n");
+    return 0;
+}
+
+static int c_reset(int argc, char **argv)
+{
+    const char *what = argc > 1 ? argv[1] : "";
+    char err[96];
+    unsigned depth = 0;
+
+    if (!strcmp(what, "settings"))   depth = RESET_SETTINGS;
+    else if (!strcmp(what, "everything")) depth = RESET_EVERYTHING;
+    else if (!strcmp(what, "software"))   depth = RESET_SOFTWARE;
+    else {
+        sh_printf("Reset this PC:\n"
+                  "  reset settings     settings and the AI's setup go back to their defaults.\n"
+                  "                     Accounts and files are kept.\n"
+                  "  reset everything   also deletes every account, their files, saved API keys,\n"
+                  "                     logs and installed apps. The PC restarts into first-run setup.\n"
+                  "  reset software     also removes the installed Linux and Windows software, which\n"
+                  "                     the next boot unpacks again from the installation media.\n"
+                  "\nNothing can be undone. Add the word ERASE to go ahead, for example:\n"
+                  "  reset everything ERASE\n");
+        return argc > 1 ? 1 : 0;
+    }
+    if (!user_is_admin()) { sh_err("Only an administrator can reset this PC.\n"); return 1; }
+    if (argc < 3 || strcmp(argv[2], "ERASE")) {
+        sh_err("This cannot be undone. To go ahead: reset %s ERASE\n", what);
+        return 1;
+    }
+    sh_printf("Resetting this PC. It will restart.\n");
+    if (system_reset(depth, err, sizeof(err)) != 0) { sh_err("%s\n", err); return 1; }
+    return 0;
+}
+
 static int c_status(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -2203,17 +2498,22 @@ static int c_ask(int argc, char **argv)
     char t[512] = "";
     for (int i = 1; i < argc; i++) snprintf(t + strlen(t), sizeof(t) - strlen(t), "%s%s", i > 1 ? " " : "", argv[i]);
     if (!t[0]) { sh_err("usage: ask <question>\n"); return 1; }
+    if (!assistant_enabled()) {
+        { char m[128]; snprintf(m, sizeof(m), "The AI is off. Turn it on in %s, or: set ai_enabled on\n", ai_settings_where()); sh_err(m); }
+        return 1;
+    }
     desktop_ask_jarvis(t);
-    sh_printf("Sent to JARVIS (the reply appears in the JARVIS window).\n");
+    sh_printf("Sent to %s (the reply appears in its window).\n", assistant_name());
     return 0;
 }
 
-/* jarvis <tool> [key=value ...] | jarvis <tool> '{json}': runs one of JARVIS's
- * tools directly, without the language model. */
+/* tool <name> [key=value ...] | tool <name> '{json}': runs one of the
+ * assistant's tools directly, by hand, without the language model (works
+ * with the AI switched off: it is the user acting). */
 static int c_jarvis(int argc, char **argv)
 {
-    if (argc < 2 || !strcmp(argv[1], "tools")) {
-        sh_printf("JARVIS tools (run one with: jarvis <tool> key=value ...):\n%s\n", ai_tool_names());
+    if (argc < 2 || !strcmp(argv[1], "tools") || !strcmp(argv[1], "list")) {
+        sh_printf("AI tools (run one by hand with: tool <name> key=value ...):\n%s\n", ai_tool_names());
         return 0;
     }
     static char json[1024], out[4096];
@@ -2232,7 +2532,7 @@ static int c_jarvis(int argc, char **argv)
         }
         snprintf(json + strlen(json), sizeof(json) - strlen(json), "}");
     }
-    if (ai_tool_exec(argv[1], json, out, sizeof(out)) < 0) { sh_err("jarvis: no tool called %s (see: jarvis tools)\n", argv[1]); return 1; }
+    if (ai_tool_exec(argv[1], json, out, sizeof(out)) < 0) { sh_err("tool: no tool called %s (see: tool list)\n", argv[1]); return 1; }
     sh_out(out);
     if (out[0] && out[strlen(out) - 1] != '\n') sh_out("\n");
     return 0;
@@ -2310,8 +2610,10 @@ static const sh_cmd_t g_cmds[] = {
     { "nice",      c_nice,      "nice <pid> low|normal|high", "Change priority", "Processes" },
     { "run",       c_run,       "run <program> [args] [&]", "Run a program (Ctrl+C ends it)", "Processes" },
     { "linux",     c_linux,     "linux <program> [args]", "Run a Linux program (from /kryzen/linux)", "Processes" },
+    { "windows",   c_windows,   "windows install | list | run <file.exe> | status", "Windows programs (Wine on the Linux layer)", "Linux" },
     { "spawn",     c_spawn,     "spawn cpu|sleeper|deadlock|memory|isolate", "Start a test process", "Processes" },
     { "uname",     c_uname,     "uname [-a]", "System name", "System" },
+    { "shortcuts", c_shortcuts, "shortcuts [app]", "List the keyboard shortcuts (also Win+/)", "Desktop" },
     { "hostname",  c_hostname,  "hostname [new name]", "Show or set the PC name", "System" },
     { "whoami",    c_whoami,    "whoami", "Current user", "System" },
     { "id",        c_whoami,    "id", "User and groups", "System" },
@@ -2366,6 +2668,9 @@ static const sh_cmd_t g_cmds[] = {
     { "true",      c_true,      "true", "Succeed", "Shell" },
     { "false",     c_true,      "false", "Fail", "Shell" },
     { "ifconfig",  c_ifconfig,  "ifconfig", "Network adapter and address", "Network" },
+    { "printers",  c_printers,  "printers", "Connected printers and what they understand", "Devices" },
+    { "print",     c_print,     "print <file>", "Print a text file", "Devices" },
+    { "bluetooth", c_bluetooth, "bluetooth [scan]", "Bluetooth adapter, and devices nearby", "Devices" },
     { "ip",        c_ifconfig,  "ip a", "Network adapter and address", "Network" },
     { "ping",      c_netcmd,    "ping <host>", "Check a host answers", "Network" },
     { "nslookup",  c_netcmd,    "nslookup <host>", "Look up a name (DNS)", "Network" },
@@ -2416,8 +2721,13 @@ static const sh_cmd_t g_cmds[] = {
     { "restart",   c_power,     "restart", "Restart", "Power" },
     { "shutdown",  c_power,     "shutdown", "Turn off", "Power" },
     { "poweroff",  c_power,     "poweroff", "Turn off", "Power" },
-    { "ask",       c_ask,       "ask <question>", "Ask JARVIS", "JARVIS" },
-    { "jarvis",    c_jarvis,    "jarvis <tool> [key=value...]", "Run a JARVIS tool directly (jarvis tools)", "JARVIS" },
+    { "ask",       c_ask,       "ask <question>", "Ask the AI (when it is on)", "AI" },
+    { "stop",      c_stop,      "stop", "Stop what the AI is doing", "AI" },
+    { "memory",    c_memory,    "memory [list | add <text> | forget <n> | clear | on | off]",
+      "What the AI remembers about you", "AI" },
+    { "actions",   c_actions,   "actions [count | all | clear]", "What the AI has done on this PC", "AI" },
+    { "reset",     c_reset,     "reset settings|everything|software ERASE", "Reset this PC", "Power" },
+    { "tool",      c_jarvis,    "tool <name> [key=value...]", "Run an AI tool by hand (tool list)", "AI" },
 };
 #define SH_NCMDS ((int)(sizeof(g_cmds) / sizeof(g_cmds[0])))
 
@@ -2479,7 +2789,7 @@ int shell_complete_path(const char *partial, char out[][96], int max, int *is_di
 static int c_help(int argc, char **argv)
 {
     if (argc > 1) return c_man(argc, argv);
-    static const char *const groups[] = { "Files", "Text", "Processes", "System", "Settings", "Network", "Devices", "Disks", "Apps", "Desktop", "Power", "JARVIS", "Shell" };
+    static const char *const groups[] = { "Files", "Text", "Processes", "System", "Settings", "Network", "Devices", "Disks", "Apps", "Desktop", "Power", "AI", "Shell" };
     for (size_t g = 0; g < sizeof(groups) / sizeof(groups[0]); g++) {
         char line[1024];
         int o = snprintf(line, sizeof(line), "%-10s", groups[g]), col = 10;
@@ -2692,8 +3002,16 @@ static int sh_run_simple(char **argv, int *quoted, int argc)
     if (argv[0][0] == '.' || argv[0][0] == '/') {
         char p[256];
         sh_path(argv[0], p, sizeof(p));
-        if (user_is_program(p)) return sh_run_with(p, argc, argv);
+        if (user_is_program(p) || linux_is_script(p)) return sh_run_with(p, argc, argv);
         if (sh_isdir(p)) { char *a[2] = { (char *)"cd", p }; return c_cd(2, a); }
+        /* a Linux path, as a Linux program sees it: /usr/bin/curl is /kryzen/linux/usr/bin/curl */
+        if (argv[0][0] == '/' && linux_find_command(argv[0], p, sizeof(p))) return sh_run_with(p, argc, argv);
+    }
+    /* curl and wget are built in for when nothing is installed; once Debian's
+     * own are installed (apt install curl), those run, with every option */
+    if (!strcmp(argv[0], "curl") || !strcmp(argv[0], "wget")) {
+        char lp[256];
+        if (sh_linux_find(argv[0], lp, sizeof(lp))) return sh_run_with(lp, argc, argv);
     }
     /* alias */
     for (int i = 0; i < sh.nalias; i++) {
@@ -2883,6 +3201,8 @@ int shell_execute(const char *line)
 }
 
 /* JARVIS's run_command: runs a line and returns everything it printed. */
+void terminal_pipeline_note(const char *cmd, int rc, int by_ai);   /* apps/terminal.c */
+
 int shell_run_capture(const char *line, char *out, size_t n)
 {
     sh_init();
@@ -2896,6 +3216,7 @@ int shell_run_capture(const char *line, char *out, size_t n)
     sh.out = NULL;
     if (cap.overflow && n > 20) snprintf(out + n - 20, 20, "\n...(cut short)");
     desktop_files_changed();
+    terminal_pipeline_note(line, rc, 1);
     return rc;
 }
 

@@ -225,6 +225,8 @@ parse_multiboot2_memmap:
 ;   0x7B10  u32 firmware flags (bit 0: started by UEFI firmware)
 ;   0x7B14  install payload "kryzen-kernel": start, 0x7B18: end
 ;   0x7B1C  install payload "kryzen-boot" (boot bundle): start, 0x7B20: end
+;   0x7B24  install payload "kryzen-layers" (built-in Linux/Windows/Tor
+;           software, tools/build_layers.py): start, 0x7B28: end
 ;   0x7C00  kernel command line, NUL terminated (at most 255 characters)
 ; GRUB puts the module's file name first in a module string
 ; ("/boot/kernel.elf kryzen-kernel"), so the tag name is searched for
@@ -239,6 +241,8 @@ parse_multiboot2_boot_params:
     mov [0x7B18], eax
     mov [0x7B1C], eax
     mov [0x7B20], eax
+    mov [0x7B24], eax
+    mov [0x7B28], eax
     mov byte [0x7C00], 0
     cld
     lea esi, [ebx + 8]
@@ -298,6 +302,8 @@ parse_multiboot2_boot_params:
     je .mod_kernel
     cmp al, 'b'                     ; kryzen-boot
     je .mod_bundle
+    cmp al, 'l'                     ; kryzen-layers
+    je .mod_layers
 .mod_scan_next:
     inc edi
     dec ecx
@@ -313,6 +319,12 @@ parse_multiboot2_boot_params:
     mov [0x7B1C], eax
     mov eax, [esi + 12]
     mov [0x7B20], eax
+    jmp .next
+.mod_layers:
+    mov eax, [esi + 8]
+    mov [0x7B24], eax
+    mov eax, [esi + 12]
+    mov [0x7B28], eax
     jmp .next
 .done:
     pop edi

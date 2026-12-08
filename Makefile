@@ -29,6 +29,12 @@ INSTALLER_EFI := build/boot/BOOTX64.EFI
 BIOS_CORE     := build/boot/core.img
 BIOS_BOOT     := /usr/lib/grub/i386-pc/boot.img
 BOOT_BUNDLE   := build/kryzen-boot.tar
+# The Linux, Windows and Tor Browser software built into the media:
+# Debian packages (the command line, compilers and languages), Wine and the
+# Tor Browser release, collected on this machine by `make layers`. The ISO
+# includes it when it exists, so a plain `make iso` stays small.
+LAYERS_TAR    := build/kryzen-layers.tar
+LAYERS_FLAGS  ?=
 THEME_SRC     := configs/grub-theme
 # Everything the installed boot menu uses is built into the loaders: nothing
 # is loaded from a module folder at boot.
@@ -38,8 +44,8 @@ GRUB_BOOT_MODS := part_gpt part_msdos fat normal configfile search search_fs_fil
 
 KERNEL_CORE := kernel/kernel_core.o
 BOOT_OBJS := boot/multiboot2.o
-DRIVER_OBJS := drivers/ahci.o drivers/audio.o drivers/gpu.o drivers/font_aa.o drivers/input.o \
-               drivers/nic.o drivers/pci.o drivers/usb.o
+DRIVER_OBJS := drivers/ahci.o drivers/nvme.o drivers/audio.o drivers/gpu.o drivers/font_aa.o drivers/input.o \
+               drivers/nic.o drivers/pci.o drivers/usb.o drivers/hda.o drivers/rtl8169.o
 # desktop_init.c is a unity-style desktop bundle: it includes the taskbar,
 # theme, notifications, input queue, animations, and built-in apps. Compile
 # those sources only through desktop_init.o to avoid duplicate definitions.
@@ -74,9 +80,11 @@ QEMU_AUDIO ?= -audiodev pa,id=snd0 -device AC97,audiodev=snd0
 # The machine's hard disk: a SATA drive on an AHCI controller, backed by
 # this image file. Your files in JARVIS OS live here, so it is kept outside
 # build/ and is NOT removed by `make clean`. Delete it to start with an empty
-# disk. DISK_MB only applies when the image is first created.
+# disk. DISK_MB only applies when the image is first created; to enlarge an
+# existing one, `truncate -s 5G storage/disk.img`: the volume grows to fill it
+# at the next boot. The image is sparse: it takes only the space written.
 DISK_IMG  := storage/disk.img
-DISK_MB   ?= 512
+DISK_MB   ?= 5120
 QEMU_DISK := -device ahci,id=ahci \
              -drive id=hd0,file=$(DISK_IMG),if=none,format=raw \
              -device ide-hd,drive=hd0,bus=ahci.0
@@ -97,7 +105,12 @@ QEMU_MONITOR := -monitor unix:/tmp/jarvis-qemu-monitor-$(shell id -u).sock,serve
 # example at the end of an installation) the hard disk, then the ISO again
 # if the disk has no boot loader.
 QEMU_BOOT ?= -boot order=cd,once=d
-QEMU_COMMON := -m $(QEMU_MEM) -serial stdio \
+# Hardware virtualisation when this machine allows it: the guest then costs
+# the host almost nothing while idle, leaving the CPU to speech recognition
+# and the language model (with software emulation all three fought for it).
+# Force emulation with: make run QEMU_ACCEL="-accel tcg"
+QEMU_ACCEL ?= $(shell test -r /dev/kvm -a -w /dev/kvm && echo "-accel kvm -cpu host" || echo "-accel tcg")
+QEMU_COMMON := $(QEMU_ACCEL) -m $(QEMU_MEM) -serial stdio \
               -rtc base=localtime $(QEMU_AUDIO) $(QEMU_DISK) $(QEMU_NET) $(QEMU_USB) \
               $(QEMU_MONITOR)
 QEMU_FLAGS := -cdrom $(ISO_OUT) $(QEMU_BOOT) $(QEMU_COMMON)
@@ -118,7 +131,7 @@ VOICE_SOCKET := /tmp/jarvis-voice.sock
 GRUB_MKRESCUE_FLAGS := --compress=xz --locales= --themes= --fonts=unicode
 GRUB_THEME_DIR := $(ISO_DIR)/boot/grub/themes/kryzen
 
-.PHONY: all clean check iso iso-models run qemu run-disk run-uefi run-disk-uefi run-headless run-voice art voice-install voice-enroll voice-setup voice-render usb-list usb-attach usb-image usb-detach FORCE
+.PHONY: all clean check iso iso-models layers run qemu run-disk run-uefi run-disk-uefi run-headless run-voice art voice-install online-install voice-enroll voice-setup voice-render usb-list usb-attach usb-image usb-detach FORCE
 
 all: kernel.elf
 
@@ -153,7 +166,7 @@ $(INSTALLER_EFI): configs/grub-installed.cfg
 $(BIOS_CORE): configs/grub-installed.cfg
 	mkdir -p $(dir $@)
 	grub-mkimage -O i386-pc -o $@ -p /EFI/Kryzen/grub -c configs/grub-installed.cfg \
-		$(GRUB_BOOT_MODS) biosdisk vbe vga
+		$(GRUB_BOOT_MODS) biosdisk vbe vga chain ntldr
 
 $(BOOT_BUNDLE): $(INSTALLER_EFI) $(BIOS_CORE) configs/grub-installed-menu.cfg \
                 scripts/make_boot_bundle.py $(wildcard $(THEME_SRC)/* $(THEME_SRC)/icons/*)
@@ -198,6 +211,14 @@ run-voice: iso $(DISK_IMG)
 	rm -f $(VOICE_SOCKET)
 	$(PYTHON) tools/run_qemu_voice.py --socket $(VOICE_SOCKET) -- \
 		$(QEMU) $(QEMU_FLAGS) $(QEMU_DISPLAY) -serial unix:$(VOICE_SOCKET),server,nowait
+
+# Online models for the AI (Settings > Assistant > Online model): the
+# official Anthropic SDK for Claude, in its own small venv. OpenAI-compatible
+# services need nothing extra. API keys are entered in Settings and kept in
+# ~/.config/kryzen/online.json on this host.
+online-install:
+	test -x tools/online-venv/bin/python || $(PYTHON) -m venv tools/online-venv
+	tools/online-venv/bin/pip install --upgrade anthropic
 
 # Install the host-side speech software (about 4 GB, CPU-only PyTorch):
 #   tools/voice-venv   Chatterbox, which clones your voice (Python 3.14)
@@ -284,6 +305,10 @@ iso: kernel.elf $(BOOT_BUNDLE)
 	mkdir -p $(ISO_DIR)/boot/grub build
 	cp configs/grub.cfg $(ISO_DIR)/boot/grub/grub.cfg
 	cp $(BOOT_BUNDLE) $(ISO_DIR)/boot/kryzen-boot.tar
+	# A hard link, not a copy: the payload is large and grub-mkrescue reads
+	# it in place, so a second copy would need all that space again.
+	if [ -s $(LAYERS_TAR) ]; then cp -l $(LAYERS_TAR) $(ISO_DIR)/boot/kryzen-layers.tar 2>/dev/null || cp $(LAYERS_TAR) $(ISO_DIR)/boot/kryzen-layers.tar; \
+		echo "Including the built-in software ($$(du -h $(LAYERS_TAR) | cut -f1))"; fi
 	rm -rf $(GRUB_THEME_DIR)
 	mkdir -p $(GRUB_THEME_DIR)
 	cp -r $(THEME_SRC)/. $(GRUB_THEME_DIR)/
@@ -296,11 +321,22 @@ iso: kernel.elf $(BOOT_BUNDLE)
 		exit 1; \
 	fi
 
+# Collect the software that ships inside the OS: the Debian command line,
+# compilers and languages, the X server, Wine and the Tor Browser release.
+# Needs this machine's internet connection and about 1 GB of disk. Run it
+# once, then `make iso`. Smaller: make layers LAYERS_FLAGS=--no-wine
+layers:
+	$(PYTHON) tools/build_layers.py -o $(LAYERS_TAR) $(LAYERS_FLAGS)
+
 iso-models: kernel.elf $(BOOT_BUNDLE)
 	$(PYTHON) scripts/sync_models.py
 	mkdir -p $(ISO_DIR)/boot/grub build
 	cp configs/grub.cfg $(ISO_DIR)/boot/grub/grub.cfg
 	cp $(BOOT_BUNDLE) $(ISO_DIR)/boot/kryzen-boot.tar
+	# A hard link, not a copy: the payload is large and grub-mkrescue reads
+	# it in place, so a second copy would need all that space again.
+	if [ -s $(LAYERS_TAR) ]; then cp -l $(LAYERS_TAR) $(ISO_DIR)/boot/kryzen-layers.tar 2>/dev/null || cp $(LAYERS_TAR) $(ISO_DIR)/boot/kryzen-layers.tar; \
+		echo "Including the built-in software ($$(du -h $(LAYERS_TAR) | cut -f1))"; fi
 	rm -rf $(GRUB_THEME_DIR)
 	mkdir -p $(GRUB_THEME_DIR)
 	cp -r $(THEME_SRC)/. $(GRUB_THEME_DIR)/

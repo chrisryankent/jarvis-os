@@ -6,6 +6,9 @@
 
 enum {
     INST_WELCOME,
+    INST_LICENSE,
+    INST_LANGUAGE,
+    INST_TIMEZONE,
     INST_CHECKS,
     INST_DISKS,
     INST_LAYOUT,
@@ -26,8 +29,62 @@ typedef struct {
     uint64_t end;
 } installer_gap_t;
 
+/* Languages offered at install time. Kryzen's own screens are written in
+ * English; what this choice really sets is the system locale the Linux layer
+ * and its programs run under, plus sensible keyboard and time zone defaults. */
+typedef struct {
+    const char *name;        /* shown in the list */
+    const char *locale;      /* LANG= for the Linux layer */
+    const char *kbd;         /* keyboard layout id to preselect */
+    int         tz;          /* index into installer_zones */
+} installer_lang_t;
+
+static const installer_lang_t installer_langs[] = {
+    { "English (United States)", "en_US.UTF-8", "us", 5 },
+    { "English (United Kingdom)", "en_GB.UTF-8", "uk", 8 },
+    { "Deutsch (German)",        "de_DE.UTF-8", "de", 9 },
+    { "Francais (French)",       "fr_FR.UTF-8", "fr", 9 },
+    { "Espanol (Spanish)",       "es_ES.UTF-8", "es", 9 },
+};
+#define INSTALLER_LANG_COUNT ((int)(sizeof(installer_langs) / sizeof(installer_langs[0])))
+
+typedef struct { const char *name; int32_t offset; } installer_zone_t;
+
+/* Whole-hour zones, enough to cover the inhabited world without a tzdata
+ * database. Daylight saving is not applied: the owner picks the offset in
+ * force where they are. */
+static const installer_zone_t installer_zones[] = {
+    { "UTC-10:00  Hawaii",                          -10 * 3600 },
+    { "UTC-08:00  Pacific Time (US & Canada)",       -8 * 3600 },
+    { "UTC-07:00  Mountain Time (US & Canada)",      -7 * 3600 },
+    { "UTC-06:00  Central Time (US & Canada)",       -6 * 3600 },
+    { "UTC-05:00  Eastern Time (US & Canada)",       -5 * 3600 },
+    { "UTC-04:00  Atlantic, Santiago",               -4 * 3600 },
+    { "UTC-03:00  Sao Paulo, Buenos Aires",          -3 * 3600 },
+    { "UTC+00:00  London, Lisbon, Accra",                     0 },
+    { "UTC+01:00  Berlin, Paris, Madrid, Lagos",      1 * 3600 },
+    { "UTC+02:00  Cairo, Johannesburg, Athens",       2 * 3600 },
+    { "UTC+03:00  Nairobi, Kampala, Moscow",          3 * 3600 },
+    { "UTC+04:00  Dubai, Baku",                       4 * 3600 },
+    { "UTC+05:30  India",                       5 * 3600 + 1800 },
+    { "UTC+07:00  Bangkok, Jakarta",                  7 * 3600 },
+    { "UTC+08:00  Singapore, Beijing, Perth",         8 * 3600 },
+    { "UTC+09:00  Tokyo, Seoul",                      9 * 3600 },
+    { "UTC+10:00  Sydney, Brisbane",                 10 * 3600 },
+    { "UTC+12:00  Auckland",                         12 * 3600 },
+};
+#define INSTALLER_ZONE_COUNT ((int)(sizeof(installer_zones) / sizeof(installer_zones[0])))
+
+#define INSTALLER_LIST_ROWS 8          /* rows visible in a scrolling list */
+
 static struct {
     int page;
+    int lang;                  /* installer_langs index */
+    int kbd;                   /* kbd_layout_* index */
+    int zone;                  /* installer_zones index */
+    int zone_top;              /* first visible row of the zone list */
+    int accepted;              /* the terms were accepted */
+    char kbd_try[48];          /* the try-the-layout box on the language page */
     int disk_count;
     int selected;
     int efi_size_mb;
@@ -230,6 +287,9 @@ static void installer_draw(void)
 
     const char *title = "Install Kryzen OS";
     const char *detail = "Install a bootable system on your computer";
+    if (ins.page == INST_LICENSE) { title = "Terms and privacy"; detail = "What Kryzen OS does, and what it does not do"; }
+    if (ins.page == INST_LANGUAGE) { title = "Language and keyboard"; detail = "Choose the system language and the layout of your keyboard"; }
+    if (ins.page == INST_TIMEZONE) { title = "Where are you?"; detail = "Pick the time zone this computer keeps"; }
     if (ins.page == INST_CHECKS) { title = "System check"; detail = "Checking installer media and available storage"; }
     if (ins.page == INST_DISKS) { title = "Choose a drive"; detail = "Select the internal drive for Kryzen OS"; }
     if (ins.page == INST_LAYOUT) { title = "Choose a partition layout"; detail = "Use a guided erase or install into GPT free space"; }
@@ -259,6 +319,76 @@ static void installer_draw(void)
         ins_button(x + w - 388, by, 150, 42, "Try Kryzen", 0, 1);
         ins_button(bx, by, 180, 42, "Install", 1, 1);
         break;
+
+    case INST_LICENSE:
+        fs_card(x + 42, y + 108, w - 84, 300, 0);
+        fb_text(x + 68, y + 126, "Kryzen OS terms", FS_WHITE, FONT_UI_BOLD);
+        fs_paragraph(x + 68, y + 154, w - 136,
+                     "Kryzen OS is provided as it is, with no warranty. The guided install erases the drive you "
+                     "choose, and you are responsible for having a copy of anything on it that matters.", FS_DIM, FONT_UI, 20);
+        fb_text(x + 68, y + 220, "Privacy", FS_WHITE, FONT_UI_BOLD);
+        fs_paragraph(x + 68, y + 248, w - 136,
+                     "Kryzen OS collects no telemetry and sends nothing about you anywhere. It starts with no AI: "
+                     "nothing listens to the microphone until you set one up yourself in Settings.", FS_DIM, FONT_UI, 20);
+        fs_paragraph(x + 68, y + 314, w - 136,
+                     "The Debian packages and the Tor Browser built into this media keep their own licences, which "
+                     "are installed alongside them.", FS_DIM, FONT_UI, 20);
+        fs_chip(x + 54, y + 426, 26, 26, "", ins.accepted);
+        if (ins.accepted) glyph_draw(GLYPH_CHECK, x + 58, y + 430, 18, T(OK), 0);
+        fb_text(x + 92, y + 430, "I accept these terms", ins.accepted ? FS_WHITE : FS_DIM, FONT_UI);
+        ins_button(x + 28, by, 110, 42, "Back", 0, 1);
+        ins_button(bx, by, 180, 42, "Continue", 1, ins.accepted);
+        break;
+
+    case INST_LANGUAGE: {
+        fb_text(x + 52, y + 110, "System language", FS_WHITE, FONT_UI_BOLD);
+        for (int i = 0; i < INSTALLER_LANG_COUNT; i++) {
+            int ry = y + 136 + i * 34;
+            fs_card(x + 42, ry, (w - 100) / 2, 30, i == ins.lang);
+            fs_t13(x + 60, ry + 7, installer_langs[i].name, i == ins.lang ? FS_WHITE : FS_DIM);
+        }
+        int kx = x + 42 + (w - 100) / 2 + 16;
+        fb_text(kx + 10, y + 110, "Keyboard layout", FS_WHITE, FONT_UI_BOLD);
+        for (int i = 0; i < kbd_layout_count(); i++) {
+            int ry = y + 136 + i * 34;
+            fs_card(kx, ry, (w - 100) / 2, 30, i == ins.kbd);
+            fs_t13(kx + 18, ry + 7, kbd_layout_name(i), i == ins.kbd ? FS_WHITE : FS_DIM);
+        }
+        fs_card(x + 42, y + 330, w - 84, 76, 0);
+        fs_t13(x + 64, y + 346, "Type here to try the layout:", FS_DIM);
+        fs_field(x + 64, y + 368, w - 128, 30, ins.kbd_try, (int)strlen(ins.kbd_try), 0,
+                 "the keys you press appear here", 1, -1);
+        fs_fit13(x + 54, y + 424, w - 108,
+                 "Kryzen's own screens are in English. The language sets the locale the Linux layer and its "
+                 "programs run under.", FS_FAINT);
+        ins_button(x + 28, by, 110, 42, "Back", 0, 1);
+        ins_button(bx, by, 180, 42, "Time zone", 1, 1);
+        break;
+    }
+
+    case INST_TIMEZONE: {
+        for (int r = 0; r < INSTALLER_LIST_ROWS; r++) {
+            int i = ins.zone_top + r;
+            if (i >= INSTALLER_ZONE_COUNT) break;
+            int ry = y + 110 + r * 34;
+            fs_card(x + 42, ry, w - 84, 30, i == ins.zone);
+            fs_t13(x + 64, ry + 7, installer_zones[i].name, i == ins.zone ? FS_WHITE : FS_DIM);
+        }
+        fs_chip(x + 42, y + 392, 110, 28, "Earlier", ins.zone_top > 0);
+        fs_chip(x + 162, y + 392, 110, 28, "Later",
+                ins.zone_top + INSTALLER_LIST_ROWS < INSTALLER_ZONE_COUNT);
+        {
+            char line[112];
+            int32_t off = installer_zones[ins.zone].offset;
+            int mins = (off < 0 ? -off : off) / 60;
+            snprintf(line, sizeof(line), "The clock will read UTC%c%02d:%02d.",
+                     off < 0 ? '-' : '+', mins / 60, mins % 60);
+            fs_t13(x + 54, y + 434, line, FS_DIM);
+        }
+        ins_button(x + 28, by, 110, 42, "Back", 0, 1);
+        ins_button(bx, by, 180, 42, "Check system", 1, 1);
+        break;
+    }
 
     case INST_CHECKS: {
         int kernel_ok, efi_ok, bios_ok;
@@ -463,7 +593,14 @@ static void installer_draw(void)
                     fs_t13(x + 68, y + 326, "Drive space beyond 64 GB remains unallocated.", FS_DIM);
             }
         }
-        fs_t13(x + 52, y + 442, "The installer reads back and verifies every installed boot file.", FS_DIM);
+        {   /* everything chosen on the way here, in one place */
+            char line[160];
+            snprintf(line, sizeof(line), "Language: %s  \x80  Keyboard: %s  \x80  Time zone: %s",
+                     installer_langs[ins.lang].name, kbd_layout_name(ins.kbd),
+                     installer_zones[ins.zone].name);
+            fs_fit13(x + 52, y + 442, w - 104, line, FS_DIM);
+        }
+        fs_t13(x + 52, y + 466, "The installer reads back and verifies every installed boot file.", FS_DIM);
         ins_button(x + 28, by, 110, 42, "Back", 0, 1);
         ins_button(bx, by, 180, 42, ins.manual ? "Install in free space" : "Erase and install", 1, 1);
         break;
@@ -502,12 +639,47 @@ static void installer_draw(void)
     }
 }
 
+/* Picking a language preselects the keyboard and zone that usually go with
+ * it; both stay changeable on their own pages. */
+static void installer_pick_language(int i)
+{
+    if (i < 0 || i >= INSTALLER_LANG_COUNT) return;
+    ins.lang = i;
+    ins.kbd = kbd_layout_by_id(installer_langs[i].kbd);
+    kbd_layout_set(ins.kbd);
+    ins.zone = installer_langs[i].tz;
+    if (ins.zone >= INSTALLER_ZONE_COUNT) ins.zone = 0;
+    ins.zone_top = ins.zone - INSTALLER_LIST_ROWS / 2;
+    if (ins.zone_top > INSTALLER_ZONE_COUNT - INSTALLER_LIST_ROWS)
+        ins.zone_top = INSTALLER_ZONE_COUNT - INSTALLER_LIST_ROWS;
+    if (ins.zone_top < 0) ins.zone_top = 0;
+    ins.kbd_try[0] = 0;
+}
+
+static void installer_pick_keyboard(int i)
+{
+    if (i < 0 || i >= kbd_layout_count()) return;
+    ins.kbd = i;
+    kbd_layout_set(i);          /* live: the try box types in the new layout */
+    ins.kbd_try[0] = 0;
+}
+
+/* Saved so the installed system starts in the same language, layout and zone. */
+static void installer_save_choices(void)
+{
+    setting_set("language", installer_langs[ins.lang].locale);
+    setting_set("kbd_layout", kbd_layout_id_of(ins.kbd));
+    kbd_layout_set(ins.kbd);
+    sys_set_tz_offset(installer_zones[ins.zone].offset);
+}
+
 static void installer_on_show(void)
 {
     memset(&ins, 0, sizeof(ins));
     ins.page = INST_WELCOME;
     ins.selected = -1;
     ins.efi_size_mb = 512;
+    installer_pick_language(0);
     installer_scan_disks();
 }
 
@@ -554,6 +726,38 @@ static void installer_run_selected(void)
 
 static void installer_input(uint32_t key, char ch)
 {
+    if (ins.page == INST_LANGUAGE) {
+        if (key == 0x102) { installer_pick_language(ins.lang > 0 ? ins.lang - 1 : 0); }
+        else if (key == 0x103) { installer_pick_language(ins.lang + 1 < INSTALLER_LANG_COUNT ? ins.lang + 1 : ins.lang); }
+        else if (key == 0x104) { installer_pick_keyboard(ins.kbd > 0 ? ins.kbd - 1 : 0); }
+        else if (key == 0x105) { installer_pick_keyboard(ins.kbd + 1 < kbd_layout_count() ? ins.kbd + 1 : ins.kbd); }
+        else if (key == 10) ins.page = INST_TIMEZONE;
+        else if (key == 0x101) ins.page = INST_LICENSE;
+        else if (key == '\b') { size_t n = strlen(ins.kbd_try); if (n) ins.kbd_try[n - 1] = 0; }
+        else if (ch >= ' ' && ch < 127) {       /* the try-the-layout box */
+            size_t n = strlen(ins.kbd_try);
+            if (n + 1 < sizeof(ins.kbd_try)) { ins.kbd_try[n] = ch; ins.kbd_try[n + 1] = 0; }
+        }
+        ui_shell_draw_frame();
+        return;
+    }
+    if (ins.page == INST_TIMEZONE) {
+        if (key == 0x102 && ins.zone > 0) ins.zone--;
+        else if (key == 0x103 && ins.zone + 1 < INSTALLER_ZONE_COUNT) ins.zone++;
+        else if (key == 10) { installer_save_choices(); ins.page = INST_CHECKS; }
+        else if (key == 0x101) ins.page = INST_LANGUAGE;
+        if (ins.zone < ins.zone_top) ins.zone_top = ins.zone;
+        if (ins.zone >= ins.zone_top + INSTALLER_LIST_ROWS) ins.zone_top = ins.zone - INSTALLER_LIST_ROWS + 1;
+        ui_shell_draw_frame();
+        return;
+    }
+    if (ins.page == INST_LICENSE) {
+        if (key == ' ') ins.accepted = !ins.accepted;
+        else if (key == 10 && ins.accepted) ins.page = INST_LANGUAGE;
+        else if (key == 0x101) ins.page = INST_WELCOME;
+        ui_shell_draw_frame();
+        return;
+    }
     (void)ch;
     if (ins.page == INST_DISKS) {
         if (key == 0x102 && ins.selected > 0) installer_select_disk(ins.selected - 1);
@@ -566,7 +770,7 @@ static void installer_input(uint32_t key, char ch)
         ins.gap_selected = (ins.gap_selected + 1) % ins.gap_count;
         ins.data_size_gb = 0;
     } else if (key == 10) {
-        if (ins.page == INST_WELCOME) ins.page = INST_CHECKS;
+        if (ins.page == INST_WELCOME) ins.page = INST_LICENSE;
         else if (ins.page == INST_CHECKS) { if (installer_ready(NULL, NULL, NULL)) { installer_scan_disks(); ins.page = INST_DISKS; } }
         else if (ins.page == INST_LAYOUT &&
                  (ins.manual ? installer_manual_data_mb() >= 1024 :
@@ -574,7 +778,7 @@ static void installer_input(uint32_t key, char ch)
             ins.page = INST_REVIEW;
         else if (ins.page == INST_REVIEW) installer_run_selected();
     } else if (key == 0x101) {
-        if (ins.page == INST_CHECKS) ins.page = INST_WELCOME;
+        if (ins.page == INST_CHECKS) ins.page = INST_TIMEZONE;
         else if (ins.page == INST_DISKS) ins.page = INST_CHECKS;
         else if (ins.page == INST_LAYOUT) ins.page = INST_DISKS;
         else if (ins.page == INST_REVIEW) ins.page = INST_LAYOUT;
@@ -593,10 +797,42 @@ static void installer_click(int mx, int my)
     }
     if (ins.page == INST_WELCOME) {
         if (ui_hit(mx, my, x + w - 388, by, 150, 42)) { ui_shell_unlock_desktop(); return; }
-        if (ui_hit(mx, my, bx, by, 180, 42)) ins.page = INST_CHECKS;
+        if (ui_hit(mx, my, bx, by, 180, 42)) ins.page = INST_LICENSE;
     } else if (ins.page == INST_CHECKS) {
-        if (ui_hit(mx, my, x + 28, by, 110, 42)) ins.page = INST_WELCOME;
+        if (ui_hit(mx, my, x + 28, by, 110, 42)) ins.page = INST_TIMEZONE;
         else if (ui_hit(mx, my, bx, by, 180, 42) && installer_ready(NULL, NULL, NULL)) { installer_scan_disks(); ins.page = INST_DISKS; }
+    } else if (ins.page == INST_LICENSE) {
+        if (ui_hit(mx, my, x + 54, y + 426, 240, 26)) ins.accepted = !ins.accepted;
+        else if (ui_hit(mx, my, x + 28, by, 110, 42)) ins.page = INST_WELCOME;
+        else if (ui_hit(mx, my, bx, by, 180, 42) && ins.accepted) ins.page = INST_LANGUAGE;
+    } else if (ins.page == INST_LANGUAGE) {
+        int half = (w - 100) / 2, kx = x + 42 + half + 16;
+        int hit = 0;
+        for (int i = 0; i < INSTALLER_LANG_COUNT; i++)
+            if (ui_hit(mx, my, x + 42, y + 136 + i * 34, half, 30)) { installer_pick_language(i); hit = 1; }
+        for (int i = 0; !hit && i < kbd_layout_count(); i++)
+            if (ui_hit(mx, my, kx, y + 136 + i * 34, half, 30)) { installer_pick_keyboard(i); hit = 1; }
+        if (!hit && ui_hit(mx, my, x + 28, by, 110, 42)) ins.page = INST_LICENSE;
+        else if (!hit && ui_hit(mx, my, bx, by, 180, 42)) ins.page = INST_TIMEZONE;
+    } else if (ins.page == INST_TIMEZONE) {
+        int hit = 0;
+        for (int r = 0; r < INSTALLER_LIST_ROWS; r++) {
+            int i = ins.zone_top + r;
+            if (i < INSTALLER_ZONE_COUNT && ui_hit(mx, my, x + 42, y + 110 + r * 34, w - 84, 30)) {
+                ins.zone = i;
+                hit = 1;
+            }
+        }
+        if (!hit && ui_hit(mx, my, x + 42, y + 392, 110, 28)) {
+            ins.zone_top -= INSTALLER_LIST_ROWS;
+            if (ins.zone_top < 0) ins.zone_top = 0;
+        } else if (!hit && ui_hit(mx, my, x + 162, y + 392, 110, 28)) {
+            if (ins.zone_top + INSTALLER_LIST_ROWS < INSTALLER_ZONE_COUNT)
+                ins.zone_top += INSTALLER_LIST_ROWS;
+            if (ins.zone_top > INSTALLER_ZONE_COUNT - INSTALLER_LIST_ROWS)
+                ins.zone_top = INSTALLER_ZONE_COUNT - INSTALLER_LIST_ROWS;
+        } else if (!hit && ui_hit(mx, my, x + 28, by, 110, 42)) ins.page = INST_LANGUAGE;
+        else if (!hit && ui_hit(mx, my, bx, by, 180, 42)) { installer_save_choices(); ins.page = INST_CHECKS; }
     } else if (ins.page == INST_DISKS) {
         if (ui_hit(mx, my, x + 28, by, 110, 42)) ins.page = INST_CHECKS;
         else if (ui_hit(mx, my, x + 150, by, 110, 42)) installer_scan_disks();

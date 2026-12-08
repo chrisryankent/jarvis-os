@@ -1367,19 +1367,29 @@ void notepad_open_file(const char *path)
  *   new      empty document (unsaved changes are kept unless discard)
  *   undo / redo / select_all / clear / close / status
  * ========================================================================== */
+/* What a person would say about the document now. */
 static void np_ai_status(char *out, size_t n)
 {
-    int line, col;
-    line_col(np.caret, &line, &col);
-    snprintf(out, n, "Notepad: %s%s, %u characters, caret at line %d.%s", np.path[0] ? np.path : "Untitled",
-             np.modified ? " (unsaved changes)" : " (saved)", (unsigned)np.len, line,
-             np.dialog == DLG_UNSAVED ? " It is asking whether to save the changes." :
-             np.dialog == DLG_SAVEAS ? " The Save As dialog is open." : "");
+    int lines = np.len ? 1 : 0;
+    for (size_t i = 0; i < np.len; i++) if (np.text[i] == '\n') lines++;
+    const char *name = np.path[0] ? doc_name() : "the new document";
+    if (!np.len) snprintf(out, n, "Notepad is open with %s, which is empty.", name);
+    else snprintf(out, n, "Notepad now has %d line%s of text in %s%s.", lines, lines == 1 ? "" : "s", name,
+                  np.modified ? (np.path[0] ? ", not saved yet" : ", not saved yet") : ", saved");
+    if (np.dialog == DLG_UNSAVED) snprintf(out + strlen(out), n - strlen(out), " It is asking whether to save the changes.");
 }
 
 int notepad_ai(const char *action, const char *text, const char *path, int discard, char *out, size_t n)
 {
     out[0] = 0;
+    /* names a model may use for the same actions */
+    static const struct { const char *from, *to; } alias[] = {
+        { "type_text", "type" }, { "insert_text", "type" }, { "write_text", "type" }, { "enter", "type" }, { "add", "append" },
+        { "set_text", "write" }, { "replace", "write" }, { "save_file", "save" }, { "saveas", "save_as" }, { "rename", "save_as" },
+        { "open_file", "open" }, { "read_text", "read" }, { "get_text", "read" }, { "new_file", "new" }, { "exit", "close" },
+    };
+    for (size_t i = 0; i < sizeof(alias) / sizeof(alias[0]); i++)
+        if (!strcmp(action, alias[i].from)) { action = alias[i].to; break; }
     if (!np_is_open()) desktop_app_launch(desktop_app_find("Notepad"));
     if (!np_is_open()) { snprintf(out, n, "error: Notepad could not be opened"); return -1; }
     wm_set_focused(np.window);
@@ -1423,7 +1433,7 @@ int notepad_ai(const char *action, const char *text, const char *path, int disca
         if (np.dialog == DLG_SAVEAS || np.dialog == DLG_UNSAVED) np.dialog = DLG_NONE;
         rc = save_to(p);
         if (rc) { snprintf(out, n, "error: Notepad could not save %s (read-only drive, protected folder or disk full)", p); return -1; }
-        snprintf(out, n, "Saved %s (%u characters). Notepad now shows \"%s\".", np.path, (unsigned)np.len, doc_name());
+        snprintf(out, n, "Saved %s.", np.path);
         desktop_invalidate();
         return 0;
     } else if (!strcmp(action, "new")) {

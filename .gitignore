@@ -16,6 +16,8 @@ Thumbs.db
 # Environment and secrets
 .env
 .env.*
+# generated from .env by tools/gen_builtin_keys.py: holds the built-in API keys
+kernel/builtin_keys.h
 !.env.example
 
 # Dependencies and build output
@@ -103,3 +105,4 @@ tools/voice-venv/
 user/*.elf
 storage/
 tools/kokoro-venv/
+tools/online-venv/

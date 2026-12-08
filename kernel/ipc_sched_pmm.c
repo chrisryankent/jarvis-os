@@ -154,7 +154,7 @@ ipc_message_t ipc_recv_type(uint8_t type)
  * Locking: single CPU, so "interrupts off" is the kernel lock. Every entry
  * point saves the interrupt flag, disables interrupts, and restores it.
  * ============================================================================ */
-#define MAX_PROCESSES   64
+#define MAX_PROCESSES   512             /* every Linux thread is one (Firefox runs hundreds) */
 #define PROC_STACK_SIZE 65536
 #define MAILBOX_SIZE    8
 #define MAX_MUTEXES     32
@@ -183,7 +183,7 @@ typedef struct process {
     uint64_t       fs_base;         /* user TLS pointer (Linux arch_prctl) */
     struct { uint32_t from; uint64_t value; } mailbox[MAILBOX_SIZE];
     int            mail_head, mail_count;
-    uint8_t        stack[PROC_STACK_SIZE];
+    uint8_t       *stack;           /* PROC_STACK_SIZE, allocated when the slot is first used, kept for reuse (last field: spawn's memset keeps it) */
 } process_t;
 
 enum { PROC_WAIT_NONE = 0, PROC_WAIT_MUTEX, PROC_WAIT_SEM, PROC_WAIT_MAIL };
@@ -217,6 +217,7 @@ static uint32_t quantum_ticks_for(proc_prio_t prio)
 
 static uint64_t proc_stack_top(process_t *p)
 {
+    if (!p->stack) return 0;                /* process 1 runs on the boot stack */
     return (uint64_t)(p->stack + PROC_STACK_SIZE) & ~0xFULL;
 }
 
@@ -317,7 +318,7 @@ static void schedule(void)
 
     /* Interrupts and system calls arriving from user mode must land on the
      * next process's own kernel stack. */
-    usermode_set_kernel_stack(proc_stack_top(next));
+    if (proc_stack_top(next)) usermode_set_kernel_stack(proc_stack_top(next));
 
     /* Enter the next process's address space. Kernel memory (including both
      * stacks) is mapped identically in all of them. */
@@ -326,6 +327,16 @@ static void schedule(void)
     __asm__ volatile ("mov %%cr3, %0" : "=r"(have));
     if (want && (have & ~0xFFFULL) != want)
         __asm__ volatile ("mov %0, %%cr3" : : "r"(want) : "memory");
+
+    /* Thread-local storage of user programs (glibc: errno, the stack
+     * protector's canary) lives at the FS base, which belongs to the
+     * process. User code can only change it through arch_prctl, which
+     * keeps p->fs_base up to date, so loading the next one is enough.
+     * Without this, two Linux programs running at once (a parent and the
+     * child it forked) used each other's TLS. */
+    if (next->fs_base != prev->fs_base)
+        __asm__ volatile ("wrmsr" :: "c"(0xC0000100), "a"((uint32_t)next->fs_base),
+                          "d"((uint32_t)(next->fs_base >> 32)));
 
     context_switch_asm(&prev->rsp, &next->rsp);
 }
@@ -410,7 +421,13 @@ uint32_t proc_spawn(const char *name, void (*fn)(void), int prio, uint32_t flags
         return 0;
     }
 
-    /* everything except the (large) stack */
+    if (!p->stack) p->stack = (uint8_t *)kmalloc_large(PROC_STACK_SIZE);
+    if (!p->stack) {
+        irq_restore(irq);
+        terminal_printf("[SCHED] Cannot create process %s: no memory for its stack\n", name);
+        return 0;
+    }
+    /* everything except the stack */
     memset(p, 0, offsetof(process_t, stack));
     p->pid = next_pid++;
     p->ppid = current_proc ? current_proc->pid : 0;
@@ -471,6 +488,13 @@ void kthread_sleep(uint32_t ticks)
     irq_restore(irq);
 }
 
+/* Ends a sleep early (a Linux futex wake: the thread runs at its next turn). */
+void proc_wake_early(uint32_t pid)
+{
+    process_t *p = proc_by_pid(pid);
+    if (p && p->state == PROC_SLEEPING) p->wake_tick = 0;
+}
+
 /* Wake process 1 early (keyboard / mouse input should not wait for a tick). */
 void scheduler_wake_main(void)
 {
@@ -485,7 +509,7 @@ uint32_t kthread_current_pid(void)
 
 /* Exit codes of finished processes, kept until the parent collects them
  * with proc_wait() (or until 32 newer exits push them out). */
-#define EXIT_RECORDS 32
+#define EXIT_RECORDS 128
 static struct { uint32_t pid, ppid; int code; } g_exits[EXIT_RECORDS];
 static int g_exit_next = 0;
 
@@ -524,6 +548,61 @@ int proc_wait(uint32_t pid, int *code)
     }
 }
 
+/* Linux wait4/waitpid: waits for a child of `parent` (want > 0: that one;
+ * otherwise any) to finish. Returns 1 with its pid and code, 0 if none has
+ * finished yet and nohang is set, -1 if there is no such child. The record
+ * is consumed, like a reaped zombie. */
+int proc_wait_child(uint32_t parent, int32_t want, int nohang, uint32_t *pid_out, int *code_out)
+{
+    int noted = 0;
+    for (;;) {
+        uint64_t irq = irq_save();
+        for (int i = 0; i < EXIT_RECORDS; i++) {
+            if (!g_exits[i].pid || g_exits[i].ppid != parent) continue;
+            if (want > 0 && g_exits[i].pid != (uint32_t)want) continue;
+            if (pid_out) *pid_out = g_exits[i].pid;
+            if (code_out) *code_out = g_exits[i].code;
+            g_exits[i].pid = 0;
+            irq_restore(irq);
+            if (noted) proc_set_note(0);
+            return 1;
+        }
+        int running = 0;
+        for (int i = 0; i < MAX_PROCESSES && !running; i++) {
+            process_t *p = &proc_pool[i];
+            if (p->pid && p->state != PROC_ZOMBIE && p->ppid == parent && (want <= 0 || p->pid == (uint32_t)want))
+                running = 1;
+        }
+        irq_restore(irq);
+        if (!running) {
+            if (noted) proc_set_note(0);
+            return -1;
+        }
+        if (nohang) return 0;
+        if (!noted) { proc_set_note("child process"); noted = 1; }
+        kthread_sleep(1);
+    }
+}
+
+/* Renames the calling process (Linux execve: it becomes another program). */
+void proc_set_name(const char *name)
+{
+    if (current_proc && name) {
+        strncpy(current_proc->name, name, sizeof(current_proc->name) - 1);
+        current_proc->name[sizeof(current_proc->name) - 1] = 0;
+    }
+}
+
+/* The calling process shares its address space with its parent (Linux
+ * vfork / clone with CLONE_VM): when it ends, the space must be left alone,
+ * it is still the parent's. Cleared again when it gets its own (execve). */
+void proc_set_shared_vm(int on)
+{
+    if (!current_proc) return;
+    if (on) current_proc->flags |= PROC_FLAG_SHARED_VM;
+    else current_proc->flags &= ~PROC_FLAG_SHARED_VM;
+}
+
 /* Shown in Task Manager as "Waiting: <note>" while it is set. */
 void proc_set_note(const char *note)
 {
@@ -552,11 +631,18 @@ uint32_t proc_parent(uint32_t pid)
     return 0;
 }
 
+void linux_group_ending(uint32_t pid);   /* kernel/linux.c: end a program's other threads */
+
 /* Release everything a dying process holds so nobody waits on it forever. */
 static void proc_release_resources(process_t *p)
 {
     devmgr_release_all(p->pid);         /* devices it had claimed */
-    if (p->vm_space) {
+    if (p->vm_space && !(p->flags & PROC_FLAG_SHARED_VM))
+        linux_group_ending(p->pid);     /* threads still running in this space go first */
+    if (p->vm_space && (p->flags & PROC_FLAG_SHARED_VM)) {
+        p->vm_space = 0;                /* its parent's: not ours to free */
+        p->cr3 = 0;
+    } else if (p->vm_space) {
         vm_space_destroy(p->vm_space);  /* returns its frames and swap slots */
         p->vm_space = 0;
         p->cr3 = 0;
@@ -631,9 +717,23 @@ const char *proc_current_name(void)
 /* A process did something illegal (bad memory access, divide by zero...).
  * Only that process dies; the rest of the system carries on. Called from
  * the exception handler with interrupts off; never returns. */
+/* The last crash, so the Terminal (and JARVIS) can say why a program
+ * stopped instead of it vanishing silently. */
+static uint32_t g_fault_pid;
+static char g_fault_reason[96];
+
+int proc_last_fault(uint32_t pid, char *out, size_t n)
+{
+    if (!pid || pid != g_fault_pid) return 0;
+    snprintf(out, n, "%s", g_fault_reason);
+    return 1;
+}
+
 void proc_fault_exit(const char *reason)
 {
     __asm__ volatile ("cli");
+    g_fault_pid = current_proc ? current_proc->pid : 0;
+    snprintf(g_fault_reason, sizeof(g_fault_reason), "%s", reason);
     terminal_printf("[FAULT] %s\n", reason);
     sched_note(reason);
     record_exit(current_proc, 139);         /* crashed */
@@ -646,6 +746,12 @@ void proc_fault_exit(const char *reason)
 /* ---- Control of other processes ------------------------------------------ */
 int proc_kill(uint32_t pid)
 {
+    return proc_kill_code(pid, 137);        /* like a shell reports a killed program */
+}
+
+/* Ends another process with the given exit code (Linux kill(): 0x100 | signal). */
+int proc_kill_code(uint32_t pid, int code)
+{
     uint64_t irq = irq_save();
     process_t *p = proc_by_pid(pid);
 
@@ -655,12 +761,12 @@ int proc_kill(uint32_t pid)
     }
     if (p == current_proc) {
         irq_restore(irq);
-        kthread_exit(137);
+        kthread_exit((uint64_t)code);
     }
 
     /* Not on the CPU (single core), so it can be removed on the spot. */
     terminal_printf("[SCHED] Process killed: %s (PID %u)\n", p->name, p->pid);
-    record_exit(p, 137);                    /* like a shell reports a killed program */
+    record_exit(p, code);
     proc_release_resources(p);
     p->state = PROC_ZOMBIE;
     p->pid = 0;
@@ -1079,10 +1185,70 @@ uint64_t pmm_alloc_frame(void)
     return 0; /* out of memory */
 }
 
+/* Extra references to a frame: shared memory (one page mapped into several
+ * processes, kernel/linux.c memfd_create / MAP_SHARED). A frame normally has
+ * one owner and no entry here; each pmm_ref_frame() adds an owner, and
+ * pmm_free_frame() frees the frame only when the last owner lets go. Only
+ * shared frames have entries, so a small hash table does. */
+#define FREF_SLOTS 131072
+static struct { uint32_t frame; uint32_t refs; } g_fref[FREF_SLOTS];    /* frame + 1, 0 = empty */
+static uint32_t g_fref_used;
+
+static int fref_find(uint32_t key)
+{
+    for (uint32_t i = (key * 2654435761u) & (FREF_SLOTS - 1), n = 0; n < FREF_SLOTS; i = (i + 1) & (FREF_SLOTS - 1), n++) {
+        if (g_fref[i].frame == key) return (int)i;
+        if (!g_fref[i].frame) return -1;
+    }
+    return -1;
+}
+
+/* Removes slot i, moving later entries of its run back (no tombstones). */
+static void fref_delete(uint32_t i)
+{
+    g_fref[i].frame = 0;
+    g_fref_used--;
+    for (uint32_t j = (i + 1) & (FREF_SLOTS - 1); g_fref[j].frame; j = (j + 1) & (FREF_SLOTS - 1)) {
+        uint32_t home = (g_fref[j].frame * 2654435761u) & (FREF_SLOTS - 1);
+        int between = i <= j ? (home > i && home <= j) : (home > i || home <= j);
+        if (between) continue;
+        g_fref[i] = g_fref[j];
+        g_fref[j].frame = 0;
+        i = j;
+    }
+}
+
+/* One more owner of this frame. 0 ok, -1 table full. */
+int pmm_ref_frame(uint64_t phys)
+{
+    uint64_t irqf = irq_save();
+    uint32_t key = (uint32_t)(phys / PAGE_SIZE) + 1;
+    int i = fref_find(key), rc = 0;
+    if (i >= 0) g_fref[i].refs++;
+    else if (g_fref_used >= FREF_SLOTS * 3 / 4) rc = -1;
+    else {
+        uint32_t s = (key * 2654435761u) & (FREF_SLOTS - 1);
+        while (g_fref[s].frame) s = (s + 1) & (FREF_SLOTS - 1);
+        g_fref[s].frame = key;
+        g_fref[s].refs = 1;
+        g_fref_used++;
+    }
+    irq_restore(irqf);
+    return rc;
+}
+
 void pmm_free_frame(uint64_t phys)
 {
     uint64_t irqf = irq_save();
     uint64_t f = phys / PAGE_SIZE;
+    if (g_fref_used) {                          /* shared: only one owner lets go */
+        int i = fref_find((uint32_t)f + 1);
+        if (i >= 0) {
+            if (--g_fref[i].refs == 0) fref_delete((uint32_t)i);
+            irq_restore(irqf);
+            return;
+        }
+    }
     if (f < total_frames && !pmm_is_free(f)) {
         pmm_set_free(f);
         free_frames++;
@@ -1098,9 +1264,23 @@ void pmm_get_stats(uint64_t *total, uint64_t *free_count)
     if (free_count) *free_count = free_frames;
 }
 
-/* Allocate N contiguous frames (for model pool DMA) */
+/* Allocate N contiguous frames (DMA buffers: the model pool, disk, network,
+ * audio and USB rings). Lowest fit, so DMA memory stays low.
+ *
+ * Interrupts are held off for the search: pmm_alloc_frame() may run from an
+ * interrupt handler, and without the lock it could hand out a frame inside
+ * the run this scan had already counted. The caller then got a DMA buffer
+ * overlapping live memory, and free_frames was decremented twice for it.
+ *
+ * Only sizeable regions are logged. Boot used to print one line per call —
+ * 132 of 240 boot log lines, 100 of them for a single page — which buried
+ * the real messages and cost real time on a serial console. */
+#define PMM_LOG_PAGES 64                      /* 256 KB and up */
+
 uint64_t pmm_alloc_contiguous(uint64_t pages)
 {
+    if (pages == 0) return 0;
+    uint64_t irqf = irq_save();
     uint64_t run_start = 0;
     uint64_t run_len   = 0;
 
@@ -1114,15 +1294,19 @@ uint64_t pmm_alloc_contiguous(uint64_t pages)
                     pmm_set_used(i);
                     free_frames--;
                 }
-                terminal_printf("[PMM] Contiguous alloc: %llu pages at 0x%llx\n",
-                    pages, run_start * PAGE_SIZE);
+                irq_restore(irqf);
+                if (pages >= PMM_LOG_PAGES)
+                    terminal_printf("[PMM] Contiguous alloc: %llu pages (%llu KB) at 0x%llx\n",
+                        pages, pages * PAGE_SIZE / 1024, run_start * PAGE_SIZE);
                 return run_start * PAGE_SIZE;
             }
         } else {
             run_len = 0;
         }
     }
-    terminal_puts("[PMM] WARN: Cannot allocate contiguous region\n");
+    irq_restore(irqf);
+    terminal_printf("[PMM] WARN: no contiguous region of %llu pages (%llu KB) is free\n",
+                    pages, pages * PAGE_SIZE / 1024);
     return 0;
 }
 

@@ -108,7 +108,7 @@ uint64_t syscall_handler(uint64_t nr,
 
     case 8: /* lseek(fd, offset, whence) */
         if (a1 < 3) return E_BADF;
-        { int r = vfs_lseek((int)a1, (int64_t)a2, (int)a3); return r < 0 ? E_INVAL : (uint64_t)r; }
+        { int64_t r = vfs_lseek((int)a1, (int64_t)a2, (int)a3); return r < 0 ? E_INVAL : (uint64_t)r; }
 
     case 61: /* wait4(pid, int *status, ...) : wait for a child to finish */
     {

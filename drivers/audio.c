@@ -15,6 +15,19 @@
  */
 
 #include "../kernel/kernel.h"
+#include <string.h>
+
+/* drivers/hda.c: Intel High Definition Audio, used when there is no AC97 */
+int    hda_init(pci_device_t *dev);
+size_t hda_capture(int16_t *out, size_t max);
+void   hda_flush_input(void);
+int    hda_mic_ready(void);
+int    hda_play(const int16_t *pcm, size_t frames);
+void   hda_play_poll(void);
+int    hda_playing(void);
+void   hda_play_stop(void);
+void   hda_set_volume(int pct);
+static int g_hda;                         /* the HDA driver is in use */
 
 /* ---- Intel HDA register offsets ----------------------------------------- */
 #define HDA_GCAP        0x00   /* Global capabilities    */
@@ -353,55 +366,43 @@ void audio_init(void)
         return;
     }
 
-    /* Map MMIO BAR0 */
-    uint64_t bar0 = hda->bar[0] & ~0xFULL; /* strip flags */
-
-    hda_base = (volatile uint8_t *)vmm_map_range(bar0, 0x4000,
-                    VMM_PROT_RW | VMM_PROT_NOCACHE);
-    if (!hda_base) {
-        terminal_puts("[AUDIO] HDA MMIO mapping failed; skipping\n");
+    /* Intel High Definition Audio: drivers/hda.c */
+    if (hda_init(hda) != 0) {
+        terminal_puts("[AUDIO] HDA codec could not be set up; PC speaker only\n");
         g_kstate.audio_ready = 0;
         g_kstate.mic_ready = 0;
         g_kstate.speaker_ready = speaker_output_ready;
         return;
     }
-
-    terminal_printf("[AUDIO] HDA MMIO at 0x%llx\n", bar0);
-
-    /* Reset controller */
-    hda_write32(HDA_GCTL, 0); /* assert reset */
-    for (volatile int i = 0; i < 100000; i++); /* wait */
-    hda_write32(HDA_GCTL, 1); /* deassert reset */
-    for (volatile int i = 0; i < 100000; i++); /* wait for codec settle */
-
-    /* Enable all interrupts */
-    hda_write32(HDA_INTCTL, 0x800000FF);
-
-    /*
-     * Full codec enumeration, widget path setup, DMA buffer allocation
-     * is a several-hundred-line process (verb commands via CORB/RIRB).
-     * In production: implement corb_send_verb() and rirb_read_response(),
-     * then enumerate codec nodes (widget types: DAC, ADC, mixer, pin).
-     *
-     * For now: zero ring buffers so speech threads start cleanly.
-     */
-    for (int i = 0; i < AUDIO_RING_FRAMES; i++) {
-        mic_ring[i] = 0;
-        spk_ring[i] = 0;
-    }
-
+    g_hda = 1;
+    hda_set_volume(80);                       /* Settings applies the saved volume */
     audio_ready = 1;
-    mic_capture_ready = 0;
+    mic_capture_ready = hda_mic_ready();
     speaker_output_ready = 1;
     g_kstate.audio_ready = 1;
     g_kstate.mic_ready = mic_capture_ready;
-    g_kstate.speaker_ready = speaker_output_ready;
-    terminal_puts("[AUDIO] HDA mapped; PC speaker output ready; microphone capture DMA is not wired yet\n");
+    g_kstate.speaker_ready = 1;
 }
 
 int audio_is_ready(void) { return audio_ready; }
 int audio_mic_is_ready(void) { return mic_capture_ready; }
 int audio_speaker_is_ready(void) { return speaker_output_ready; }
+
+/* A long tone (seconds), rising in pitch each second: checks that streaming
+ * playback stays continuous past the DMA ring ("speaker-test long"). */
+int audio_tone_test(int seconds)
+{
+    static int16_t t[16000 * 8];
+    if (seconds < 1) seconds = 1;
+    if (seconds > 8) seconds = 8;
+    for (int i = 0; i < 16000 * seconds; i++) {
+        int hz = 300 + 100 * (i / 16000);
+        int pos = (i * hz * 4) % 16000, ph = (i * hz * 4 / 16000) % 4;
+        int v = pos * 6000 / 16000;
+        t[i] = (int16_t)(ph == 0 ? v : ph == 1 ? 6000 - v : ph == 2 ? -v : v - 6000);
+    }
+    return audio_play_pcm16(t, (size_t)(16000 * seconds));
+}
 
 int audio_self_test(void)
 {
@@ -410,12 +411,21 @@ int audio_self_test(void)
         terminal_puts("[AUDIO] Trying PC speaker fallback tone anyway\n");
     }
 
-    float tone[160];
-    for (int i = 0; i < 160; i++)
-        tone[i] = (i % 20) < 10 ? 0.15f : -0.15f;
-    audio_write_frames(tone, 160);
+    /* half a second of 440 Hz (16 kHz samples), loud enough to notice */
+    static int16_t tone[8000];
+    for (int i = 0; i < 8000; i++) {
+        int ph = (i * 440 * 4 / 16000) % 4;                 /* triangle wave, 4 segments per cycle */
+        int pos = (i * 440 * 4) % 16000;
+        int v = pos * 6000 / 16000;
+        tone[i] = (int16_t)(ph == 0 ? v : ph == 1 ? 6000 - v : ph == 2 ? -v : v - 6000);
+    }
+    if (audio_play_pcm16(tone, 8000) != 0) {
+        float t[160];
+        for (int i = 0; i < 160; i++) t[i] = (i % 20) < 10 ? 0.15f : -0.15f;
+        audio_write_frames(t, 160);
+    }
     audio_speak_machine_text("speaker test");
-    terminal_puts("[AUDIO] Self-test queued 10ms test tone in speaker ring\n");
+    terminal_puts("[AUDIO] Self-test: 0.5 s tone queued\n");
     return 0;
 }
 
@@ -615,10 +625,11 @@ static int16_t float_to_i16(float s)
 static int g_audio_disabled = 0;         /* Device Manager */
 static int g_audio_volume = 80;
 
+static int g_play_on_early(void);
 static void ac97_queue_playback(const float *buf, size_t frames)
 {
-    if (!ac97_ready || g_audio_disabled || !buf || frames == 0)
-        return;
+    if (!ac97_ready || g_audio_disabled || !buf || frames == 0 || g_play_on_early())
+        return;                                  /* speech is streaming: it has the ring */
 
     uint8_t civ = ac97_bm_read8(AC97_PO_CIV) & (AC97_BDL_COUNT - 1);
     uint8_t idx = (uint8_t)((civ + 2) & (AC97_BDL_COUNT - 1));
@@ -649,9 +660,101 @@ static void ac97_queue_playback(const float *buf, size_t frames)
     ac97_bm_write8(AC97_PO_CR, AC97_CR_RPBM | AC97_CR_IOCE);
 }
 
+/* ---- Streaming playback (long speech) ------------------------------------
+ * ac97_queue_playback() fills the DMA ring once (at most ~3 s). Spoken answers
+ * from the online voice are longer, so this keeps up to PLAY_AHEAD periods of
+ * 100 ms queued ahead of the hardware and tops them up from the desktop loop
+ * (audio_playback_poll), then plays two periods of silence and stops. */
+#define PLAY_MAX    (AUDIO_SAMPLE_RATE * 90)
+#define PLAY_AHEAD  16
+
+static int16_t *g_play;
+static size_t   g_play_len, g_play_pos;
+static int      g_play_on, g_play_tail;
+static uint8_t  g_play_fill;                 /* next ring period to fill */
+
+static void play_fill_period(uint8_t idx)
+{
+    int16_t *dst = ac97_out_buf + ((size_t)idx * AC97_PERIOD_SAMPLES);
+    int frame = 0;
+    for (; frame < AC97_PERIOD_FRAMES && g_play_pos < g_play_len; frame++, g_play_pos++) {
+        dst[frame * 2] = g_play[g_play_pos];
+        dst[frame * 2 + 1] = g_play[g_play_pos];
+    }
+    if (frame < AC97_PERIOD_FRAMES && g_play_pos >= g_play_len) g_play_tail++;
+    for (; frame < AC97_PERIOD_FRAMES; frame++) { dst[frame * 2] = 0; dst[frame * 2 + 1] = 0; }
+}
+
+static void play_top_up(void)
+{
+    uint8_t civ = ac97_bm_read8(AC97_PO_CIV) & (AC97_BDL_COUNT - 1);
+    int added = 0;
+    while (((g_play_fill - civ) & (AC97_BDL_COUNT - 1)) < PLAY_AHEAD && g_play_tail < 2) {
+        play_fill_period(g_play_fill);
+        g_play_fill = (uint8_t)((g_play_fill + 1) & (AC97_BDL_COUNT - 1));
+        added = 1;
+    }
+    if (added) {
+        ac97_bm_write8(AC97_PO_LVI, (uint8_t)((g_play_fill + AC97_BDL_COUNT - 1) & (AC97_BDL_COUNT - 1)));
+        uint16_t sr = ac97_bm_read16(AC97_PO_SR);
+        ac97_clear_stream(AC97_PO_SR);
+        if (sr & AC97_SR_DCH) ac97_bm_write8(AC97_PO_CR, AC97_CR_RPBM | AC97_CR_IOCE);
+    }
+}
+
+int audio_play_pcm16(const int16_t *pcm, size_t frames)
+{
+    if (g_hda) return g_audio_disabled ? -1 : hda_play(pcm, frames);
+    if (!ac97_ready || g_audio_disabled || !pcm || !frames) return -1;
+    if (!g_play) g_play = (int16_t *)kmalloc_large(PLAY_MAX * sizeof(int16_t));
+    if (!g_play) return -1;
+    if (frames > PLAY_MAX) frames = PLAY_MAX;
+    g_play_on = 0;
+    ac97_bm_write8(AC97_PO_CR, 0);
+    ac97_reset_stream(AC97_PO_CR);
+    ac97_bm_write32(AC97_PO_BDBAR, (uint32_t)ac97_out_bdl_phys);
+    memcpy(g_play, pcm, frames * sizeof(int16_t));
+    g_play_len = frames;
+    g_play_pos = 0;
+    g_play_tail = 0;
+    g_play_fill = 0;
+    for (int i = 0; i < PLAY_AHEAD && g_play_tail < 2; i++) {
+        play_fill_period(g_play_fill);
+        g_play_fill = (uint8_t)((g_play_fill + 1) & (AC97_BDL_COUNT - 1));
+    }
+    ac97_bm_write8(AC97_PO_LVI, (uint8_t)((g_play_fill + AC97_BDL_COUNT - 1) & (AC97_BDL_COUNT - 1)));
+    ac97_clear_stream(AC97_PO_SR);
+    ac97_bm_write8(AC97_PO_CR, AC97_CR_RPBM | AC97_CR_IOCE);
+    g_play_on = 1;
+    return 0;
+}
+
+void audio_playback_poll(void)
+{
+    if (g_hda) { hda_play_poll(); return; }
+    if (!g_play_on || !ac97_ready) return;
+    if (g_play_tail < 2) { play_top_up(); return; }
+    /* all queued: done once the hardware reached the last period and halted */
+    uint8_t civ = ac97_bm_read8(AC97_PO_CIV) & (AC97_BDL_COUNT - 1);
+    uint8_t lvi = ac97_bm_read8(AC97_PO_LVI) & (AC97_BDL_COUNT - 1);
+    if (civ == lvi && (ac97_bm_read16(AC97_PO_SR) & AC97_SR_DCH)) g_play_on = 0;
+}
+
+int audio_playback_active(void) { return g_hda ? hda_playing() : g_play_on; }
+static int g_play_on_early(void) { return g_play_on; }
+
+void audio_playback_stop(void)
+{
+    if (g_hda) { hda_play_stop(); return; }
+    if (!g_play_on) return;
+    g_play_on = 0;
+    if (ac97_ready) { ac97_bm_write8(AC97_PO_CR, 0); ac97_reset_stream(AC97_PO_CR); ac97_bm_write32(AC97_PO_BDBAR, (uint32_t)ac97_out_bdl_phys); }
+}
+
 /* ---- Read PCM from mic ring buffer -------------------------------------- */
 size_t audio_read_frames(int16_t *buf, size_t max_frames)
 {
+    if (g_hda) return hda_capture(buf, max_frames);
     ac97_poll_capture();
 
     size_t avail = 0;
@@ -674,6 +777,7 @@ size_t audio_read_frames(int16_t *buf, size_t max_frames)
 
 void audio_flush_input(void)
 {
+    if (g_hda) { hda_flush_input(); return; }
     mic_read_pos = mic_write_pos;
 
     if (ac97_ready) {
@@ -685,6 +789,13 @@ void audio_flush_input(void)
 /* ---- Write PCM to speaker ring buffer ----------------------------------- */
 size_t audio_write_frames(const float *buf, size_t frames)
 {
+    if (g_hda) {                              /* a short sound: through the player */
+        static int16_t pcm[16000 * 5];
+        if (frames > sizeof(pcm) / sizeof(pcm[0])) frames = sizeof(pcm) / sizeof(pcm[0]);
+        for (size_t i = 0; i < frames; i++) pcm[i] = float_to_i16(buf[i]);
+        if (!hda_playing() && !g_audio_disabled) hda_play(pcm, frames);
+        return frames;
+    }
     ac97_queue_playback(buf, frames);
 
     for (size_t i = 0; i < frames; i++) {
@@ -700,6 +811,7 @@ size_t audio_write_frames(const float *buf, size_t frames)
 /* Called from IDT when HDA DMA completes a period */
 void audio_irq_handler(void)
 {
+    if (!hda_base) return;                /* HDA is polled (drivers/hda.c) */
     uint32_t sts = hda_read32(HDA_INTSTS);
     if (sts & 0x1) { /* Input stream */
         /* DMA filled mic_ring — advance write pointer */
@@ -720,6 +832,7 @@ void audio_set_volume(int percent)
     if (percent > 100) percent = 100;
     g_audio_volume = percent;
     if (g_audio_disabled) percent = 0;
+    if (g_hda) hda_set_volume(percent);
     terminal_printf("[AUDIO] Volume set to %d%%\n", percent);
     if (ac97_ready) {
         /* AC97 master and PCM out: 6-bit attenuation per channel (0 = loudest,

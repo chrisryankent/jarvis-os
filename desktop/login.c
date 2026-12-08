@@ -32,7 +32,8 @@ static struct {
     /* setup */
     char field[F_COUNT][64]; int field_len[F_COUNT];
     int  page, focus;
-    int  opt_ai;                    /* JARVIS listens and opens at sign-in */
+    /* No AI choice here: the OS starts manual. The assistant is set up later,
+     * by the user, in Settings > Assistant (name, voice, voice commands). */
     int  host_nt, host_linux;       /* host environments switched on */
     int  theme_id, clock24, res_index;
     int  account_created;
@@ -58,7 +59,7 @@ static void lg_unlock(void)
     lg.message[0] = 0;
     g_fs.power_open = 0;
     ui_shell_unlock_desktop();
-    if (account_has_voice()) tts_speak(hello, strlen(hello));
+    if (assistant_voice_signin()) tts_speak(hello, strlen(hello));
 }
 
 /* ---- Sign-in screen ------------------------------------------------------ */
@@ -74,7 +75,7 @@ static void lg_ask_passphrase(void)
 /* The microphone bridge just connected: ask now if we could not before. */
 void ui_shell_voice_prompt(void)
 {
-    if (g_ui.mode == UI_MODE_LOCK && account_has_voice()) lg_ask_passphrase();
+    if (g_ui.mode == UI_MODE_LOCK && assistant_voice_signin()) lg_ask_passphrase();
     desktop_invalidate();
 }
 
@@ -93,7 +94,7 @@ static void login_on_show_lock(void)
     if (user_current() >= 0) user_select(user_current());   /* a locked session: its owner first */
     lock_reset_entry();
     g_fs.power_open = 0;
-    if (account_has_voice() && kernel_voice_bridge_connected()) {
+    if (assistant_voice_signin() && kernel_voice_bridge_connected()) {
         lg_ask_passphrase();
     }
 }
@@ -203,7 +204,7 @@ static void login_draw_lock(void)
     int fx, fy, fw, fh;
     lock_field_rect(&fx, &fy, &fw, &fh);
     int typed = account_has_password() || account_has_pin();
-    int voice = account_has_voice();
+    int voice = assistant_voice_signin();
     int bridge = kernel_voice_bridge_connected();
     if (typed) {
         fb_text(fx + 8, fy - 30, lg.pin_mode ? "PIN" : "Password", FS_WHITE, FONT_MEDIUM);
@@ -413,7 +414,6 @@ static void login_on_show_setup(void)
     g_fs.power_open = 0;
     lg.page = SW_WELCOME;
     lg.focus = F_NAME;
-    lg.opt_ai = 1;
     lg.host_nt = 1;
     lg.host_linux = 1;
     lg.theme_id = 0;
@@ -424,15 +424,13 @@ static void login_on_show_setup(void)
 }
 
 /* welcome page geometry, shared by drawing and clicking */
-static void wz_welcome_layout(lrect_t *card_ai, lrect_t *card_host, lrect_t *card_import,
-                              lrect_t *name, lrect_t *go)
+static void wz_welcome_layout(lrect_t *card_host, lrect_t *card_import, lrect_t *name, lrect_t *go)
 {
     int x, y, w, h;
     wizard_rect(&x, &y, &w, &h);
     int cx = x + w / 2 + 20, cw = x + w - 40 - cx;
-    *card_ai     = (lrect_t){ cx, y + 172, cw, 52 };
-    *card_host   = (lrect_t){ cx, y + 234, cw, 96 };
-    *card_import = (lrect_t){ cx, y + 340, cw, 82 };
+    *card_host   = (lrect_t){ cx, y + 190, cw, 96 };
+    *card_import = (lrect_t){ cx, y + 300, cw, 82 };
     int bw = 150, gap = 22;
     int fw = w - 2 * 110 - bw - gap;
     if (fw > 400) fw = 400;
@@ -464,32 +462,31 @@ static void wz_draw_error(int x, int y, int w)
 
 static void wz_draw_welcome(int x, int y, int w, int h)
 {
-    lrect_t ai, host, imp, name, go;
-    wz_welcome_layout(&ai, &host, &imp, &name, &go);
+    lrect_t host, imp, name, go;
+    wz_welcome_layout(&host, &imp, &name, &go);
+    (void)h;
     fs_text_center(x, y + 56, w, "Welcome to Kryzen", FS_WHITE, FONT_HEADLINE);
-    fs_text_center(x, y + 108, w, "Let's calibrate your Hybrid Workspace & AI Core", FS_DIM, FONT_SUBHEAD);
+    fs_text_center(x, y + 108, w, "Let's set up your account and workspace", FS_DIM, FONT_SUBHEAD);
 
-    /* the assistant orb: live microphone state */
-    int bridge = kernel_voice_bridge_connected();
-    int ocx = x + w / 4 + 16, ocy = y + 296, orad = h >= 560 ? 112 : 92;
-    fs_big_orb(ocx, ocy, orad, bridge);
-    fs_text_center(ocx - orad, ocy + orad / 4 - 2, orad * 2,
-                   bridge ? "AI Core: Online" : g_kstate.ai_ready ? "AI Core: Ready" : "AI Core: Starting",
-                   UI_NEON_CYAN, FONT_UI_BOLD);
-    fs_text_center(ocx - orad, ocy + orad / 4 + 18, orad * 2,
-                   bridge ? "Speak \"Proceed\" or" : "Voice bridge is off:", FS_DIM, FONT_UI);
-    fs_text_center(ocx - orad, ocy + orad / 4 + 36, orad * 2,
-                   bridge ? "calibrate below" : "type below", FS_DIM, FONT_UI);
+    /* left: what this PC is like out of the box */
+    int lx = x + 60, lw = w / 2 - 100, ly = y + 190;
+    icon_kryzen_logo(lx, ly, 56);
+    fb_text(lx + 72, ly + 6, "Your PC, run by you", FS_WHITE, FONT_MEDIUM_BOLD);
+    fb_text(lx + 72, ly + 30, "Mouse, keyboard and Terminal", FS_DIM, FONT_UI);
+    static const char *const about[] = {
+        "Kryzen starts without an AI. Nothing listens",
+        "to the microphone, and no AI can touch your",
+        "apps, files or settings.",
+        "",
+        "Want the AI later? In Settings > AI",
+        "you name it, choose a male or female voice,",
+        "and decide if it takes voice commands.",
+    };
+    for (int i = 0; i < 7; i++)
+        fs_text_fit(lx, ly + 84 + i * 20, lw, about[i], i >= 4 ? FS_DIM : FS_WHITE, FONT_UI);
     fb_blend_rect(x + w / 2 - 6, y + 176, 1, 236, 0x00FFFFFF, 34);
 
-    /* 1. the assistant */
-    fs_card(ai.x, ai.y, ai.w, ai.h, lg.opt_ai);
-    fb_neon_rounded_rect(ai.x + 18, ai.y + 15, 22, 22, 4, 2, 0, UI_NEON_CYAN, UI_NEON_VIOLET, 255);
-    if (lg.opt_ai) glyph_draw(GLYPH_CHECK, ai.x + 20, ai.y + 17, 18, UI_NEON_CYAN, 0);
-    fb_text(ai.x + 56, ai.y + 8, "Initialize AI Assistant", FS_WHITE, FONT_MEDIUM_BOLD);
-    fb_text(ai.x + 56, ai.y + 30, "JARVIS listens and opens when you sign in", FS_DIM, FONT_SMALL);
-
-    /* 2. host environments */
+    /* 1. host environments */
     fs_card(host.x, host.y, host.w, host.h, 0);
     glyph_draw(GLYPH_DISPLAY, host.x + 16, host.y + 12, 24, 0x00B4BCF0, 0);
     fb_text(host.x + 56, host.y + 12, "Select Host Environments", FS_WHITE, FONT_MEDIUM_BOLD);
@@ -517,7 +514,7 @@ static void wz_draw_welcome(int x, int y, int w, int h)
         fs_text_fit(hx + 34, host.y + 66, third - 42, hl2[i], i == 2 ? FS_FAINT : FS_DIM, FONT_SMALL);
     }
 
-    /* 3. profile import */
+    /* 2. profile import */
     fs_card(imp.x, imp.y, imp.w, imp.h, 0);
     glyph_draw(GLYPH_FOLDER_LINE, imp.x + 16, imp.y + 18, 24, 0x00B4BCF0, 0);
     fb_text(imp.x + 56, imp.y + 8, "Import User Profile &", FS_WHITE, FONT_MEDIUM_BOLD);
@@ -530,37 +527,42 @@ static void wz_draw_welcome(int x, int y, int w, int h)
     glyph_draw(GLYPH_PROFILE, imp.x + imp.w - 46, imp.y + 14, 30, lg.import_done ? T(OK) : 0x00B4BCF0, 0);
 
     fs_field(name.x, name.y, name.w, name.h, lg.field[F_NAME], lg.field_len[F_NAME], 0,
-             bridge ? "Speak or type your name to start..." : "Type your name to start...", 1, -1);
+             "Type your name to start...", 1, -1);
     fs_primary(go.x, go.y, go.w, go.h, "Let's Go", 1, 1);
     wz_draw_error(name.x + 8, name.y + 54, w - (name.x - x) * 2);
 }
 
 static void wz_draw_security(int x, int y, int w, int h)
 {
-    static const char *const label[3] = { "Password", "PIN", "Spoken passphrase" };
-    static const char *const hint[3] = {
-        "Optional: sign in by typing it",
-        "Optional: 4 to 12 digits for a quick sign-in",
-        "Optional: three or more words you will say, e.g. blue falcon seven",
+    static const char *const label[2] = { "Password", "PIN" };
+    static const char *const hint[2] = {
+        "At least 6 characters; sign in by typing it",
+        "4 to 12 digits for a quick sign-in",
     };
-    static const int field[3] = { F_PASS, F_PIN, F_VOICE };
+    static const int field[2] = { F_PASS, F_PIN };
     char sub[96];
-    snprintf(sub, sizeof(sub), "Choose how %s signs in. Leave all three empty for no sign-in.", lg.field[F_NAME]);
+    snprintf(sub, sizeof(sub), "Choose how %s signs in. Set a password or a PIN: one of them is required.", lg.field[F_NAME]);
     fs_text_center(x, y + 50, w, "Secure your account", FS_WHITE, FONT_HEADLINE);
     fs_text_center(x, y + 104, w, sub, FS_DIM, FONT_MEDIUM);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 2; i++) {
         lrect_t r;
         wz_form_field_rect(i, &r);
         fb_text(r.x + 8, r.y - 28, label[i], FS_WHITE, FONT_MEDIUM_BOLD);
         fb_text(r.x + 16 + fb_text_width_font(label[i], FONT_MEDIUM_BOLD), r.y - 24, hint[i], FS_FAINT, FONT_SMALL);
-        fs_field(r.x, r.y, r.w, r.h, lg.field[field[i]], lg.field_len[field[i]], i < 2 && !lg.reveal, "",
-                 lg.focus == field[i], i == 0 ? GLYPH_PADLOCK : i == 1 ? GLYPH_KEYBOARD : GLYPH_MIC);
+        fs_field(r.x, r.y, r.w, r.h, lg.field[field[i]], lg.field_len[field[i]], !lg.reveal, "",
+                 lg.focus == field[i], i == 0 ? GLYPH_PADLOCK : GLYPH_KEYBOARD);
+    }
+    {
+        lrect_t r2;
+        wz_form_field_rect(2, &r2);
+        fs_paragraph(r2.x + 8, r2.y - 20, r2.w - 16,
+                     "Voice sign-in (a spoken passphrase) comes with the AI, once you set it up in Settings > AI.", FS_FAINT, FONT_UI, 18);
     }
     lrect_t back, next, r0;
     wz_form_field_rect(0, &r0);
     {   /* show / hide the password and PIN while typing them */
         const char *t = lg.reveal ? "Hide what I type" : "Show what I type";
-        fb_text(r0.x + r0.w - 8 - fb_text_width_font(t, FONT_UI), r0.y - 54, t, UI_NEON_CYAN, FONT_UI);
+        fb_text(r0.x + r0.w - 8 - fb_text_width_font(t, FONT_UI), r0.y - 26, t, UI_NEON_CYAN, FONT_UI);
     }
     wz_nav_layout(&back, &next);
     if (!lg.error[0] && input_caps_lock()) fb_text(x + 180, y + h - 64, "Caps Lock is on.", T(WARN), FONT_UI);
@@ -663,7 +665,7 @@ static void lg_create(void)
             return;
         }
     }
-    if (account_create(lg.field[F_NAME], lg.field[F_PASS], lg.field[F_PIN], lg.field[F_VOICE], err, sizeof(err)) != 0) {
+    if (account_create(lg.field[F_NAME], lg.field[F_PASS], lg.field[F_PIN], "", err, sizeof(err)) != 0) {
         snprintf(lg.error, sizeof(lg.error), "%s", err);
         /* the problem is with the name or a secret: go to the page that has it */
         lg.page = lg.field[F_NAME][0] ? SW_SECURITY : SW_WELCOME;
@@ -673,8 +675,9 @@ static void lg_create(void)
     setting_set("device_name", lg.field[F_DEVICE][0] ? lg.field[F_DEVICE] : "Kryzen-PC");
     setting_set_int("theme", lg.theme_id);
     setting_set_int("clock_24h", lg.clock24);
-    setting_set_int("voice_input", lg.opt_ai);
-    setting_set_int("startup_JARVIS", lg.opt_ai);
+    setting_set_int("ai_enabled", 0);           /* manual until the user sets an AI up */
+    setting_set_int("voice_input", 0);
+    setting_set_int("startup_JARVIS", 0);
     setting_set_int("host_nt", lg.host_nt);
     setting_set_int("host_linux", lg.host_linux);
     desktop_apply_settings();
@@ -687,7 +690,6 @@ static void lg_create(void)
     char hello[80];
     snprintf(hello, sizeof(hello), "Welcome, %s. Your account is ready.", account_name());
     notification_show("Account created", hello, NOTIF_INFO, 6000);
-    tts_speak(hello, strlen(hello));
 }
 
 static void wz_next(void)
@@ -697,6 +699,19 @@ static void wz_next(void)
         if (!lg.field_len[F_NAME]) { snprintf(lg.error, sizeof(lg.error), "Please type your name to start."); return; }
         lg.page = SW_SECURITY; lg.focus = F_PASS;
     } else if (lg.page == SW_SECURITY) {
+        /* An account is not created without a way to sign in to it: one of the
+         * two is required, and each has to be long enough to be worth having. */
+        if (!lg.field_len[F_PASS] && !lg.field_len[F_PIN]) {
+            snprintf(lg.error, sizeof(lg.error),
+                     "Set a password or a PIN: this account needs one to sign in with.");
+            lg.focus = F_PASS;
+            return;
+        }
+        if (lg.field_len[F_PASS] && lg.field_len[F_PASS] < 6) {
+            snprintf(lg.error, sizeof(lg.error), "A password needs at least 6 characters.");
+            lg.focus = F_PASS;
+            return;
+        }
         if (lg.field_len[F_PIN] && (lg.field_len[F_PIN] < 4 || lg.field_len[F_PIN] > 12)) {
             snprintf(lg.error, sizeof(lg.error), "A PIN needs 4 to 12 digits.");
             lg.focus = F_PIN;
@@ -741,12 +756,10 @@ static void login_setup_input(uint32_t key, char ch)
         if (lg.field_len[f]) lg.field[f][--lg.field_len[f]] = 0;
     } else if (key == 0x101) {                                  /* Esc */
         wz_back();
-    } else if (lg.page == SW_SECURITY && (key == 9 || key == 0x103)) {      /* Tab / Down */
-        lg.focus = f == F_PASS ? F_PIN : f == F_PIN ? F_VOICE : F_PASS;
-    } else if (lg.page == SW_SECURITY && key == 0x102) {                    /* Up */
-        lg.focus = f == F_VOICE ? F_PIN : f == F_PIN ? F_PASS : F_VOICE;
-    } else if (lg.page == SW_SECURITY && key == 10 && f != F_VOICE) {
-        lg.focus = f == F_PASS ? F_PIN : F_VOICE;
+    } else if (lg.page == SW_SECURITY && (key == 9 || key == 0x103 || key == 0x102)) {  /* Tab / Down / Up */
+        lg.focus = f == F_PASS ? F_PIN : F_PASS;
+    } else if (lg.page == SW_SECURITY && key == 10 && f == F_PASS) {
+        lg.focus = F_PIN;
     } else if (lg.page == SW_DEVICE && key == 0x104) {                      /* Left */
         wz_step_resolution(-1);
     } else if (lg.page == SW_DEVICE && key == 0x105) {                      /* Right */
@@ -768,10 +781,9 @@ static void login_setup_click(int mx, int my)
         return;
     }
     if (lg.page == SW_WELCOME) {
-        lrect_t ai, host, imp, name, go;
-        wz_welcome_layout(&ai, &host, &imp, &name, &go);
-        if (lr_hit(&ai, mx, my)) lg.opt_ai = !lg.opt_ai;
-        else if (lr_hit(&host, mx, my)) {
+        lrect_t host, imp, name, go;
+        wz_welcome_layout(&host, &imp, &name, &go);
+        if (lr_hit(&host, mx, my)) {
             int third = (host.w - 24) / 3;
             if (my < host.y + 44) {                 /* master switch */
                 int on = !(lg.host_nt || lg.host_linux);
@@ -786,12 +798,12 @@ static void login_setup_click(int mx, int my)
         }
         else if (lr_hit(&go, mx, my)) wz_next();
     } else if (lg.page == SW_SECURITY) {
-        static const int field[3] = { F_PASS, F_PIN, F_VOICE };
+        static const int field[2] = { F_PASS, F_PIN };
         lrect_t back, next, r;
         wz_nav_layout(&back, &next);
-        for (int i = 0; i < 3; i++) { wz_form_field_rect(i, &r); if (lr_hit(&r, mx, my)) lg.focus = field[i]; }
+        for (int i = 0; i < 2; i++) { wz_form_field_rect(i, &r); if (lr_hit(&r, mx, my)) lg.focus = field[i]; }
         wz_form_field_rect(0, &r);
-        if (ui_hit(mx, my, r.x + r.w - 150, r.y - 60, 150, 26)) lg.reveal = !lg.reveal;
+        if (ui_hit(mx, my, r.x + r.w - 150, r.y - 30, 150, 24)) lg.reveal = !lg.reveal;
         if (lr_hit(&back, mx, my)) wz_back();
         else if (lr_hit(&next, mx, my)) wz_next();
     } else {
@@ -809,42 +821,14 @@ static void login_setup_click(int mx, int my)
     }
 }
 
-/* Speech during setup: "proceed" moves on; on the first page anything else
- * short enough is taken as the name ("my name is ..." is understood). */
-static void login_setup_voice(const char *text)
-{
-    char low[96];
-    size_t n = 0;
-    for (; text[n] && n < sizeof(low) - 1; n++)
-        low[n] = text[n] >= 'A' && text[n] <= 'Z' ? (char)(text[n] + 32) : text[n];
-    low[n] = 0;
-    while (n && (low[n - 1] == '.' || low[n - 1] == '!' || low[n - 1] == ' ')) low[--n] = 0;
-    if (!strcmp(low, "proceed") || !strcmp(low, "continue") || !strcmp(low, "next") || !strcmp(low, "let's go")) {
-        wz_next();
-        return;
-    }
-    if (lg.page != SW_WELCOME || lg.account_created) return;
-    const char *name = text;
-    static const char *const lead[] = { "my name is ", "i am ", "i'm ", "call me " };
-    for (int i = 0; i < 4; i++)
-        if (!strncmp(low, lead[i], strlen(lead[i]))) name = text + strlen(lead[i]);
-    size_t l = strlen(name);
-    while (l && (name[l - 1] == '.' || name[l - 1] == '!' || name[l - 1] == ' ')) l--;
-    if (l == 0 || l > 30) return;
-    memcpy(lg.field[F_NAME], name, l);
-    lg.field[F_NAME][l] = 0;
-    lg.field_len[F_NAME] = (int)l;
-    lg.error[0] = 0;
-}
-
 /* A transcript arrived while signed out. On the lock screen it is never shown
  * or logged: it may be the passphrase. */
 void ui_shell_voice_attempt(const char *text)
 {
-    if (g_ui.mode == UI_MODE_SETUP) { login_setup_voice(text); desktop_invalidate(); return; }
+    if (g_ui.mode == UI_MODE_SETUP) return;          /* setup is by keyboard and mouse */
     if (g_ui.mode != UI_MODE_LOCK) return;
     if (!account_has_sign_in()) { lg_unlock(); return; }
-    if (!account_has_voice()) {
+    if (!assistant_voice_signin()) {
         lg_set_message("Voice sign-in is not set up. Type your PIN or password.", T(WARN));
         return;
     }

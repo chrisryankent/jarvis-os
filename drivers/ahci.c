@@ -66,6 +66,7 @@ typedef struct {
     uint8_t             *dma;           /* physical == virtual (identity map) */
     uint64_t             sectors;
     int                  port_num;
+    int                  lock;          /* one command slot and one DMA buffer per disk */
 } ahci_disk_t;
 
 static volatile hba_mem_t *hba = NULL;
@@ -144,19 +145,41 @@ static int ahci_command(ahci_disk_t *d, uint8_t command, uint64_t lba,
     return 0;
 }
 
+/*
+ * A disk has one command slot and one bounce buffer, so only one thread may
+ * be inside a transfer at a time. Without this the Linux layer reading the
+ * installer archive off the EFI partition and dpkg writing the data volume
+ * overwrote each other's DMA buffer, and the reader got short reads that
+ * looked like a damaged archive.
+ */
+static void ahci_lock(ahci_disk_t *d)
+{
+    if (!d->lock) d->lock = kmutex_create("ahci");
+    if (d->lock > 0) kmutex_lock(d->lock);
+}
+
+static void ahci_unlock(ahci_disk_t *d)
+{
+    if (d->lock > 0) kmutex_unlock(d->lock);
+}
+
 static int ahci_block_read(void *ctx, uint64_t lba, uint32_t count, void *buf)
 {
     ahci_disk_t *d = (ahci_disk_t *)ctx;
     uint8_t *out = (uint8_t *)buf;
 
     if (lba + count > d->sectors) return -1;
+    ahci_lock(d);
     while (count) {
         uint32_t n = count > DMA_SECTORS ? DMA_SECTORS : count;
-        if (ahci_command(d, ATA_READ_DMA_EXT, lba, (uint16_t)n, n * 512, 0) != 0)
+        if (ahci_command(d, ATA_READ_DMA_EXT, lba, (uint16_t)n, n * 512, 0) != 0) {
+            ahci_unlock(d);
             return -1;
+        }
         memcpy(out, d->dma, n * 512);
         out += n * 512; lba += n; count -= n;
     }
+    ahci_unlock(d);
     return 0;
 }
 
@@ -166,19 +189,27 @@ static int ahci_block_write(void *ctx, uint64_t lba, uint32_t count, const void 
     const uint8_t *in = (const uint8_t *)buf;
 
     if (lba + count > d->sectors) return -1;
+    ahci_lock(d);
     while (count) {
         uint32_t n = count > DMA_SECTORS ? DMA_SECTORS : count;
         memcpy(d->dma, in, n * 512);
-        if (ahci_command(d, ATA_WRITE_DMA_EXT, lba, (uint16_t)n, n * 512, 1) != 0)
+        if (ahci_command(d, ATA_WRITE_DMA_EXT, lba, (uint16_t)n, n * 512, 1) != 0) {
+            ahci_unlock(d);
             return -1;
+        }
         in += n * 512; lba += n; count -= n;
     }
+    ahci_unlock(d);
     return 0;
 }
 
 static int ahci_block_flush(void *ctx)
 {
-    return ahci_command((ahci_disk_t *)ctx, ATA_FLUSH_EXT, 0, 0, 0, 0);
+    ahci_disk_t *d = (ahci_disk_t *)ctx;
+    ahci_lock(d);
+    int rc = ahci_command(d, ATA_FLUSH_EXT, 0, 0, 0, 0);
+    ahci_unlock(d);
+    return rc;
 }
 
 static void port_setup(volatile hba_port_t *p, int port_num)

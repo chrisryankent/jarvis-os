@@ -31,7 +31,9 @@ static const char *const PO_BLOOM[] = { "theme", "purple", "forest", "sunset", "
 static const char *const PO_FIT[] = { "fill", "fit", "stretch", "center", "tile" };
 static const char *const PO_ALIGN[] = { "center", "left" };
 static const char *const PO_MOUSE[] = { "slow", "normal", "fast", "fastest" };
-static const char *const PO_SEARCH[] = { "bing", "google", "duckduckgo" };
+static const char *const PO_VOICE[] = { "male", "female" };
+static const char *const PO_PROVIDER[] = { "openai", "google", "custom", "groq" };
+void desktop_assistant_changed(int announce);   /* desktop_init.c */
 
 static const pref_t g_prefs[] = {
     /* Display */
@@ -56,22 +58,32 @@ static const pref_t g_prefs[] = {
     /* Sound */
     { "volume",           PK_INT,  0, 100, 80, NULL, 0, "System volume" },
     { "mute",             PK_BOOL, 0, 1, 0, NULL, 0, "Mute all sound" },
-    { "voice_volume",     PK_INT,  0, 100, 100, NULL, 0, "JARVIS voice volume" },
+    { "voice_volume",     PK_INT,  0, 100, 100, NULL, 0, "Volume of the AI's voice" },
     /* Devices */
     { "mouse_speed",      PK_ENUM, 0, 0, 1, PO_MOUSE, 4, "Pointer speed" },
     { "mouse_swap",       PK_BOOL, 0, 1, 0, NULL, 0, "Swap the left and right mouse buttons" },
     { "scroll_lines",     PK_INT,  1, 10, 3, NULL, 0, "Lines to scroll per mouse-wheel notch" },
     { "autoplay",         PK_BOOL, 0, 1, 1, NULL, 0, "Open This PC when a USB drive is plugged in" },
-    { "search_engine",    PK_ENUM, 0, 0, 0, PO_SEARCH, 3, "Browser search: bing, google (needs JavaScript, so it may not show results) or duckduckgo" },
-    { "home_page",        PK_TEXT, 0, 0, 0, NULL, 0, "Browser home page (empty = the built-in start page)" },
     /* System */
     { "dnd",              PK_BOOL, 0, 1, 0, NULL, 0, "Do not disturb: hide notification pop-ups" },
     { "lock_after_min",   PK_INT,  0, 240, 0, NULL, 0, "Lock after this many idle minutes (0 = never)" },
     { "airplane",         PK_BOOL, 0, 1, 0, NULL, 0, "Airplane mode: stop all network traffic" },
     { "device_name",      PK_TEXT, 0, 0, 0, NULL, 0, "Name of this PC" },
-    { "narrator",         PK_BOOL, 0, 1, 0, NULL, 0, "JARVIS reads notifications aloud" },
-    { "ai_ask_first",     PK_BOOL, 0, 1, 0, NULL, 0, "JARVIS asks before risky actions" },
-    { "ai_web",           PK_BOOL, 0, 1, 1, NULL, 0, "JARVIS may search the internet" },
+    { "narrator",         PK_BOOL, 0, 1, 0, NULL, 0, "Read notifications aloud" },
+    /* Assistant: off until the user turns it on */
+    { "ai_enabled",       PK_BOOL, 0, 1, 0, NULL, 0, "The AI: on gives it control of apps, files, settings and resources; off, the OS runs on its own" },
+    { "ai_name",          PK_TEXT, 0, 0, 0, NULL, 0, "The AI's name, also the word you say before a voice command" },
+    { "ai_voice",         PK_ENUM, 0, 0, 0, PO_VOICE, 2, "The AI's voice" },
+    { "voice_input",      PK_BOOL, 0, 1, 0, NULL, 0, "Voice commands: the AI listens to the microphone" },
+    { "ai_online",        PK_BOOL, 0, 1, 0, NULL, 0, "Use an online model when this PC is connected (the built-in model answers otherwise)" },
+    { "ai_online_provider", PK_ENUM, 0, 0, 0, PO_PROVIDER, 4, "Online model provider: openai, google (Gemini), groq, or custom (OpenAI-compatible address)" },
+    { "ai_online_voice",  PK_TEXT, 0, 0, 0, NULL, 0, "Online voice name (empty = chosen from the male/female setting)" },
+    { "ai_online_model",  PK_TEXT, 0, 0, 0, NULL, 0, "Online model name (empty = chosen from the provider's model list)" },
+    { "ai_online_url",    PK_TEXT, 0, 0, 0, NULL, 0, "Service address for a custom OpenAI-compatible provider, e.g. https://host/v1" },
+    { "ai_online_speech", PK_BOOL, 0, 1, 0, NULL, 0, "The AI hears and speaks with the online provider's voice" },
+    { "ai_online_voice_model", PK_TEXT, 0, 0, 0, NULL, 0, "Online voice model (empty = chosen automatically)" },
+    { "ai_ask_first",     PK_BOOL, 0, 1, 0, NULL, 0, "The AI asks before risky actions" },
+    { "ai_web",           PK_BOOL, 0, 1, 1, NULL, 0, "The AI may search the internet" },
 };
 #define PREF_COUNT ((int)(sizeof(g_prefs) / sizeof(g_prefs[0])))
 
@@ -86,7 +98,6 @@ static const pref_t *pref_find(const char *name)
         { "accent_color", "accent" }, { "screen_timeout", "screen_off_min" }, { "lock_after", "lock_after_min" },
         { "do_not_disturb", "dnd" }, { "pc_name", "device_name" }, { "computer_name", "device_name" },
         { "resolution_mode", "resolution" }, { "display_resolution", "resolution" },
-        { "search", "search_engine" }, { "browser_search", "search_engine" }, { "homepage", "home_page" },
     };
     for (size_t i = 0; i < sizeof(alias) / sizeof(alias[0]); i++)
         if (!strcmp(alias[i][0], name)) return pref_find(alias[i][1]);
@@ -302,6 +313,26 @@ int prefs_set(const char *name, const char *value, char *msg, size_t n)
     } else if (!strcmp(nm, "airplane")) {
         net_set_offline(iv);
         setting_set_int(nm, iv);
+        desktop_send_host_prefs();              /* no online model in airplane mode */
+    } else if (!strcmp(nm, "ai_enabled") || !strcmp(nm, "voice_input") || !strcmp(nm, "ai_voice")) {
+        int was = assistant_enabled();
+        if (!strcmp(nm, "ai_enabled") && iv && !assistant_has_name()) {
+            snprintf(msg, n, "Give the AI a name first (%s, or: set ai_name <name>)", ai_settings_where());
+            return -1;
+        }
+        setting_set_int(nm, iv);
+        desktop_assistant_changed(!strcmp(nm, "ai_enabled") && iv && !was);
+    } else if (!strncmp(nm, "ai_online", 9)) {
+        if (p->kind == PK_TEXT) setting_set(nm, s); else setting_set_int(nm, iv);
+        ai_online_reload();
+        desktop_send_host_prefs();
+    } else if (!strcmp(nm, "ai_name")) {
+        char err[128];
+        if (assistant_name_valid(s, err, sizeof(err))) { snprintf(msg, n, "%s", err); return -1; }
+        int first = !assistant_has_name();
+        setting_set(nm, s);
+        desktop_assistant_changed(0);
+        (void)first;
     } else if (!strcmp(nm, "ai_ask_first")) {
         ai_tools_set_ask_first(iv);
         setting_set_int(nm, iv);
@@ -338,6 +369,8 @@ int prefs_get(const char *name, char *out, size_t n)
     if (!strcmp(nm, "bloom_color")) { int i = setting_get_int("wallpaper", 0); snprintf(out, n, "%s", PO_BLOOM[i >= 0 && i < 6 ? i : 0]); return 0; }
     if (!strcmp(nm, "mouse_speed")) { int i = setting_get_int("mouse_speed", 2) - 1; snprintf(out, n, "%s", PO_MOUSE[i >= 0 && i < 4 ? i : 1]); return 0; }
     if (!strcmp(nm, "wallpaper_color")) { char b[16]; setting_get(nm, b, sizeof(b)); snprintf(out, n, "%s", b[0] ? b : "#204060"); return 0; }
+    if (!strcmp(nm, "ai_enabled")) { snprintf(out, n, "%s", assistant_enabled() ? "on" : "off"); return 0; }
+    if (!strcmp(nm, "ai_name")) { snprintf(out, n, "%s", assistant_has_name() ? assistant_name() : "(not named yet)"); return 0; }
     if (!strcmp(nm, "device_name")) { char b[48]; setting_get(nm, b, sizeof(b)); snprintf(out, n, "%s", b[0] ? b : "Kryzen-PC"); return 0; }
     switch (p->kind) {
     case PK_BOOL: snprintf(out, n, "%s", setting_get_int(nm, p->dflt) ? "on" : "off"); break;

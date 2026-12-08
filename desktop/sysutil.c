@@ -38,19 +38,25 @@ static int bcd_to_bin(int v)
     return (v & 0x0F) + ((v >> 4) * 10);
 }
 
-void sys_get_time(sys_time_t *t)
+static void sys_get_time_raw(sys_time_t *t)
 {
-    /* Wait out an in-progress update so we never read a half-rolled value. */
-    for (int i = 0; i < 100000 && (cmos_read(0x0A) & 0x80); i++)
-        ;
-
-    int sec  = cmos_read(0x00);
-    int min  = cmos_read(0x02);
-    int hour = cmos_read(0x04);
-    int day  = cmos_read(0x07);
-    int mon  = cmos_read(0x08);
-    int year = cmos_read(0x09);
-    int regb = cmos_read(0x0B);
+    /* Each CMOS read is two port accesses (index, then data): with interrupts
+     * on, another thread reading the clock in between makes this one read
+     * the wrong register (Linux programs with many threads, like tor, saw the
+     * year jump 24 years). So: interrupts off, and read until two passes agree. */
+    int sec, min, hour, day, mon, year, regb;
+    uint64_t fl;
+    __asm__ volatile ("pushfq; pop %0; cli" : "=r"(fl) :: "memory");
+    for (int tries = 0; tries < 5; tries++) {
+        for (int i = 0; i < 100000 && (cmos_read(0x0A) & 0x80); i++)   /* an update is in progress */
+            ;
+        sec  = cmos_read(0x00); min = cmos_read(0x02); hour = cmos_read(0x04);
+        day  = cmos_read(0x07); mon = cmos_read(0x08); year = cmos_read(0x09);
+        if (sec == cmos_read(0x00) && min == cmos_read(0x02) && hour == cmos_read(0x04) &&
+            day == cmos_read(0x07) && mon == cmos_read(0x08) && year == cmos_read(0x09)) break;
+    }
+    regb = cmos_read(0x0B);
+    if (fl & 0x200) __asm__ volatile ("sti" ::: "memory");
 
     int pm = hour & 0x80;
     hour &= 0x7F;
@@ -79,6 +85,58 @@ void sys_get_time(sys_time_t *t)
     static const int offs[12] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
     int y = year - (mon < 3);
     t->weekday = (y + y / 4 - y / 100 + y / 400 + offs[mon - 1] + day) % 7;
+}
+
+static int sys_is_leap(int y) { return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0); }
+
+static int64_t sys_time_to_unix(const sys_time_t *t)
+{
+    static const int mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    int64_t days = 0;
+    for (int y = 1970; y < t->year; y++) days += sys_is_leap(y) ? 366 : 365;
+    for (int m = 1; m < t->month; m++) days += mdays[m - 1] + (m == 2 && sys_is_leap(t->year));
+    days += t->day - 1;
+    return days * 86400 + t->hour * 3600 + t->minute * 60 + t->second;
+}
+
+static void sys_unix_to_time(int64_t secs, sys_time_t *t)
+{
+    static const int mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (secs < 0) secs = 0;
+    int64_t days = secs / 86400, rem = secs % 86400;
+    t->hour = (int)(rem / 3600);
+    t->minute = (int)((rem % 3600) / 60);
+    t->second = (int)(rem % 60);
+    t->weekday = (int)((days + 4) % 7);          /* 1 Jan 1970 was a Thursday */
+    int y = 1970;
+    for (;;) {
+        int len = sys_is_leap(y) ? 366 : 365;
+        if (days < len) break;
+        days -= len;
+        y++;
+    }
+    t->year = y;
+    int m = 0;
+    for (;;) {
+        int len = mdays[m] + (m == 1 && sys_is_leap(y));
+        if (days < len) break;
+        days -= len;
+        m++;
+    }
+    t->month = m + 1;
+    t->day = (int)days + 1;
+}
+
+/* The time the user sees. Without a chosen time zone this is the hardware
+ * clock exactly as before. With one, the clock is taken back to UTC (using
+ * the measured ClockAheadOfUtc) and the chosen offset is applied, so the
+ * desktop shows that zone's time whatever the RTC happens to hold. */
+void sys_get_time(sys_time_t *t)
+{
+    sys_get_time_raw(t);
+    if (!sys_tz_is_set()) return;
+    int64_t shifted = sys_time_to_unix(t) - (int64_t)sys_utc_offset() + (int64_t)sys_tz_offset();
+    sys_unix_to_time(shifted, t);
 }
 
 /* The kernel snprintf ignores width/padding, so pad by hand. */
@@ -174,6 +232,7 @@ void sys_format_uptime(char *buf, size_t n)
 void sys_poweroff(void)
 {
     terminal_puts("[POWER] Shutting down\n");
+    nvme_shutdown();            /* the SSD saves its cache before power goes */
     cli();
     io_outw(0x604, 0x2000);     /* QEMU (ACPI PM1a) */
     io_outw(0xB004, 0x2000);    /* Bochs / old QEMU */
@@ -185,6 +244,7 @@ void sys_poweroff(void)
 void sys_reboot(void)
 {
     terminal_puts("[POWER] Restarting\n");
+    nvme_shutdown();
     cli();
     for (int i = 0; i < 100000 && (io_inb(0x64) & 0x02); i++)
         ;
@@ -198,10 +258,77 @@ int64_t sys_unix_time(void)
 {
     static const int mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     sys_time_t t;
-    sys_get_time(&t);
+    sys_get_time_raw(&t);
     int64_t days = 0;
     for (int y = 1970; y < t.year; y++) days += (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) ? 366 : 365;
     for (int m = 1; m < t.month; m++) days += mdays[m - 1] + (m == 2 && (t.year % 4 == 0 && (t.year % 100 != 0 || t.year % 400 == 0)));
     days += t.day - 1;
     return days * 86400 + t.hour * 3600 + t.minute * 60 + t.second;
+}
+
+/* Real UTC: the clock's time minus how far it is ahead of UTC. PCs that also
+ * run Windows keep the clock in local time, so that difference is measured
+ * against an internet time server (time_sync in kernel/tor.c) and kept in
+ * the registry. Linux programs get this time; tor refuses to work when its
+ * clock is hours off. */
+static int g_utc_known = 0;
+static int32_t g_utc_off;
+
+int32_t sys_utc_offset(void)
+{
+    if (!g_utc_known) {
+        char v[16];
+        g_utc_off = 0;
+        if (reg_get_text("HKLM\\System\\Kryzen OS\\Time", "ClockAheadOfUtc", v, sizeof(v)) >= 0) {
+            int neg = v[0] == '-', x = 0;
+            for (const char *q = v + neg; *q >= '0' && *q <= '9'; q++) x = x * 10 + (*q - '0');
+            g_utc_off = neg ? -x : x;
+        }
+        g_utc_known = 1;
+    }
+    return g_utc_off;
+}
+
+void sys_set_utc_offset(int32_t secs)
+{
+    char v[16];
+    snprintf(v, sizeof(v), "%d", (int)secs);
+    reg_set_sz("HKLM\\System\\Kryzen OS\\Time", "ClockAheadOfUtc", v);
+    g_utc_off = secs;
+    g_utc_known = 1;
+}
+
+int64_t sys_utc_time(void) { return sys_unix_time() - sys_utc_offset(); }
+
+/* The time zone the owner picked during installation: seconds east of UTC.
+ * Unset means "show the hardware clock", which is what Kryzen did before. */
+static int g_tz_known = 0, g_tz_set = 0;
+static int32_t g_tz_off;
+
+static void sys_tz_load(void)
+{
+    if (g_tz_known) return;
+    char v[16];
+    g_tz_off = 0;
+    g_tz_set = 0;
+    if (reg_get_text("HKLM\\System\\Kryzen OS\\Time", "TimeZoneOffset", v, sizeof(v)) >= 0 && v[0]) {
+        int neg = v[0] == '-', x = 0;
+        for (const char *q = v + neg; *q >= '0' && *q <= '9'; q++) x = x * 10 + (*q - '0');
+        g_tz_off = neg ? -x : x;
+        g_tz_set = 1;
+    }
+    g_tz_known = 1;
+}
+
+int32_t sys_tz_offset(void) { sys_tz_load(); return g_tz_off; }
+int     sys_tz_is_set(void) { sys_tz_load(); return g_tz_set; }
+
+void sys_set_tz_offset(int32_t secs)
+{
+    char v[16];
+    snprintf(v, sizeof(v), "%d", (int)secs);
+    reg_set_sz("HKLM\\System\\Kryzen OS\\Time", "TimeZoneOffset", v);
+    g_tz_off = secs;
+    g_tz_set = 1;
+    g_tz_known = 1;
 }

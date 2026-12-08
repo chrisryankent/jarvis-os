@@ -27,6 +27,7 @@ typedef enum {
     UI_MODE_SETUP,
     UI_MODE_LOCK,
     UI_MODE_INSTALLER,
+    UI_MODE_FIRSTSETUP,
     UI_MODE_DESKTOP,
 } ui_shell_mode_t;
 
@@ -159,7 +160,7 @@ static int fs_collect_status(fs_status_t *rows, int max)
     net_info_t ni;
     diskfs_stats_t ds;
     net_get_info(&ni);
-    if (n < max) { snprintf(rows[n].text, sizeof(rows[n].text), "EN_US / US keyboard layout"); rows[n++].ok = 1; }
+    if (n < max) { snprintf(rows[n].text, sizeof(rows[n].text), "%s keyboard layout", kbd_layout_name(kbd_layout_get())); rows[n++].ok = 1; }
     if (n < max) {
         snprintf(rows[n].text, sizeof(rows[n].text), "Started by %s firmware%s",
                  kernel_booted_uefi() ? "UEFI" : "legacy BIOS", kernel_safe_mode() ? " (Safe Mode)" : "");
@@ -392,32 +393,82 @@ static void fs_voice_wave(int cx, int cy, int half_w, int max_h, int level, uint
         }
 }
 
-static void fs_big_orb(int cx, int cy, int r, int listening)
-{
-    int level = ui_shell_get_mic_level();
-    fb_glow_circle(cx, cy, r - 6, 16, UI_NEON_CYAN, 46);
-    fb_fill_circle(cx, cy, r - 4, 0x000A1228);
-    fb_draw_arc(cx, cy, r, 4, 150, 200, UI_NEON_CYAN, 255);
-    fb_draw_arc(cx, cy, r, 3, 350, 150, UI_NEON_VIOLET, 235);
-    fb_draw_arc(cx, cy, r - 8, 1, 0, 360, 0x0070D8F8, 150);
-    for (int a = 0; a < 360; a += 6) {                 /* tick marks */
-        int r0 = r - 20, r1 = r - 13;
-        uint32_t col = (a > 130 && a < 320) ? UI_NEON_CYAN : UI_NEON_VIOLET;
-        fb_draw_line_aa(cx + fb_cos1024(a) * r0 / 1024, cy + fb_sin1024(a) * r0 / 1024,
-                        cx + fb_cos1024(a) * r1 / 1024, cy + fb_sin1024(a) * r1 / 1024, 1, col, 170);
-    }
-    fb_draw_arc(cx, cy, r - 26, 2, 0, 360, 0x0048C0F0, 200);
-    /* microphone in its own ring, waveform to both sides */
-    int my = cy - r / 6;
-    fs_voice_wave(cx, my, r - 44 > 30 ? 60 : 30, r / 4, listening ? level : 0, UI_NEON_CYAN, UI_NEON_VIOLET);
-    fb_fill_circle(cx, my, r / 4 + 2, 0x000A1228);
-    fb_draw_arc(cx, my, r / 4 + 2, 2, 0, 360, listening ? UI_NEON_CYAN : 0x006C7CA8, 255);
-    glyph_draw(GLYPH_MIC, cx - r / 7, my - r / 7, r * 2 / 7, listening ? 0x00C8F4FF : 0x008C98B8, 0x000A1228);
-}
 
 /* 13 px text helpers for dense pages (installer). */
 static void fs_t13(int x, int y, const char *text, uint32_t col) { fb_text(x, y, text, col, FONT_UI); }
 static void fs_fit13(int x, int y, int max_w, const char *text, uint32_t col) { fs_text_fit(x, y, max_w, text, col, FONT_UI); }
+
+/*
+ * First boot of an installed system: the Debian packages, Wine and the Tor
+ * Browser that travelled inside the media are unpacked and installed now.
+ * It takes a while, so it gets the screen to itself and says what it is on,
+ * the way an operating system's own "getting things ready" step does.
+ */
+static int fs_setup_pct(const char *msg)
+{
+    /* "...: 128 of 249 packages" -> 128/249. */
+    long a = -1, b = -1;
+    for (const char *p = msg; *p; p++) {
+        if (p[0] == ' ' && p[1] == 'o' && p[2] == 'f' && p[3] == ' ') {
+            const char *q = p;
+            while (q > msg && q[-1] >= '0' && q[-1] <= '9') q--;
+            if (q == p) continue;
+            a = 0;
+            for (const char *r = q; r < p; r++) a = a * 10 + (*r - '0');
+            b = 0;
+            for (const char *r = p + 4; *r >= '0' && *r <= '9'; r++) b = b * 10 + (*r - '0');
+            break;
+        }
+    }
+    if (a < 0 || b <= 0) return -1;
+    if (a > b) a = b;
+    return (int)(a * 100 / b);
+}
+
+static void draw_first_setup(void)
+{
+    int W = (int)fb_get_width(), H = (int)fb_get_height();
+    int cx = W / 2, cy = H / 2;
+    char msg[200];
+    int state = layers_state(msg, sizeof(msg));
+    if (!msg[0]) snprintf(msg, sizeof(msg), "Preparing the built-in software");
+
+    draw_backdrop();
+    icon_kryzen_logo(cx - 44, cy - 182, 88);
+    fs_text_center(0, cy - 86, W, "Getting Kryzen ready", FS_WHITE, FONT_HEADLINE);
+    fs_text_center(0, cy - 38, W,
+                   "Installing the Linux, Windows and Tor Browser software that came with this system.",
+                   FS_DIM, FONT_UI);
+
+    int pct = fs_setup_pct(msg);
+    int bw = 460;
+    fb_blend_rounded_rect(cx - bw / 2, cy + 16, bw, 10, 5, 0x00B8C4E8, 50);
+    if (pct >= 0) {
+        int fill = bw * pct / 100;
+        fb_fill_rounded_rect_grad(cx - bw / 2, cy + 16, fill > 10 ? fill : 10, 10, 5,
+                                  UI_NEON_CYAN, UI_NEON_VIOLET, 255);
+        char pc[16];
+        snprintf(pc, sizeof(pc), "%d%%", pct);
+        fs_text_center(0, cy + 38, W, pc, FS_DIM, FONT_UI);
+    } else {
+        /* no count to read yet: a sweep so the screen is not simply still */
+        static int sweep;
+        sweep = (sweep + 7) % (bw - 90);
+        fb_fill_rounded_rect_grad(cx - bw / 2 + sweep, cy + 16, 90, 10, 5,
+                                  UI_NEON_CYAN, UI_NEON_VIOLET, 255);
+    }
+    fs_text_center(0, cy + 70, W, msg, FS_WHITE, FONT_UI);
+    if (state == LAYERS_FAILED)
+        fs_text_center(0, cy + 100, W, "This step did not finish. You can sign in and retry it from Settings.",
+                       T(DANGER), FONT_UI);
+    else
+        fs_text_center(0, cy + 100, W, "Leave the computer on. This runs once.", FS_FAINT, FONT_UI);
+
+    {   /* nobody is trapped here: the desktop is usable while it finishes */
+        int bx = cx - 110, by = cy + 146;
+        fs_secondary(bx, by, 220, 36, "Continue without waiting", 1);
+    }
+}
 
 static void draw_loading(void)
 {
@@ -450,6 +501,7 @@ void ui_shell_render_fullscreen(void)
     case UI_MODE_SETUP:   login_draw_setup(); break;
     case UI_MODE_LOCK:    login_draw_lock();  break;
     case UI_MODE_INSTALLER: installer_draw(); break;
+    case UI_MODE_FIRSTSETUP: draw_first_setup(); break;
     default: return;
     }
     fb_present();
@@ -523,6 +575,58 @@ void ui_shell_show_installer_complete(void)
     ui_copy(g_ui.status, sizeof(g_ui.status), "INSTALL COMPLETE");
     installer_on_complete();
     ui_shell_draw_frame();
+}
+
+/* ---- First boot of an installed system ---------------------------------- */
+
+/* What the shell shows once the built-in software is in (or the owner stops
+ * waiting for it): the same choice the kernel makes at the end of boot. */
+static void ui_shell_after_first_setup(void)
+{
+    if (!account_exists()) ui_shell_show_setup_wizard();
+    else if (user_count() > 1 || account_has_sign_in()) ui_shell_show_lock_screen();
+    else ui_shell_unlock_desktop();
+}
+
+/* Shown only when this boot really is unpacking the built-in software. */
+int ui_shell_show_first_setup(void)
+{
+    char msg[200];
+    ui_shell_ensure_init();
+    if (layers_state(msg, sizeof(msg)) != LAYERS_INSTALLING) return 0;
+    g_ui.mode = UI_MODE_FIRSTSETUP;
+    ui_copy(g_ui.status, sizeof(g_ui.status), "SETTING UP");
+    ui_shell_draw_frame();
+    return 1;
+}
+
+/* Called from the desktop loop: repaints while the work goes on and moves on
+ * by itself when it is done. Redrawing only on a changed line keeps the loop
+ * cheap, but the sweep needs motion, so an idle redraw happens now and then. */
+void ui_shell_first_setup_poll(void)
+{
+    static char last[200];
+    static int idle;
+    char msg[200];
+    if (g_ui.mode != UI_MODE_FIRSTSETUP) return;
+    int state = layers_state(msg, sizeof(msg));
+    if (state == LAYERS_READY || state == LAYERS_NONE) {
+        last[0] = 0;
+        ui_shell_after_first_setup();
+        return;
+    }
+    if (strcmp(msg, last) || ++idle >= 25) {
+        ui_copy(last, sizeof(last), msg);
+        idle = 0;
+        ui_shell_draw_frame();
+    }
+}
+
+/* "Continue without waiting", and Enter / Escape do the same. */
+static void ui_shell_first_setup_click(int mx, int my)
+{
+    int cx = (int)fb_get_width() / 2, cy = (int)fb_get_height() / 2;
+    if (ui_hit(mx, my, cx - 110, cy + 146, 220, 36)) ui_shell_after_first_setup();
 }
 
 /* The selected user is in (or the live session starts): show the desktop.
@@ -619,6 +723,7 @@ void ui_shell_lock_input(uint32_t key, char ch)
     if (g_ui.mode == UI_MODE_LOCK)       login_lock_input(key, ch);
     else if (g_ui.mode == UI_MODE_SETUP) login_setup_input(key, ch);
     else if (g_ui.mode == UI_MODE_INSTALLER) installer_input(key, ch);
+    else if (g_ui.mode == UI_MODE_FIRSTSETUP) { if (key == 10 || key == 0x101) ui_shell_after_first_setup(); }
     desktop_invalidate();
 }
 
@@ -627,6 +732,7 @@ void ui_shell_login_click(int x, int y)
     if (g_ui.mode == UI_MODE_LOCK)       login_lock_click(x, y);
     else if (g_ui.mode == UI_MODE_SETUP) login_setup_click(x, y);
     else if (g_ui.mode == UI_MODE_INSTALLER) installer_click(x, y);
+    else if (g_ui.mode == UI_MODE_FIRSTSETUP) ui_shell_first_setup_click(x, y);
     desktop_invalidate();
 }
 
@@ -638,6 +744,18 @@ void ui_shell_set_mouse(int speed, int swap)
 {
     g_mouse_speed = speed < 1 ? 1 : speed > 4 ? 4 : speed;
     g_mouse_swap = swap ? 1 : 0;
+}
+
+/* Absolute pointers (touch screens, tablets): the cursor goes to (x, y). */
+void ui_shell_set_cursor(int x, int y)
+{
+    uint32_t W = fb_get_width(), H = fb_get_height();
+    ui_shell_ensure_init();
+    if (W == 0 || H == 0) return;
+    g_ui.cursor_x = ui_clamp(x, 0, (int)W - 1);
+    g_ui.cursor_y = ui_clamp(y, 0, (int)H - 1);
+    if (desktop_system_is_initialized())
+        desktop_system_handle_mouse_move(g_ui.cursor_x, g_ui.cursor_y);
 }
 
 void ui_shell_move_cursor(int dx, int dy)

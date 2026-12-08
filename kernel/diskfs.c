@@ -19,6 +19,10 @@
  *                      superblock. Such a disk is marked version 2, so an
  *                      older kernel leaves it alone instead of overwriting
  *                      the chunks; a disk that never grows stays version 1.
+ *   A volume grown past what its space map covers gets a bigger map placed
+ *   at the start of the new space (version 3): bitmap_start then points
+ *   into the data area, and older kernels refuse the disk instead of
+ *   writing files over the moved map.
  *
  * Safety rules:
  *   - A disk is formatted only if it is completely blank. A disk that holds
@@ -49,6 +53,7 @@
 #define FS_MAX_BLOCKS   (1u << 24)          /* 64 GB */
 #define FS_VERSION      1
 #define FS_VERSION_EXT  2                   /* has extension chunks */
+#define FS_VERSION_BMP  3                   /* space map moved into the data area */
 
 typedef struct {
     char     magic[8];                      /* "JARVISFS" */
@@ -200,7 +205,7 @@ static int add_chunk(void)
     if (wr(b, FS_CHUNK_BLOCKS, &g_table[first]) != 0) return -1;
     for (uint32_t k = 0; k < FS_CHUNK_BLOCKS; k++) bit_set(b + k);
     g_super.chunk_start[g_super.chunk_count++] = b;
-    g_super.version = FS_VERSION_EXT;
+    if (g_super.version < FS_VERSION_EXT) g_super.version = FS_VERSION_EXT;
     if (write_super() != 0 || write_bitmap() != 0) {
         g_super.chunk_count--;
         for (uint32_t k = 0; k < FS_CHUNK_BLOCKS; k++) bit_clr(b + k);
@@ -280,6 +285,9 @@ static void rebuild_bitmap(void)
     for (uint32_t c = 0; c < g_super.chunk_count; c++)
         for (uint32_t k = 0; k < FS_CHUNK_BLOCKS; k++)
             bit_set(g_super.chunk_start[c] + k);    /* more file table */
+    if (g_super.bitmap_start >= g_super.data_start)
+        for (uint32_t k = 0; k < g_super.bitmap_blocks; k++)
+            bit_set(g_super.bitmap_start + k);      /* the space map, moved by a resize */
     for (int i = 0; i < g_nent; i++)
         if (g_table[i].used)
             for (uint32_t x = 0; x < g_table[i].extent_count && x < FS_MAX_EXTENTS; x++)
@@ -288,27 +296,6 @@ static void rebuild_bitmap(void)
                         bit_set(g_table[i].extents[x].start + k);
 }
 
-static int load_file(int idx)
-{
-    fs_entry_t *e = &g_table[idx];
-    uint8_t *data = vfs_restore_node(e->path, (int)e->is_dir, (size_t)e->size, idx);
-    if (!data) return -1;
-
-    uint64_t left = e->size;
-    for (uint32_t x = 0; x < e->extent_count && left; x++) {
-        for (uint32_t k = 0; k < e->extents[x].count && left; k += 16) {
-            uint32_t n = e->extents[x].count - k;
-            if (n > 16) n = 16;
-            if (rd(e->extents[x].start + k, n, g_io) != 0) return -1;
-            uint64_t bytes = (uint64_t)n * FS_BLOCK;
-            if (bytes > left) bytes = left;
-            memcpy(data, g_io, bytes);
-            data += bytes;
-            left -= bytes;
-        }
-    }
-    return left ? -1 : 0;
-}
 
 static void diskfs_clear_selection(void)
 {
@@ -354,8 +341,12 @@ static int diskfs_mount_range(int dev, uint64_t start_sector,
             diskfs_clear_selection();
             return -1;
         }
-    } else if ((g_super.version != FS_VERSION && g_super.version != FS_VERSION_EXT) || g_super.block_size != FS_BLOCK ||
+    } else if ((g_super.version != FS_VERSION && g_super.version != FS_VERSION_EXT && g_super.version != FS_VERSION_BMP) ||
+               g_super.block_size != FS_BLOCK ||
                g_super.total_blocks > total_blocks ||
+               (uint64_t)g_super.bitmap_blocks * FS_BLOCK * 8 < g_super.total_blocks ||
+               (uint64_t)g_super.bitmap_start + g_super.bitmap_blocks > g_super.total_blocks ||
+               (g_super.bitmap_start >= g_super.data_start) != (g_super.version == FS_VERSION_BMP) ||
                g_super.table_blocks != FS_PRIMARY * sizeof(fs_entry_t) / FS_BLOCK ||
                (g_super.version == FS_VERSION && g_super.chunk_count) || g_super.chunk_count > FS_MAX_CHUNKS) {
         terminal_puts("[FS] Unsupported file system version; leaving the disk untouched\n");
@@ -382,7 +373,7 @@ static int diskfs_mount_range(int dev, uint64_t start_sector,
     for (int i = 0; i < g_nent; i++) {
         if (!g_table[i].used) continue;
         g_table[i].path[sizeof(g_table[i].path) - 1] = 0;
-        if (load_file(i) == 0) files++; else bad++;
+        if (vfs_restore_meta(g_table[i].path, (int)g_table[i].is_dir, g_table[i].size, i) == 0) files++; else bad++;
     }
     terminal_printf("[FS] Mounted %s (%s): %d item(s) restored, %llu of %llu MB used\n",
         info.name, info.model, files,
@@ -393,6 +384,20 @@ static int diskfs_mount_range(int dev, uint64_t start_sector,
     return 0;
 }
 
+/* A volume that is the whole disk (no partition table: starts at sector 0)
+ * whose disk got bigger, e.g. a VM disk image enlarged with truncate or
+ * qemu-img, grows to fill it, as a partition volume does when Disks extends
+ * it. Partition volumes are left at their partition's size. */
+static void grow_whole_disk(void)
+{
+    if (!g_mounted || g_start_sector != 0) return;
+    uint64_t want = diskfs_max_blocks();
+    if (want <= g_super.total_blocks + 2560) return;       /* under 10 MB of new space */
+    char err[160];
+    if (diskfs_resize(want, err, sizeof(err)) != 0)
+        terminal_printf("[FS] The disk has grown, but the volume could not follow: %s\n", err);
+}
+
 void diskfs_mount(void)
 {
     static dm_disk_t disk;
@@ -400,15 +405,20 @@ void diskfs_mount(void)
         if (dm_disk_info(dev, &disk) != 0) continue;
         for (int p = 0; p < disk.nparts; p++) {
             if (!strcmp(disk.parts[p].fs, "JARVISFS") &&
-                diskfs_mount_range(dev, disk.parts[p].start, disk.parts[p].sectors, 0) == 0)
+                diskfs_mount_range(dev, disk.parts[p].start, disk.parts[p].sectors, 0) == 0) {
+                grow_whole_disk();
                 return;
+            }
         }
     }
 
     /* Preserve the existing blank-image development workflow. A partitioned
      * disk with no KryzenFS volume is left alone by diskfs_mount_range(). */
-    if (!block_count() || diskfs_mount_range(0, 0, 0, 1) != 0)
+    if (!block_count() || diskfs_mount_range(0, 0, 0, 1) != 0) {
         terminal_puts("[FS] No usable Kryzen data volume: files are kept in memory only and will not survive a restart\n");
+        return;
+    }
+    grow_whole_disk();
 }
 
 int diskfs_mount_partition(int dev, uint64_t start_sector, uint64_t sector_count)
@@ -446,6 +456,247 @@ int diskfs_format_partition(int dev, uint64_t start_sector, uint64_t sector_coun
     if (g_fs_lock < 0) g_fs_lock = kmutex_create("jarvisfs");
     terminal_printf("[FS] Formatted %s partition: %llu MB\n", info.name,
                     (unsigned long long)(total_blocks * FS_BLOCK >> 20));
+    return 0;
+}
+
+
+/* ---- Files kept on disk (not in memory) -----------------------------------
+ * Files over a megabyte are not held in RAM (kernel/vfs.c): their contents
+ * stay in their blocks here and are read and written in place, so a file can
+ * be as large as the disk (a 150 MB download, a GB of software). Such a file
+ * grows in big contiguous runs (each new run at least as large as the file
+ * so far), so the 14 runs of an entry cover many GB; the unused tail of the
+ * last run is given back when the file is closed (diskfs_trim). Its entry is
+ * written by the next sync, or by a trim. Blocks are only ever released after
+ * the entry that no longer lists them has been written. */
+static uint8_t g_dio[65536];
+
+static uint64_t ent_blocks(const fs_entry_t *e)
+{
+    uint64_t n = 0;
+    for (uint32_t x = 0; x < e->extent_count && x < FS_MAX_EXTENTS; x++) n += e->extents[x].count;
+    return n;
+}
+
+/* Disk block of file block fb, and how many blocks follow it contiguously
+ * (within its run). 0 when fb is past the allocation. */
+static uint32_t ent_map(const fs_entry_t *e, uint64_t fb, uint32_t *run)
+{
+    for (uint32_t x = 0; x < e->extent_count && x < FS_MAX_EXTENTS; x++) {
+        if (fb < e->extents[x].count) {
+            if (run) *run = e->extents[x].count - (uint32_t)fb;
+            return e->extents[x].start + (uint32_t)fb;
+        }
+        fb -= e->extents[x].count;
+    }
+    return 0;
+}
+
+/* Makes room for `need` blocks, with spare room to grow into. -1: disk full. */
+static int ent_grow(fs_entry_t *e, uint64_t need)
+{
+    uint64_t have = ent_blocks(e);
+    if (have >= need) return 0;
+    uint32_t total = (uint32_t)g_super.total_blocks;
+    uint64_t extra = have < 256 ? 256 : have;             /* at least 1 MB, then double */
+    if (extra > 65536) extra = 65536;                     /* at most 256 MB ahead */
+    uint64_t want = need - have + extra, must = need - have;
+    /* 1. lengthen the last run in place */
+    if (e->extent_count) {
+        uint32_t *cnt = &e->extents[e->extent_count - 1].count;
+        uint32_t b = e->extents[e->extent_count - 1].start + *cnt;
+        while (want && b < total && !bit_get(b)) { bit_set(b); (*cnt)++; b++; want--; if (must) must--; }
+    }
+    /* 2. new runs: the first free run big enough, else the biggest one */
+    while (must && e->extent_count < FS_MAX_EXTENTS) {
+        uint32_t best = 0, best_len = 0, b = g_super.data_start;
+        while (b < total) {
+            while (b < total && bit_get(b)) b++;
+            uint32_t s = b;
+            while (b < total && !bit_get(b) && b - s < want) b++;
+            if (b - s > best_len) { best = s; best_len = b - s; }
+            if (best_len >= want) break;
+        }
+        if (!best_len) break;
+        for (uint32_t k = 0; k < best_len; k++) bit_set(best + k);
+        e->extents[e->extent_count].start = best;
+        e->extents[e->extent_count].count = best_len;
+        e->extent_count++;
+        want = want > best_len ? want - best_len : 0;
+        must = must > best_len ? must - best_len : 0;
+    }
+    return must ? -1 : 0;
+}
+
+/* Reads or writes [off, off+len) of the file through g_dio. */
+static int ent_io(fs_entry_t *e, uint64_t off, void *buf, size_t len, int write)
+{
+    uint8_t *p = (uint8_t *)buf;
+    uint64_t old_size = e->size;
+    while (len) {
+        uint64_t fb = off / FS_BLOCK;
+        uint32_t in_blk = (uint32_t)(off % FS_BLOCK), run = 0;
+        uint32_t db = ent_map(e, fb, &run);
+        if (!db) return -1;
+        uint32_t n = run < 16 ? run : 16;
+        uint64_t span = (uint64_t)n * FS_BLOCK - in_blk;
+        size_t take = len < span ? len : (size_t)span;
+        n = (uint32_t)((in_blk + take + FS_BLOCK - 1) / FS_BLOCK);
+        if (!write) {
+            if (rd(db, n, g_dio) != 0) return -1;
+            memcpy(p, g_dio + in_blk, take);
+        } else {
+            int whole = in_blk == 0 && take % FS_BLOCK == 0;
+            if (!whole) {
+                if (fb * FS_BLOCK < old_size) { if (rd(db, n, g_dio) != 0) return -1; }   /* keep what is there */
+                else memset(g_dio, 0, (size_t)n * FS_BLOCK);
+            }
+            memcpy(g_dio + in_blk, p, take);
+            if (wr(db, n, g_dio) != 0) return -1;
+        }
+        p += take; off += take; len -= take;
+    }
+    return 0;
+}
+
+int diskfs_direct_ok(const char *path) { return g_mounted && persistable(path); }
+
+uint64_t diskfs_file_size(int idx) { return idx >= 0 && idx < g_nent && g_table[idx].used ? g_table[idx].size : 0; }
+
+/* Bytes read (short at the end of the file), or -1. */
+int diskfs_pread(int idx, uint64_t off, void *buf, size_t len)
+{
+    if (!g_mounted || idx < 0 || idx >= g_nent) return -1;
+    fs_lock();
+    fs_entry_t *e = &g_table[idx];
+    int n = -1;
+    if (e->used && !e->is_dir) {
+        if (off >= e->size) n = 0;
+        else {
+            if (len > e->size - off) len = (size_t)(e->size - off);
+            n = ent_io(e, off, buf, len, 0) == 0 ? (int)len : -1;
+        }
+    }
+    fs_unlock();
+    return n;
+}
+
+/* 0, -1 (I/O error), -2 (disk full). The entry is written by the next sync. */
+int diskfs_pwrite(int idx, uint64_t off, const void *buf, size_t len)
+{
+    if (!g_mounted || idx < 0 || idx >= g_nent) return -1;
+    fs_lock();
+    fs_entry_t *e = &g_table[idx];
+    int rc = -1;
+    if (e->used && !e->is_dir) {
+        uint64_t end = off + len;
+        if (ent_grow(e, (end + FS_BLOCK - 1) / FS_BLOCK) != 0) rc = -2;
+        else {
+            int ok = 1;
+            if (off > e->size) {                          /* a hole: zeros, as a sparse file reads */
+                static const uint8_t zero[FS_BLOCK];
+                for (uint64_t z = e->size; z < off && ok;) {
+                    size_t k = off - z < FS_BLOCK ? (size_t)(off - z) : FS_BLOCK;
+                    if (ent_io(e, z, (void *)zero, k, 1) != 0) ok = 0;
+                    else { z += k; e->size = z; }
+                }
+            }
+            rc = ok && ent_io(e, off, (void *)buf, len, 1) == 0 ? 0 : -1;
+            if (rc == 0 && end > e->size) e->size = end;
+        }
+    }
+    fs_unlock();
+    if (rc == -2 && !g_full_reported) { g_full_reported = 1; scheduler_post_event("Disk is full: a file could not be written"); }
+    return rc;
+}
+
+/* A smaller size (the blocks past it are given back by the trim), or a
+ * bigger one (zeros, through the hole fill of diskfs_pwrite). */
+int diskfs_truncate(int idx, uint64_t size)
+{
+    if (!g_mounted || idx < 0 || idx >= g_nent) return -1;
+    uint64_t cur = diskfs_file_size(idx);
+    if (size > cur) { static const uint8_t z = 0; return diskfs_pwrite(idx, size - 1, &z, 1); }
+    fs_lock();
+    if (g_table[idx].used) g_table[idx].size = size;
+    fs_unlock();
+    diskfs_trim(idx);
+    return 0;
+}
+
+/* Gives back the blocks past the end of the file; writes its entry. */
+void diskfs_trim(int idx)
+{
+    if (!g_mounted || idx < 0 || idx >= g_nent) return;
+    fs_lock();
+    fs_entry_t *e = &g_table[idx];
+    if (e->used && !e->is_dir) {
+        uint64_t keep = (e->size + FS_BLOCK - 1) / FS_BLOCK;
+        fs_entry_t old = *e;
+        uint64_t seen = 0;
+        uint32_t x = 0;
+        for (; x < e->extent_count && seen < keep; x++) {
+            if (seen + e->extents[x].count > keep) e->extents[x].count = (uint32_t)(keep - seen);
+            seen += e->extents[x].count;
+        }
+        e->extent_count = x;
+        for (; x < FS_MAX_EXTENTS; x++) e->extents[x].start = e->extents[x].count = 0;
+        if (write_entry(idx) == 0) {
+            /* release what the written entry no longer lists */
+            uint64_t fb = 0;
+            for (uint32_t i = 0; i < old.extent_count; i++)
+                for (uint32_t k = 0; k < old.extents[i].count; k++, fb++)
+                    if (fb >= keep) bit_clr(old.extents[i].start + k);
+        } else *e = old;
+    }
+    fs_unlock();
+}
+
+/* A file that outgrew memory: its contents go into fresh blocks, then its
+ * entry (old_idx, or a new one) is switched over and the old blocks released,
+ * as a save does. Returns the entry index, or -1 / -2 (disk full). */
+int diskfs_direct_create(int old_idx, const char *path, const void *data, uint64_t size)
+{
+    if (!g_mounted || !persistable(path)) return -1;
+    fs_lock();
+    int idx = old_idx;
+    if (idx < 0 || idx >= g_nent) {
+        /* a save that ran just before may have given this file an entry already */
+        idx = -1;
+        for (int i = 0; i < g_nent && idx < 0; i++) if (g_table[i].used && !strcmp(g_table[i].path, path)) idx = i;
+        for (int i = 0; i < g_nent && idx < 0; i++) if (!g_table[i].used) idx = i;
+        if (idx < 0) idx = add_chunk();
+    }
+    int rc = -1;
+    if (idx >= 0) {
+        fs_entry_t fresh;
+        memset(&fresh, 0, sizeof(fresh));
+        fresh.used = 1;
+        strncpy(fresh.path, path, sizeof(fresh.path) - 1);
+        if (ent_grow(&fresh, (size + FS_BLOCK - 1) / FS_BLOCK) != 0) { free_extents(&fresh); rc = -2; }
+        else if (size && ent_io(&fresh, 0, (void *)data, (size_t)size, 1) != 0) free_extents(&fresh);
+        else {
+            fresh.size = size;
+            fs_entry_t old = g_table[idx];
+            g_table[idx] = fresh;
+            if (write_entry(idx) != 0) { g_table[idx] = old; free_extents(&fresh); }
+            else { if (old.used) free_extents(&old); rc = idx; }
+        }
+    }
+    fs_unlock();
+    if (rc == -2 && !g_full_reported) { g_full_reported = 1; scheduler_post_event("Disk is full: a file could not be written"); }
+    return rc;
+}
+
+/* A kept-on-disk file was renamed (or just written): store its entry. */
+static int save_direct(int slot, const vfs_slot_info_t *s)
+{
+    int idx = s->disk_idx;
+    if (idx < 0 || idx >= g_nent || !g_table[idx].used) return -2;
+    fs_entry_t *e = &g_table[idx];
+    if (strcmp(e->path, s->path)) { memset(e->path, 0, sizeof(e->path)); strncpy(e->path, s->path, sizeof(e->path) - 1); }
+    if (write_entry(idx) != 0) return -2;
+    vfs_slot_synced(slot, idx, s->gen);
     return 0;
 }
 
@@ -521,7 +772,7 @@ int diskfs_sync(void)
         vfs_slot_info_t s;
         if (vfs_slot_info(i, &s) != 0 || !s.dirty || !persistable(s.path))
             continue;
-        int rc = save_slot(i, &s);
+        int rc = s.direct ? save_direct(i, &s) : save_slot(i, &s);
         if (rc == 0) {
             changed++;
         } else if (rc == -1 && !g_full_reported) {
@@ -571,7 +822,7 @@ int diskfs_sync_verified(void)
             failed = 1;
             continue;
         }
-        if (s.is_dir || !s.size) continue;
+        if (s.is_dir || !s.size || s.direct) continue;      /* kept on disk: nothing in memory to compare */
 
         uint64_t left = s.size, offset = 0;
         for (uint32_t x = 0; x < e->extent_count && left; x++) {
@@ -631,9 +882,7 @@ uint64_t diskfs_max_blocks(void)
     if (block_get_info(g_dev, &info) != 0) return 0;
     uint64_t m = g_limit_blocks;
     if (!m) m = (info.sectors - g_start_sector) / FS_SPB;
-    uint64_t cap = (uint64_t)g_super.bitmap_blocks * FS_BLOCK * 8;
-    if (m > cap) m = cap;
-    if (m > FS_MAX_BLOCKS) m = FS_MAX_BLOCKS;
+    if (m > FS_MAX_BLOCKS) m = FS_MAX_BLOCKS;      /* a bigger space map is made if needed */
     return m;
 }
 
@@ -664,6 +913,30 @@ uint64_t diskfs_min_blocks(void)
     return hi + margin;
 }
 
+/* The volume is growing past what its space map covers: put a big enough
+ * map at the start of the new space (free by definition) and point the
+ * superblock at it. Written map first, superblock last, so a crash in
+ * between leaves the old, still valid layout. Called with the lock held. */
+static int grow_space_map(uint64_t new_blocks, char *err, size_t n)
+{
+    uint64_t old = g_super.total_blocks;
+    uint32_t nb = (uint32_t)((new_blocks + FS_BLOCK * 8 - 1) / (FS_BLOCK * 8));
+    if (old + nb + 256 > new_blocks) {
+        snprintf(err, n, "grow it by at least %u MB at once", (unsigned)((nb + 256) * FS_BLOCK >> 20) + 1);
+        return -1;
+    }
+    for (uint32_t k = 0; k < nb; k++) bit_set((uint32_t)old + k);
+    if (wr(old, nb, g_bitmap) != 0) {
+        for (uint32_t k = 0; k < nb; k++) bit_clr((uint32_t)old + k);
+        snprintf(err, n, "could not write the new space map");
+        return -1;
+    }
+    g_super.bitmap_start = (uint32_t)old;
+    g_super.bitmap_blocks = nb;
+    g_super.version = FS_VERSION_BMP;
+    return 0;
+}
+
 int diskfs_resize(uint64_t new_blocks, char *err, size_t n)
 {
     if (!g_mounted) { snprintf(err, n, "no JARVIS disk is mounted"); return -1; }
@@ -674,14 +947,27 @@ int diskfs_resize(uint64_t new_blocks, char *err, size_t n)
     else if (new_blocks < minb) snprintf(err, n, "files use the disk up to %u MB; the smallest possible size is %u MB",
                                           (unsigned)((minb - g_used_blocks / 4 - 256) * FS_BLOCK >> 20), (unsigned)(minb * FS_BLOCK >> 20));
     else {
-        uint64_t old = g_super.total_blocks;
+        fs_super_t saved = g_super;
+        int moved = new_blocks > (uint64_t)g_super.bitmap_blocks * FS_BLOCK * 8;
+        if (moved && grow_space_map(new_blocks, err, n) != 0) {
+            fs_unlock();
+            return -1;
+        }
         g_super.total_blocks = new_blocks;
         memset(g_io, 0, FS_BLOCK);
         memcpy(g_io, &g_super, sizeof(g_super));
-        if (wr(0, 1, g_io) != 0) { g_super.total_blocks = old; snprintf(err, n, "could not write the superblock"); }
-        else {
+        if (wr(0, 1, g_io) != 0 || block_flush(g_dev) != 0) {
+            if (moved)
+                for (uint32_t k = 0; k < g_super.bitmap_blocks; k++) bit_clr(g_super.bitmap_start + k);
+            g_super = saved;                        /* the disk still holds the old superblock */
+            snprintf(err, n, "could not write the superblock");
+        } else {
             rc = 0;
-            terminal_printf("[FS] Volume resized from %u MB to %u MB\n", (unsigned)(old * FS_BLOCK >> 20), (unsigned)(new_blocks * FS_BLOCK >> 20));
+            if (moved)
+                terminal_printf("[FS] Space map moved to block %u (%u blocks) to cover the new size\n",
+                                (unsigned)g_super.bitmap_start, (unsigned)g_super.bitmap_blocks);
+            terminal_printf("[FS] Volume resized from %u MB to %u MB\n", (unsigned)(saved.total_blocks * FS_BLOCK >> 20),
+                            (unsigned)(new_blocks * FS_BLOCK >> 20));
         }
     }
     fs_unlock();
@@ -751,6 +1037,9 @@ static void diskfs_check_process(void)
     for (uint32_t c = 0; c < g_super.chunk_count; c++)          /* table chunks own their blocks */
         for (uint32_t k = 0; k < FS_CHUNK_BLOCKS; k++)
             g_chk_owned[(g_super.chunk_start[c] + k) / 8] |= (uint8_t)(1u << ((g_super.chunk_start[c] + k) % 8));
+    if (g_super.bitmap_start >= g_super.data_start)             /* so does a moved space map */
+        for (uint32_t k = 0; k < g_super.bitmap_blocks; k++)
+            g_chk_owned[(g_super.bitmap_start + k) / 8] |= (uint8_t)(1u << ((g_super.bitmap_start + k) % 8));
     for (int i = 0; i < g_nent; i++) {
         fs_entry_t *e = &g_table[i];
         if (!e->used) continue;

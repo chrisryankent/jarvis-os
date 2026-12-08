@@ -22,12 +22,12 @@ def wait_for_socket(path: str, qemu: subprocess.Popen[bytes], timeout: float) ->
     return sock.exists()
 
 
-def terminate(proc: subprocess.Popen[bytes] | None) -> None:
+def terminate(proc: subprocess.Popen[bytes] | None, grace: float = 3) -> None:
     if proc is None or proc.poll() is not None:
         return
     proc.terminate()
     try:
-        proc.wait(timeout=3)
+        proc.wait(timeout=grace)
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=3)
@@ -72,7 +72,7 @@ def main() -> int:
     except KeyboardInterrupt:
         return 130
     finally:
-        terminate(bridge)
+        terminate(bridge, grace=15)     # it stops whisper, the language model and the voice engine
         terminate(qemu)
 
 

@@ -457,6 +457,35 @@ void sysmon_event_callback(wm_window_t *win, wm_input_event_t *event)
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
 
+    if (event->type == IE_TEXT_INPUT && event->data.text.ch >= '1' && event->data.text.ch <= '3') {
+        g_sysmon.tab = event->data.text.ch - '1';                   /* 1 2 3: tabs */
+        return;
+    }
+    if (event->type == IE_KEY_DOWN) {
+        uint32_t k = event->data.keyboard.key;
+        int mods = event->data.keyboard.mods;
+        if ((mods & KMOD_CTRL) && k == WM_KEY_TAB) { g_sysmon.tab = (g_sysmon.tab + 1) % 3; return; }
+        if (g_sysmon.tab != 0 || !g_sysmon.proc_count) return;
+        int cur = -1;
+        for (int i = 0; i < g_sysmon.proc_count; i++) if (g_sysmon.procs[i].pid == g_sysmon.selected_pid) cur = i;
+        if (k == WM_KEY_DOWN || k == WM_KEY_UP) {
+            int next = cur < 0 ? 0 : cur + (k == WM_KEY_DOWN ? 1 : -1);
+            if (next < 0) next = 0;
+            if (next >= g_sysmon.proc_count) next = g_sysmon.proc_count - 1;
+            g_sysmon.selected_pid = g_sysmon.procs[next].pid;
+        } else if (k == WM_KEY_HOME) {
+            g_sysmon.selected_pid = g_sysmon.procs[0].pid;
+        } else if (k == WM_KEY_END) {
+            g_sysmon.selected_pid = g_sysmon.procs[g_sysmon.proc_count - 1].pid;
+        } else if (k == WM_KEY_DELETE) {                           /* End task, as the button */
+            proc_info_t *sel = mon_selected();
+            if (sel && proc_kill(sel->pid) == 0) g_sysmon.selected_pid = 0;
+        } else if (k == ' ') {                                     /* Suspend / Resume */
+            proc_info_t *sel = mon_selected();
+            if (sel) { if (sel->suspended) proc_resume(sel->pid); else proc_suspend(sel->pid); }
+        }
+        return;
+    }
     if (event->type != IE_MOUSE_DOWN || event->data.mouse.button != 1)
         return;
 
