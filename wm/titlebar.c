@@ -14,7 +14,7 @@
 #include "../desktop/ui.h"
 #include <string.h>
 
-#define COL_CLOSE_HOVER 0x00C42B1C
+#define COL_CLOSE_HOVER 0x00474747
 
 static void draw_shadow(wm_window_t *win, int focused)
 {
@@ -117,13 +117,13 @@ void wm_draw_window(wm_window_t *win, uint32_t *framebuffer)
 
         /* Frame: the focused window wears the cyan-to-violet outline with a
          * soft glow; the others a quiet hairline. */
-        uint32_t border = focused ? UI_NEON_CYAN : T(BORDER);
+        uint32_t border = focused ? T(ACCENT) : T(BORDER);
         if (theme_get_mode() == THEME_HIGH_CONTRAST)
             border = focused ? T(ACCENT) : T(BORDER);
         fb_fill_rounded_rect(win->x, win->y, win->w, win->h, radius, T(WINDOW));
         if (focused && theme_get_mode() != THEME_HIGH_CONTRAST)
             fb_neon_rounded_rect(win->x - 1, win->y - 1, win->w + 2, win->h + 2, radius + 1, 2, 6,
-                                 UI_NEON_CYAN, UI_NEON_VIOLET, 255);
+                                 T(ACCENT), T(ACCENT), 100);
         else
             fb_neon_rounded_rect(win->x, win->y, win->w, win->h, radius, 1, 0, border, border, 255);
     }

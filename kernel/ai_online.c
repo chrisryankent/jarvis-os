@@ -7,21 +7,15 @@
  * Terminal, kernel/ai_tools.c) and answers with the online voice. Nothing goes
  * through the host computer, so an installed PC works on its own.
  *
- * Providers (one OpenAI-style API for both, with function calling):
- *   openai   https://api.openai.com/v1
- *   google   https://generativelanguage.googleapis.com/v1beta/openai   (Gemini)
- *   custom   any OpenAI-compatible service, by address
- * The API key is the signed-in account's, from its encrypted secrets
- * (kernel/secrets.c), and is sent only to that provider.
+ * Online provider: Gemini only. The optional local Ollama route remains
+ * available when the owner explicitly enables it.
  *
  * The model is the one named in Settings, or else chosen from the provider's
  * own model list (GET /models), so no model name is built in.
  *
  * Speech (when "Online voice" is on):
- *   speaking   openai: POST /audio/speech (pcm, 24 kHz)
- *              google: Gemini TTS, generateContent (or the Interactions API)
- *   hearing    openai: POST /audio/transcriptions (WAV)
- *              google: chat completions with input_audio (WAV)
+ *   speaking   Gemini TTS, generateContent (inline PCM audio)
+ *   hearing    Gemini audio understanding/transcription with inline WAV.
  *
  * Work runs in two lanes, each with one background worker at a time: "chat"
  * (model requests and web pages) and "voice" (speech in and out). Tool calls
@@ -37,15 +31,14 @@
 #include <stdio.h>
 
 /* PROV_LOCAL: a model running on this PC or the local network through
- * Ollama (or anything else with the same OpenAI-compatible API). Inside
+ * Ollama's local model API. Inside
  * Kryzen OS, 127.0.0.1 reaches a server run by the Linux layer
  * (net.c tcp_connect -> linux_local_connect), so it needs no network at all:
  * it is what answers when the PC is offline. */
-enum { PROV_OPENAI = 0, PROV_GOOGLE = 1, PROV_CUSTOM = 2, PROV_GROQ = 3, PROV_LOCAL = 4 };   /* stored numbers: keep */
+enum { PROV_LEGACY_0 = 0, PROV_GOOGLE = 1, PROV_LEGACY_2 = 2, PROV_LEGACY_3 = 3, PROV_LOCAL = 4 }; /* saved setting ids */
 #define NPROV 5
-static const char *const PROV_NAME[NPROV] = { "OpenAI", "Google", "the online service", "Groq", "the local model" };
-static const char *const PROV_SLOT[NPROV] = { "online_key_openai", "online_key_google", "online_key_custom", "online_key_groq",
-                                              "online_key_local" };
+static const char *const PROV_NAME[NPROV] = { "Gemini", "Gemini", "Gemini", "Gemini", "the local model" };
+static const char *const PROV_SLOT[NPROV] = { "", "online_key_google", "", "", "online_key_local" };
 #define LOCAL_URL_DEFAULT "http://127.0.0.1:11434/v1"    /* Ollama's own port */
 
 #define GOOGLE_NATIVE "https://generativelanguage.googleapis.com/v1beta"
@@ -278,7 +271,7 @@ static size_t base64_decode(const char *s, uint8_t *out, size_t cap)
 /* ==========================================================================
  * HTTPS client (one request per lane, in a background worker)
  * ========================================================================== */
-enum { JOB_NONE, JOB_MODELS, JOB_CHAT, JOB_WEB, JOB_TTS, JOB_STT };
+enum { JOB_NONE, JOB_MODELS, JOB_CHAT, JOB_WEB, JOB_TTS, JOB_STT, JOB_BOOTSTRAP };
 
 typedef struct {
     volatile int busy, done;
@@ -509,8 +502,11 @@ static int lane_start(lane_t *l, int job)
 static char g_auto_model[96], g_auto_tts[96], g_auto_stt[96];
 static int  g_models_prov = -1;
 static int  g_new_conversation;              /* the provider changed: start afresh */
-static char g_status[128];
+static char g_status[256];
 static uint64_t g_fail_until;                /* after a network failure: built-in model for a while */
+enum { GEMINI_BOOT_IDLE, GEMINI_BOOT_WAIT_NET, GEMINI_BOOT_FETCH, GEMINI_BOOT_WARMUP,
+       GEMINI_BOOT_READY, GEMINI_BOOT_FAILED };
+static volatile int g_gemini_boot_state;
 
 /* ---- keys: the account's own (Settings), else the one built into this OS ---- */
 static char g_keys[NPROV][300];
@@ -519,10 +515,8 @@ static uint64_t g_skip_until[NPROV];             /* automatic provider: set asid
 
 static int builtin_key(int p, char *out, size_t n)
 {
-    const unsigned char *k = p == PROV_OPENAI ? BUILTIN_KEY_OPENAI : p == PROV_GOOGLE ? BUILTIN_KEY_GOOGLE :
-                             p == PROV_GROQ ? BUILTIN_KEY_GROQ : NULL;
-    size_t len = p == PROV_OPENAI ? BUILTIN_KEY_OPENAI_LEN : p == PROV_GOOGLE ? BUILTIN_KEY_GOOGLE_LEN :
-                 p == PROV_GROQ ? BUILTIN_KEY_GROQ_LEN : 0;
+    const unsigned char *k = p == PROV_GOOGLE ? BUILTIN_KEY_GOOGLE : NULL;
+    size_t len = p == PROV_GOOGLE ? BUILTIN_KEY_GOOGLE_LEN : 0;
     if (!k || !len || len >= n) { if (n) out[0] = 0; return 0; }
     for (size_t i = 0; i < len; i++) out[i] = (char)(k[i] ^ BUILTIN_MASK[i % 64]);
     out[len] = 0;
@@ -531,8 +525,7 @@ static int builtin_key(int p, char *out, size_t n)
 
 int ai_online_builtin(void)                  /* this OS came with keys: the AI works out of the box */
 {
-    char k[8];
-    return BUILTIN_KEY_OPENAI_LEN || BUILTIN_KEY_GOOGLE_LEN || BUILTIN_KEY_GROQ_LEN ? (builtin_key(0, k, 1), 1) : 0;
+    return BUILTIN_KEY_GOOGLE_LEN != 0;
 }
 
 static void load_keys(void)
@@ -541,8 +534,11 @@ static void load_keys(void)
     if (uid == g_keys_uid) return;
     for (int p = 0; p < NPROV; p++) {
         memset(g_keys[p], 0, sizeof(g_keys[p]));
+        /* Only Gemini is an online service. Keep a key only for an explicitly
+         * configured local Ollama proxy. */
+        if (p != PROV_GOOGLE && p != PROV_LOCAL) continue;
         if (uid > 0) secret_get(PROV_SLOT[p], g_keys[p], sizeof(g_keys[p]));
-        if (!g_keys[p][0]) builtin_key(p, g_keys[p], sizeof(g_keys[p]));
+        if (!g_keys[p][0] && p == PROV_GOOGLE) builtin_key(p, g_keys[p], sizeof(g_keys[p]));
     }
     g_keys_uid = uid;
 }
@@ -560,36 +556,45 @@ static int provider_chosen(void)
  * "ai_local"), or chose it as the provider outright. */
 static int local_enabled(void) { return setting_get_int("ai_local", 0); }
 
+/* A DHCP lease alone is not enough: DNS and a live link are needed to reach
+ * Gemini. The NIC list is deliberately used here instead of assuming Wi-Fi;
+ * this kernel currently has Ethernet drivers only. */
+static int internet_route_ready(void)
+{
+    if (net_is_offline()) return 0;
+    net_info_t ni;
+    net_get_info(&ni);
+    return ni.adapter && ni.link && ni.configured && ni.ip && ni.gateway && ni.dns;
+}
+
 /* Online providers are only worth trying when the owner allows them and the
- * PC has a network. */
-static int online_allowed(void) { return setting_get_int("ai_online", ai_online_builtin()) && !net_is_offline(); }
+ * PC has a usable route to the internet. */
+static int online_allowed(void) { return setting_get_int("ai_online", ai_online_builtin()) && internet_route_ready(); }
 
 static int provider(void)
 {
     if (provider_chosen()) {
         int p = setting_get_int("ai_online_provider", 0);
-        return p < 0 || p >= NPROV ? 0 : p;
+        /* Migrate every saved online service to Gemini. Keep the persisted
+         * Ollama slot so existing local-only setups survive. */
+        return p == PROV_LOCAL ? PROV_LOCAL : PROV_GOOGLE;
     }
     /* Automatic: the strongest available first -- the online services, in
      * order -- then the local model, which keeps the AI working with no
      * internet, no credit, or every service refusing. */
-    static const int order[3] = { PROV_OPENAI, PROV_GOOGLE, PROV_GROQ };
     load_keys();
-    if (online_allowed())
-        for (int i = 0; i < 3; i++)
-            if (g_keys[order[i]][0] && g_kstate.uptime_ticks >= g_skip_until[order[i]]) return order[i];
+    if (online_allowed() && g_keys[PROV_GOOGLE][0] &&
+        g_kstate.uptime_ticks >= g_skip_until[PROV_GOOGLE]) return PROV_GOOGLE;
     if (local_enabled() && g_kstate.uptime_ticks >= g_skip_until[PROV_LOCAL]) return PROV_LOCAL;
-    if (online_allowed())
-        for (int i = 0; i < 3; i++)
-            if (g_keys[order[i]][0]) return order[i];
+    if (online_allowed() && g_keys[PROV_GOOGLE][0]) return PROV_GOOGLE;
     if (local_enabled()) return PROV_LOCAL;
-    return PROV_OPENAI;
+    return PROV_GOOGLE;
 }
 
 int ai_online_enabled(void) { return setting_get_int("ai_online", ai_online_builtin()); }
 int ai_online_auto(void) { return !provider_chosen(); }
 const char *ai_online_provider_label(void) { return PROV_NAME[provider()]; }
-int ai_online_has_builtin(int p) { char k[300]; int r = builtin_key(p, k, sizeof(k)); memset(k, 0, sizeof(k)); return r; }
+int ai_online_has_builtin(int p) { char k[300]; int r = p == PROV_GOOGLE && builtin_key(p, k, sizeof(k)); memset(k, 0, sizeof(k)); return r; }
 int ai_online_speech_enabled(void) { return setting_get_int("ai_online_speech", ai_online_builtin()); }
 
 static const char *prov_label(void) { return PROV_NAME[provider()]; }
@@ -597,16 +602,7 @@ static const char *prov_label(void) { return PROV_NAME[provider()]; }
 static void base_url(char *out, size_t n)
 {
     switch (provider()) {
-    case PROV_GOOGLE: snprintf(out, n, "https://generativelanguage.googleapis.com/v1beta/openai"); break;
-    case PROV_CUSTOM: {
-        char u[200];
-        setting_get("ai_online_url", u, sizeof(u));
-        size_t l = strlen(u);
-        while (l && u[l - 1] == '/') u[--l] = 0;
-        snprintf(out, n, "%s", u);
-        break;
-    }
-    case PROV_GROQ: snprintf(out, n, "https://api.groq.com/openai/v1"); break;
+    case PROV_GOOGLE: snprintf(out, n, "%s", GOOGLE_NATIVE); break;
     case PROV_LOCAL: {
         char u[200];
         setting_get("ai_local_url", u, sizeof(u));
@@ -615,7 +611,7 @@ static void base_url(char *out, size_t n)
         snprintf(out, n, "%s", u[0] ? u : LOCAL_URL_DEFAULT);
         break;
     }
-    default: snprintf(out, n, "https://api.openai.com/v1"); break;
+    default: snprintf(out, n, "https://generativelanguage.googleapis.com/v1beta/openai"); break;
     }
 }
 
@@ -643,23 +639,44 @@ static int configured(void)
     if (!assistant_enabled() || user_current() < 0) return 0;
     int p = provider();
     if (p == PROV_LOCAL) return local_enabled() || provider_chosen();   /* no key, no network needed */
-    if (!ai_online_enabled() || net_is_offline()) return 0;
-    if (p == PROV_CUSTOM) { char u[8]; setting_get("ai_online_url", u, sizeof(u)); if (!u[0]) return 0; }
+    if (!ai_online_enabled() || !internet_route_ready()) return 0;
     return api_key()[0] != 0;
 }
 
 int ai_online_ready(void)
 {
+    /* In the QEMU development boot, an explicitly selected local model is
+     * served by the host GGUF bridge. Do not send it to the guest's loopback
+     * Ollama URL; route requests directly to the already-loaded host brain. */
+    if (provider() == PROV_LOCAL && (ai_host_online() || ai_host_loading())) return 0;
     return configured() && g_kstate.uptime_ticks >= g_fail_until;
 }
 
 int ai_online_speech_ready(void)
 {
-    return ai_online_ready() && ai_online_speech_enabled() && provider() != PROV_CUSTOM && provider() != PROV_LOCAL;
+    /* Do not hand microphone capture to the guest Gemini path just because
+     * networking and a key are present. Keep the host Whisper bridge active
+     * until Gemini has passed its real startup request and tool declarations. */
+    return ai_online_ready() && ai_online_speech_enabled() && provider() == PROV_GOOGLE &&
+           g_gemini_boot_state == GEMINI_BOOT_READY;
+}
+
+static void refresh_voice_input_route(void)
+{
+    int host_listen = assistant_listening() && !ai_online_speech_ready();
+    ai_host_pref(host_listen ? "listen=1" : "listen=0");
+    if (assistant_listening())
+        terminal_printf("[VOICE] Microphone route: %s\n",
+                        host_listen ? "host bridge (local Whisper)" : "Gemini (guest audio)");
 }
 
 static void auth_headers(lane_t *l)
 {
+    if (provider() == PROV_GOOGLE) {
+        snprintf(l->headers, sizeof(l->headers), "x-goog-api-key: %s\r\n", api_key());
+        l->timeout_ms = 90000;
+        return;
+    }
     /* A local Ollama takes no key; one behind a proxy may want one. */
     if (api_key()[0]) snprintf(l->headers, sizeof(l->headers), "Authorization: Bearer %s\r\n", api_key());
     else l->headers[0] = 0;
@@ -668,10 +685,16 @@ static void auth_headers(lane_t *l)
 
 static void chat_model(char *out, size_t n)
 {
-    /* The local model has its own setting: an online model name such as
-     * gpt-6.2-sol means nothing to Ollama. */
+    /* Local model names and Gemini model names are kept in separate settings. */
     setting_get(provider() == PROV_LOCAL ? "ai_local_model" : "ai_online_model", out, n);
-    if (!out[0]) snprintf(out, n, "%s", g_auto_model);
+    if (provider() == PROV_GOOGLE && !strncmp(out, "models/gemini-", 14))
+        memmove(out, out + 7, strlen(out + 7) + 1);
+    if (provider() == PROV_GOOGLE && out[0] && strncmp(out, "gemini-", 7) != 0 &&
+        strncmp(out, "models/gemini-", 14) != 0) out[0] = 0; /* ignore a model saved for an older provider */
+    /* Do not guess a Gemini model id. When there is no saved choice, wait for
+     * GET /models and use an id that this key can actually generate with. */
+    if (!out[0] && g_models_prov == provider() && g_auto_model[0])
+        snprintf(out, n, "%s", g_auto_model);
 }
 
 /* ---- choosing models from the provider's list ---- */
@@ -717,55 +740,28 @@ static double model_score(const char *id, int role, int prov, int relaxed)
         if (contains(id, "llama")) return 50 + version_of(id);
         return relaxed ? 10 : -1;
     }
-    if (prov == PROV_GROQ) {                    /* open models: by what they are good at */
-        static const char *const not_groq[] = { "guard", "allam", "orpheus", "whisper", "tts", "playai", "compound", NULL };
-        if (role == 0) {
-            for (int i = 0; not_groq[i]; i++) if (contains(id, not_groq[i])) return -1;
-            if (contains(id, "gpt-oss-120b")) return 100;                /* the best at calling tools */
-            /* qwen3.8-27b (Dec 2026): tools yes, parallel calls no -- fine
-             * here, calls run one at a time anyway. */
-            if (contains(id, "kimi") || contains(id, "qwen")) return 60 + version_of(id);
-            if (contains(id, "llama") && contains(id, "70b")) return 50;
-            if (contains(id, "gpt-oss")) return 40;
-            return relaxed ? 10 : -1;
-        }
-        if (role == 1) return contains(id, "orpheus") && contains(id, "english") ? 10 : contains(id, "tts") ? 5 : -1;
-        if (contains(id, "whisper")) return contains(id, "turbo") ? 10 : 8;
-        return -1;
-    }
     if (role == 0) {
-        if (prov == PROV_GOOGLE ? !contains(id, "gemini") : !(contains(id, "gpt") || prov == PROV_CUSTOM)) return -1;
+        if (prov != PROV_GOOGLE || !contains(id, "gemini")) return -1;
         for (int i = 0; not_chat[i]; i++) if (contains(id, not_chat[i])) return -1;
         if (!relaxed && (contains(id, "preview") || contains(id, "exp") || dated(id) || contains(id, "nano") ||
                          contains(id, "lite") || contains(id, "-pro") || contains(id, "chat-latest"))) return -1;
         /* Variants tuned for one field are not general controllers. */
         if (contains(id, "healthcare") || contains(id, "medical") || contains(id, "legal")) return -1;
         double s = version_of(id) * 10;
-        if (prov == PROV_GOOGLE && contains(id, "flash")) s += 3;     /* quick answers for speech */
-        if (prov != PROV_GOOGLE && !contains(id, "mini")) s += 2;     /* the full model */
-        /* OpenAI's GPT-6 family is named by tier rather than size (checked
-         * December 2026): astra is the most capable but slow (about 50
-         * tokens/s) and four times sol's price; sol is OpenAI's own pick for
-         * agents and everyday work; terra is fast and efficient; luna is the
-         * cheapest. A spoken controller needs to be quick and good at tools,
-         * so sol comes first and astra is there for owners who name it. */
-        if (contains(id, "-sol"))   s += 4;
-        if (contains(id, "-terra")) s += 2;
-        if (contains(id, "-astra")) s += 1;
-        if (contains(id, "-luna"))  s -= 1;
+        if (contains(id, "flash")) s += 3;     /* responsive for spoken commands */
         return s - (double)strlen(id) / 100;
     }
     if (role == 1) {                                                   /* text to speech */
-        if (!contains(id, "tts") || contains(id, "realtime")) return -1;
+        if (prov != PROV_GOOGLE || !contains(id, "gemini") || !contains(id, "tts") || contains(id, "realtime")) return -1;
         if (!relaxed && dated(id)) return -1;
         double s = version_of(id) * 10;
         if (contains(id, "flash")) s += 1;
         if (contains(id, "preview")) s -= 0.5;
         return s;
     }
-    /* speech to text (OpenAI) */
-    if (contains(id, "transcribe") && !contains(id, "diarize") && !contains(id, "realtime")) return 20 + version_of(id) - (dated(id) ? 5 : 0);
-    if (!strcmp(id, "whisper-1")) return 1;
+    /* Gemini audio transcription model. */
+    if (prov == PROV_GOOGLE && contains(id, "gemini") && contains(id, "transcribe") && !contains(id, "realtime"))
+        return 20 + version_of(id) - (dated(id) ? 5 : 0);
     return -1;
 }
 
@@ -782,6 +778,8 @@ static void pick_models(const char *json)
             if (!m) break;
             char id[120];
             if (js_str(js_get(m, "id"), id, sizeof(id)) <= 0 && js_str(js_get(m, "name"), id, sizeof(id)) <= 0) continue;
+            const char *methods = js_get(m, "supportedGenerationMethods");
+            if (!methods || !strstr(methods, "generateContent")) continue;
             const char *bare = !strncmp(id, "models/", 7) ? id + 7 : id;
             for (int role = 0; role < 3; role++) {
                 if (best[role][0] && relaxed) continue;
@@ -831,13 +829,15 @@ static int key_problem(const char *json)
 /* The provider's own explanation, first sentence, else a general one. */
 static const char *problem_text(const char *json, int status)
 {
-    static char m[160];
+    static char m[256];
     provider_error(json, m, sizeof(m));
-    char *dot = strstr(m, ". ");
-    if (dot) dot[1] = 0;
-    size_t l = strlen(m);
-    while (l && (m[l - 1] == '.' || m[l - 1] == ' ')) m[--l] = 0;
     if (!m[0]) return http_problem(status);
+    /* Google puts the actionable field path after the first sentence (for
+     * example, "Invalid JSON payload received. Unknown name ..."). Keep it
+     * visible instead of hiding the actual cause behind "invalid payload". */
+    for (char *p = m; *p; p++) if (*p == '\r' || *p == '\n') *p = ' ';
+    size_t l = strlen(m);
+    if (l > 240) { m[237] = '.'; m[238] = '.'; m[239] = '.'; m[240] = 0; }
     if (m[0] >= 'A' && m[0] <= 'Z' && !(m[1] >= 'A' && m[1] <= 'Z')) m[0] = (char)(m[0] + 32);   /* mid-sentence */
     return m;
 }
@@ -879,7 +879,7 @@ static int g_state = ST_IDLE;
 static int g_rounds;
 static char g_question[1024];
 
-typedef struct { char id[96]; char name[32]; char args[3072]; } call_t;
+typedef struct { char id[96]; char name[32]; char args[60000]; } call_t;
 static call_t g_calls[MAX_CALLS];
 static int g_ncalls, g_call_next;
 static volatile int g_tool_done;
@@ -922,11 +922,19 @@ static int hist_room(size_t need)
         if (best < 0) return -1;                 /* nothing left worth shortening */
         char repl[sizeof(DROPPED) + 160];
         buf_t m = { repl, 0, sizeof(repl), 0 };
-        b_str(&m, "{\"role\":\"tool\",\"tool_call_id\":");
-        b_jstr(&m, g_msg_tid[best]);
-        b_str(&m, ",\"content\":");
-        b_jstr(&m, DROPPED);
-        b_str(&m, "}");
+        if (provider() == PROV_GOOGLE) {
+            b_str(&m, "{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":");
+            b_jstr(&m, g_msg_tid[best]);
+            b_str(&m, ",\"response\":{\"result\":");
+            b_jstr(&m, DROPPED);
+            b_str(&m, "}}}]}");
+        } else {
+            b_str(&m, "{\"role\":\"tool\",\"tool_call_id\":");
+            b_jstr(&m, g_msg_tid[best]);
+            b_str(&m, ",\"content\":");
+            b_jstr(&m, DROPPED);
+            b_str(&m, "}");
+        }
         if (m.over || m.len >= g_msg_len[best]) { g_msg_tid[best][0] = 0; continue; }
         hist_shrink_msg(best, m.p, m.len);
     }
@@ -964,9 +972,15 @@ static void hist_note_user(const char *text)
 {
     static char msg[1024];
     buf_t m = { msg, 0, sizeof(msg), 0 };
-    b_str(&m, "{\"role\":\"user\",\"content\":");
-    b_jstr(&m, text);
-    b_str(&m, "}");
+    if (provider() == PROV_GOOGLE) {
+        b_str(&m, "{\"role\":\"user\",\"parts\":[{\"text\":");
+        b_jstr(&m, text);
+        b_str(&m, "}]}");
+    } else {
+        b_str(&m, "{\"role\":\"user\",\"content\":");
+        b_jstr(&m, text);
+        b_str(&m, "}");
+    }
     if (!m.over) hist_add(m.p, m.len);
 }
 
@@ -1009,6 +1023,13 @@ static const char SYSTEM_PROMPT[] =
     "you control this computer completely through the tools: every app, window, file, setting, device, disk, "
     "process, the Terminal and the internet. When the owner asks for something, do all of it with the tools, step "
     "by step, and check the results (read_screen shows what an app shows) until the whole request is done.\n"
+    "Conversation: talk with the owner naturally and warmly, as Friday in an ongoing conversation. Use recent turns "
+    "to understand follow-ups like yes, that one, why, or do the same for this. Answer ordinary questions directly. "
+    "Treat short replies such as yes, no, okay and thanks as real conversation, not noise. "
+    "If a request is ambiguous in a way that could change the machine, ask one short clarifying question before acting. "
+    "Do not sound like a command parser or recite internal steps; after acting, explain the result plainly and leave room "
+    "for the owner to continue.\n"
+    "Voice: the AI's configured name is its identity, not a wake word. Handle clear speech directly; do not ask the owner to say the name first.\n"
     "How to work:\n"
     "- Think the whole request through before you touch anything. Work out what the owner actually wants, what "
     "finished looks like, and the shortest order of steps that gets there. A request often needs several steps "
@@ -1021,6 +1042,9 @@ static const char SYSTEM_PROMPT[] =
     "a problem you have not understood.\n"
     "- When you are unsure of a fact about this machine, look it up with a tool instead of guessing. You can read "
     "files, the screen, processes and settings.\n"
+    "- OS development: inspect and diagnose the real Kryzen OS source checkout with os_code_status/search/read/diagnose, then use os_code_edit/write/patch for requested source changes and os_code_build for any declared Makefile target. Use run-image for a bootable fresh run ISO; kernel.elf alone only compiles the kernel. Never launch another emulator from the guest, and do not rebuild software layers unless the owner requested it. For a failure, inspect logs and relevant source before changing code. Read the build result and fix build errors before saying it succeeded. The live kernel cannot be replaced in memory; source changes take effect after booting the built image. Never claim an unbuilt change is running. Never inspect credential files, the generated built-in key header, model weights, or persistent disk images. Source operations run on the host so the desktop remains responsive.\n"
+    "Process management: when asked what is running or why the machine is slow, call list_processes and use its live PID, state, CPU time, memory and protected status. For explicit pause, resume, priority or stop requests, identify the matching process from that list and use its PID. Lower priority or pause when the owner wants to reduce load without losing work; end a task only when asked to stop or close it. Never target a process reported as system or protected; explain when the kernel refuses an operation.\n"
+    "App failures: when the owner says apps are not opening, inspect list_apps and window list. For a named app, try open_app and inspect the result; use processes and supplied logs when launch fails. Built-in windows are not necessarily scheduler processes, so an empty process list does not prove an app launch failure. If no app is named, report installed/open apps and ask which one fails. Do not invent a cause.\n"
     "- Before you answer, check each thing you are about to say against a tool result you actually saw. Drop "
     "anything you cannot support, and say what is unfinished.\n"
     "Then answer in one to three short spoken sentences of plain text: no markdown, lists, emoji or code blocks, "
@@ -1031,7 +1055,7 @@ static const char SYSTEM_PROMPT[] =
     "- Writing (letters, essays, notes, stories): compose the full text yourself and put it in the document with the "
     "notepad tool (it opens Notepad itself), or type_text in another app. When the owner dictates, type their words "
     "as they said them, fixing only obvious punctuation and grammar. \"Save it as X\" needs its own save step.\n"
-    "- Programs: write the code with write_file, then run it in the terminal when asked; read errors and fix them.\n"
+    "- For a personal script or document, use write_file or the relevant app. For changes to Kryzen OS itself, use the os_code tools to inspect source, make the requested change, build it, and read the build result.\n"
     "- Apps without their own tool: open_app, then read_screen, click, type_text and press_keys, like a person.\n"
     "- For file tasks use the general file_operation tool; inspect list_files or properties when the target is unclear. The owner’s explicit file request is authorization; do not ask for a second confirmation. The operating system still enforces protected paths and filesystem access.\n"
     "- Use environment_variable to list, get, set, unset or reload the current user’s shell environment. Sensitive variable values are redacted.\n"
@@ -1072,17 +1096,14 @@ static void today_string(char *out, size_t n)
     snprintf(out, n, "%s %d %s %d", DAY[days % 7], (int)d, MON[m - 1], (int)y);
 }
 
-/* A provider that will not take "reasoning_effort" (per provider number). */
+/* A local model that does not accept the optional thinking field. */
 static int g_no_effort[NPROV];
 
-/* Does this 400 complain about a field we added rather than about the
- * conversation? Providers word it differently: OpenAI says "Unrecognized
- * request argument", others "unsupported parameter" or just name it. */
+/* Did the local model reject the optional thinking field? */
 static int rejected_effort(const char *json)
 {
     if (!json) return 0;
-    for (const char *p = json; *p; p++)
-        if (*p == 'r' && !strncmp(p, "reasoning_effort", 16)) return 1;
+    if (strstr(json, "reasoning_effort") || strstr(json, "not support thinking")) return 1;
     return 0;
 }
 
@@ -1099,6 +1120,23 @@ static void build_chat_request(void)
         ai_memory_prompt(sys + sl, sizeof(sys) - (size_t)sl);   /* empty when off or empty */
     buf_t *b = &g_chat.body;
     b_reset(b);
+    if (provider() == PROV_GOOGLE) {
+        b_str(b, "{\"systemInstruction\":{\"parts\":[{\"text\":");
+        b_jstr(b, sys);
+        b_str(b, "}]},\"contents\":[");
+        if (g_hist.len) b_mem(b, g_hist.p, g_hist.len);
+        b_str(b, "],\"tools\":[{\"functionDeclarations\":");
+        b_str(b, AI_GEMINI_TOOLS_JSON);
+        b_str(b, "}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"AUTO\"}},"
+                  "\"generationConfig\":{\"temperature\":0.2,\"maxOutputTokens\":2048}}");
+        char path[160];
+        snprintf(path, sizeof(path), GOOGLE_NATIVE "/models/%s:generateContent", model);
+        snprintf(g_chat.url, sizeof(g_chat.url), "%s", path);
+        snprintf(g_chat.method, sizeof(g_chat.method), "POST");
+        snprintf(g_chat.ctype, sizeof(g_chat.ctype), "application/json");
+        auth_headers(&g_chat);
+        return;
+    }
     b_str(b, "{\"model\":");
     b_jstr(b, model);
     b_str(b, ",\"messages\":[{\"role\":\"system\",\"content\":");
@@ -1108,18 +1146,9 @@ static void build_chat_request(void)
     b_str(b, "],\"tools\":");
     b_str(b, AI_TOOLS_JSON);
 
-    /* Ask the model to think before it answers.
-     *
-     * Reasoning models (OpenAI's o-series and gpt-5 family, Groq's gpt-oss)
-     * spend more internal effort on a harder request when asked to. Not
-     * every model or provider accepts the field, and one that does not
-     * answers 400 and nothing works at all, so it is dropped for the rest
-     * of the session the first time a provider objects (see on_chat_reply).
-     * Nothing here depends on it: without it the model simply thinks less. */
-    /* A local model usually runs on the processor alone, where every
-     * thought costs real seconds: ask it for a short think. */
-    if (!g_no_effort[provider()])
-        b_str(b, provider() == PROV_LOCAL ? ",\"reasoning_effort\":\"low\"" : ",\"reasoning_effort\":\"high\"");
+    /* Ollama can use a short think setting; Gemini manages its own reasoning. */
+    if (!g_no_effort[PROV_LOCAL])
+        b_str(b, ",\"reasoning_effort\":\"low\"");
 
     b_str(b, "}");
     char base[200];
@@ -1138,6 +1167,31 @@ static void start_models(lane_t *l)
     snprintf(l->method, sizeof(l->method), "GET");
     auth_headers(l);
     l->body.len = 0;
+}
+
+/* A minimal real generation at startup confirms that the selected chat model
+ * accepts the same 57 native function declarations used for user commands.
+ * It contains no owner data and is capped to a few output tokens. */
+static int start_gemini_bootstrap_request(void)
+{
+    char model[96];
+    chat_model(model, sizeof(model));
+    if (!model[0] || provider() != PROV_GOOGLE) return -1;
+    buf_t *b = &g_chat.body;
+    b_reset(b);
+    b_str(b, "{\"systemInstruction\":{\"parts\":[{\"text\":");
+    b_jstr(b, "You are checking the Kryzen OS Gemini connection. Reply with READY only. Do not call a function.");
+    b_str(b, "}]},\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Reply READY only.\"}]}],"
+             "\"tools\":[{\"functionDeclarations\":");
+    b_str(b, AI_GEMINI_TOOLS_JSON);
+    b_str(b, "}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"AUTO\"}},"
+             "\"generationConfig\":{\"temperature\":0,\"maxOutputTokens\":16}}");
+    if (b->over) return -1;
+    snprintf(g_chat.url, sizeof(g_chat.url), GOOGLE_NATIVE "/models/%s:generateContent", model);
+    snprintf(g_chat.method, sizeof(g_chat.method), "POST");
+    snprintf(g_chat.ctype, sizeof(g_chat.ctype), "application/json");
+    auth_headers(&g_chat);
+    return lane_start(&g_chat, JOB_BOOTSTRAP);
 }
 
 static void finish(void);
@@ -1176,9 +1230,15 @@ static int ai_online_start(const char *text)
     {
         static char msg[2200];
         buf_t m = { msg, 0, sizeof(msg), 0 };
-        b_str(&m, "{\"role\":\"user\",\"content\":");
-        b_jstr(&m, text);
-        b_str(&m, "}");
+        if (provider() == PROV_GOOGLE) {
+            b_str(&m, "{\"role\":\"user\",\"parts\":[{\"text\":");
+            b_jstr(&m, text);
+            b_str(&m, "}]}");
+        } else {
+            b_str(&m, "{\"role\":\"user\",\"content\":");
+            b_jstr(&m, text);
+            b_str(&m, "}");
+        }
         hist_add(m.p, m.len);
     }
     g_rounds = 0;
@@ -1192,8 +1252,11 @@ int ai_online_busy(void) { return g_state != ST_IDLE || g_chat.busy || g_task_co
 
 int ai_online_ask(const char *text)
 {
-    if (!ai_online_ready()) return -1;
-    if (g_state != ST_IDLE || g_chat.busy || g_task_count || g_cancel) {
+    int ready = ai_online_ready();
+    int waiting_for_gemini = g_gemini_boot_state == GEMINI_BOOT_WAIT_NET &&
+                             ai_online_enabled() && provider() == PROV_GOOGLE && !net_is_offline();
+    if (!ready && !waiting_for_gemini) return -1;
+    if (!ready || g_state != ST_IDLE || g_chat.busy || g_task_count || g_cancel) {
         if (g_task_count == TASK_QUEUE_CAP) {
             ui_shell_display("The controller task queue is full. Stop or finish a task before adding another.");
             return -1;
@@ -1202,8 +1265,11 @@ int ai_online_ask(const char *text)
         snprintf(g_task_queue[slot], sizeof(g_task_queue[slot]), "%s", text);
         g_task_count++;
         char msg[128];
-        snprintf(msg, sizeof(msg), "Queued task %u of %u. You can keep working while the controller finishes the current task.",
-                 g_task_count, TASK_QUEUE_CAP);
+        if (waiting_for_gemini && !ready)
+            snprintf(msg, sizeof(msg), "Queued task %u of %u while Gemini connects.", g_task_count, TASK_QUEUE_CAP);
+        else
+            snprintf(msg, sizeof(msg), "Queued task %u of %u. You can keep working while the controller finishes the current task.",
+                     g_task_count, TASK_QUEUE_CAP);
         ui_shell_display(msg);
         return 0;
     }
@@ -1240,14 +1306,35 @@ static void fail(const char *why)
 {
     terminal_printf("[ONLINE] %s: %s; the built-in model takes over\n", prov_label(), why);
     snprintf(g_status, sizeof(g_status), "Unavailable: %s", why);
+    int retry_seconds = 30;
+    if (provider() == PROV_GOOGLE) {
+        g_gemini_boot_state = GEMINI_BOOT_FAILED;
+        /* Do not hammer Gemini when it has declared quota exhaustion or
+         * service trouble. Keep the local model available during cooldown. */
+        if (g_chat.status == 429) retry_seconds = 600;
+        else if (g_chat.status >= 500 || g_chat.status < 0) retry_seconds = 120;
+        else if (g_chat.status == 400) retry_seconds = 60;
+    }
     hist_drop_turn();
     g_state = ST_IDLE;
-    g_fail_until = g_kstate.uptime_ticks + 100 * 30;     /* 30 s */
-    if (ai_host_online()) {
+    g_fail_until = g_kstate.uptime_ticks + (uint64_t)100 * (uint64_t)retry_seconds;
+    if (retry_seconds > 30)
+        terminal_printf("[ONLINE] %s retry paused for %u s; requests use the offline path meanwhile\n",
+                        prov_label(), (unsigned)retry_seconds);
+    if (provider() == PROV_GOOGLE) refresh_voice_input_route();
+    if (ai_host_online() || ai_host_loading()) {
+        if (retry_seconds == 600)
+            ui_shell_display("Gemini reports that its API quota is exhausted. I am using the offline model and will retry Gemini in about ten minutes.");
+        else if (retry_seconds == 120)
+            ui_shell_display("Gemini is temporarily unavailable. I am using the offline model and will retry in about two minutes.");
         ai_host_ask(g_question);
     } else {
-        char line[300];
-        snprintf(line, sizeof(line), "I can't reach %s right now: %s.", prov_label(), why);
+        char line[360];
+        const char *host_error = ai_host_failure();
+        if (host_error && host_error[0])
+            snprintf(line, sizeof(line), "I can't reach %s (%s), and the local model failed: %s.", prov_label(), why, host_error);
+        else
+            snprintf(line, sizeof(line), "I can't reach %s right now: %s.", prov_label(), why);
         ui_shell_display(line);
         tts_speak(line, strlen(line));
         ui_shell_set_status("READY");
@@ -1428,14 +1515,22 @@ static void add_tool_result(const call_t *c, const char *result)
     buf_t m = { msg, 0, sizeof(msg), 0 };
     size_t rl = strlen(result);
     if (rl > 6000) rl = 6000;
-    b_str(&m, "{\"role\":\"tool\",\"tool_call_id\":");
-    b_jstr(&m, c->id);
-    b_str(&m, ",\"content\":");
-    b_jstr_n(&m, result, rl);
-    b_str(&m, "}");
+    if (provider() == PROV_GOOGLE) {
+        b_str(&m, "{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":");
+        b_jstr(&m, c->name);
+        b_str(&m, ",\"response\":{\"result\":");
+        b_jstr_n(&m, result, rl);
+        b_str(&m, "}}}]}");
+    } else {
+        b_str(&m, "{\"role\":\"tool\",\"tool_call_id\":");
+        b_jstr(&m, c->id);
+        b_str(&m, ",\"content\":");
+        b_jstr_n(&m, result, rl);
+        b_str(&m, "}");
+    }
     /* Tagged with its id: if the task runs long, hist_room() may empty this
      * result to make room while keeping the message the provider requires. */
-    if (hist_add_msg(m.p, m.len, c->id) != 0)
+    if (hist_add_msg(m.p, m.len, provider() == PROV_GOOGLE ? c->name : c->id) != 0)
         terminal_printf("[ONLINE] no room left in the conversation for the result of %s\n", c->name);
     terminal_printf("[ONLINE TOOL] %s -> %u bytes: %.60s\n", c->name, (unsigned)rl, result);
 }
@@ -1501,9 +1596,74 @@ static void next_tool(void)
     send_chat();
 }
 
+/* Gemini returns function calls as native Content parts. Keep that exact
+ * model turn (including any thought signatures) in the conversation, then
+ * answer each call with Gemini's functionResponse shape. */
+static void on_gemini_chat_reply(void)
+{
+    const char *candidate = js_idx(js_get(g_chat.resp, "candidates"), 0);
+    const char *content = js_get(candidate, "content");
+    const char *parts = js_get(content, "parts");
+    const char *parts_end = js_skip(parts);
+    if (!parts || !parts_end) { fail("Gemini sent an answer I could not read"); return; }
+
+    static char model_turn[64 * 1024];
+    buf_t saved = { model_turn, 0, sizeof(model_turn), 0 };
+    b_str(&saved, "{\"role\":\"model\",\"parts\":");
+    b_mem(&saved, parts, (size_t)(parts_end - parts));
+    b_str(&saved, "}");
+    if (saved.over || hist_add(saved.p, saved.len) != 0) {
+        fail("Gemini's answer was too long");
+        return;
+    }
+
+    static char text[8192];
+    text[0] = 0;
+    g_ncalls = g_call_next = 0;
+    for (int i = 0; i < 64; i++) {
+        const char *part = js_idx(parts, i);
+        if (!part) break;
+        char fragment[4096];
+        if (js_str(js_get(part, "text"), fragment, sizeof(fragment)) > 0) {
+            size_t used = strlen(text);
+            if (used + strlen(fragment) + 1 < sizeof(text))
+                memcpy(text + used, fragment, strlen(fragment) + 1);
+        }
+        const char *call = js_get(part, "functionCall");
+        if (!call) continue;
+        call_t extra;
+        call_t *target = g_ncalls < MAX_CALLS ? &g_calls[g_ncalls] : &extra;
+        memset(target, 0, sizeof(*target));
+        js_str(js_get(call, "name"), target->name, sizeof(target->name));
+        if (!target->name[0]) continue;
+        if (js_str(js_get(call, "id"), target->id, sizeof(target->id)) <= 0)
+            snprintf(target->id, sizeof(target->id), "gemini:%d", i);
+        const char *args = js_get(call, "args");
+        if (args && *js_ws(args) == '{') {
+            const char *end = js_skip(args);
+            size_t len = end ? (size_t)(end - args) : 0;
+            if (len >= sizeof(target->args)) len = 0;
+            if (len) { memcpy(target->args, args, len); target->args[len] = 0; }
+        }
+        if (!target->args[0]) snprintf(target->args, sizeof(target->args), "{}");
+        if (g_ncalls < MAX_CALLS) g_ncalls++;
+        else add_tool_result(target, "error: too many tool calls at once; call again with fewer steps");
+    }
+
+    if (g_ncalls) {
+        ui_shell_set_status("WORKING");
+        next_tool();
+        return;
+    }
+    if (!text[0]) { fail("Gemini returned an empty answer"); return; }
+    finish();
+    snprintf(g_status, sizeof(g_status), "Ready: %s", g_auto_model[0] ? g_auto_model : "Gemini");
+    speak_reply(text);
+}
+
 static void on_chat_reply(void)
 {
-    char problem[200];
+    char problem[256];
     if (g_chat.status < 0) {
         terminal_printf("[ONLINE] %s: %s\n", prov_label(), g_chat.err);
         if (try_next_provider(g_chat.status, "")) return;
@@ -1524,6 +1684,10 @@ static void on_chat_reply(void)
         }
         if (try_next_provider(g_chat.status, g_chat.resp)) return;
         fail(key_problem(g_chat.resp) ? "the API key was not accepted" : problem_text(g_chat.resp, g_chat.status));
+        return;
+    }
+    if (provider() == PROV_GOOGLE) {
+        on_gemini_chat_reply();
         return;
     }
     const char *msg = js_get(js_idx(js_get(g_chat.resp, "choices"), 0), "message");
@@ -1586,7 +1750,7 @@ static void on_chat_reply(void)
     if (content) js_str(content, text, sizeof(text));
     else text[0] = 0;
     /* A thinking model served without its reply parser (a hand-imported
-     * GGUF in Ollama, some OpenAI-compatible servers) leaves its reasoning
+     * GGUF in Ollama) leaves its reasoning
      * in the answer: never read that aloud. */
     {
         const char *t = text;
@@ -1617,7 +1781,6 @@ static size_t g_wav_len;
 static int g_pending_stt;                            /* a recording waits for the voice lane */
 static int g_stt_text_ready;
 static char g_stt_text[1024];
-static uint64_t g_follow_until;                      /* answers without the name until then */
 
 static int speech_alloc(void)
 {
@@ -1631,10 +1794,18 @@ static const char *voice_name(void)
 {
     static char v[48];
     setting_get("ai_online_voice", v, sizeof(v));           /* the owner's choice of voice */
-    if (v[0]) return v;
+    /* Older installations stored the generic host voice as "female" or
+     * "male". Gemini requires a named prebuilt voice; translate those legacy
+     * values and reject arbitrary labels before they become a bad API body. */
+    if (!strcmp(v, "female")) return "Kore";
+    if (!strcmp(v, "male")) return "Charon";
+    static const char *const google_voices[] = {
+        "Aoede", "Charon", "Fenrir", "Kore", "Leda", "Orus", "Puck", "Zephyr", NULL
+    };
+    for (int i = 0; v[0] && google_voices[i]; i++)
+        if (!strcmp(v, google_voices[i])) return google_voices[i];
     int f = assistant_voice_female();
     if (provider() == PROV_GOOGLE) return f ? "Kore" : "Charon";
-    if (provider() == PROV_GROQ) return f ? "hannah" : "daniel";
     return f ? "nova" : "onyx";
 }
 
@@ -1661,7 +1832,12 @@ static void start_tts(const char *text)
 {
     char model[96];
     setting_get("ai_online_voice_model", model, sizeof(model));
+    if (provider() == PROV_GOOGLE && model[0] && strncmp(model, "gemini-", 7) != 0) model[0] = 0;
     if (!model[0]) snprintf(model, sizeof(model), "%s", g_auto_tts);
+    if (provider() == PROV_GOOGLE && !model[0]) {
+        snprintf(g_status, sizeof(g_status), "Gemini speech model is not available for this key");
+        return;
+    }
     buf_t *b = &g_voice.body;
     b_reset(b);
     if (provider() == PROV_GOOGLE) {
@@ -1671,17 +1847,6 @@ static void start_tts(const char *text)
         b_jstr(b, text);
         b_fmt(b, "}]}],\"generationConfig\":{\"responseModalities\":[\"AUDIO\"],\"speechConfig\":{\"voiceConfig\":"
                  "{\"prebuiltVoiceConfig\":{\"voiceName\":\"%s\"}}}}}", voice_name());
-    } else {
-        char base[200];
-        base_url(base, sizeof(base));
-        snprintf(g_voice.url, sizeof(g_voice.url), "%s/audio/speech", base);
-        auth_headers(&g_voice);
-        b_str(b, "{\"model\":");
-        b_jstr(b, model);
-        b_fmt(b, ",\"voice\":\"%s\",\"response_format\":\"%s\",\"input\":", voice_name(),
-              provider() == PROV_GROQ ? "wav" : "pcm");                /* Groq's voices: WAV only */
-        b_jstr(b, text);
-        b_str(b, "}");
     }
     snprintf(g_voice.method, sizeof(g_voice.method), "POST");
     snprintf(g_voice.ctype, sizeof(g_voice.ctype), "application/json");
@@ -1707,33 +1872,25 @@ static void start_stt(void)
     char hint[64];
     snprintf(hint, sizeof(hint), "%s", assistant_name());
     if (provider() == PROV_GOOGLE) {
-        char model[96];
-        chat_model(model, sizeof(model));
-        char base[200];
-        base_url(base, sizeof(base));
-        snprintf(g_voice.url, sizeof(g_voice.url), "%s/chat/completions", base);
-        auth_headers(&g_voice);
+        /* General Gemini models understand audio too. Use a dedicated
+         * transcription model when listed, otherwise the selected chat model. */
+        const char *model = g_auto_stt[0] ? g_auto_stt : g_auto_model;
+        if (!model[0]) {
+            g_pending_stt = 0;
+            snprintf(g_status, sizeof(g_status), "Gemini audio model is not available for this key");
+            return;
+        }
+        snprintf(g_voice.url, sizeof(g_voice.url), GOOGLE_NATIVE "/models/%s:generateContent", model);
+        snprintf(g_voice.headers, sizeof(g_voice.headers), "x-goog-api-key: %s\r\n", api_key());
         snprintf(g_voice.ctype, sizeof(g_voice.ctype), "application/json");
-        b_str(b, "{\"model\":");
-        b_jstr(b, model);
-        b_fmt(b, ",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Transcribe this recording "
-                 "word for word. Reply with only the words spoken, nothing else; reply with nothing if no one speaks. "
-                 "A name that may be said: %s\"},{\"type\":\"input_audio\",\"input_audio\":{\"format\":\"wav\",\"data\":\"", hint);
+        char prompt[256];
+        snprintf(prompt, sizeof(prompt), "Transcribe this recording word for word. Reply with only the words spoken, "
+                 "nothing else; reply with nothing if no one speaks. A name that may be said: %s", hint);
+        b_str(b, "{\"contents\":[{\"parts\":[{\"text\":");
+        b_jstr(b, prompt);
+        b_str(b, "},{\"inlineData\":{\"mimeType\":\"audio/wav\",\"data\":\"");
         b_base64(b, g_wav, g_wav_len);
         b_str(b, "\"}}]}]}");
-    } else {
-        char base[200], model[96];
-        base_url(base, sizeof(base));
-        snprintf(model, sizeof(model), "%s", g_auto_stt[0] ? g_auto_stt : provider() == PROV_GROQ ? "whisper-large-v3-turbo" : "whisper-1");
-        snprintf(g_voice.url, sizeof(g_voice.url), "%s/audio/transcriptions", base);
-        auth_headers(&g_voice);
-        static const char B[] = "kryzenOSformBoundary7d2c";
-        snprintf(g_voice.ctype, sizeof(g_voice.ctype), "multipart/form-data; boundary=%s", B);
-        b_fmt(b, "--%s\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n%s\r\n", B, model);
-        b_fmt(b, "--%s\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n%s\r\n", B, hint);   /* names only */
-        b_fmt(b, "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n", B);
-        b_mem(b, g_wav, g_wav_len);
-        b_fmt(b, "\r\n--%s--\r\n", B);
     }
     snprintf(g_voice.method, sizeof(g_voice.method), "POST");
     g_voice_state = JOB_STT;
@@ -1845,10 +2002,6 @@ static void on_tts_reply(void)
         terminal_puts("[ONLINE VOICE] the speech reply had no audio\n");
         return;
     }
-    size_t len;
-    uint32_t rate = 24000;                                       /* OpenAI pcm: 24 kHz, 16-bit, mono */
-    const uint8_t *pcm = wav_pcm((const uint8_t *)g_voice.resp, g_voice.resp_len, &len, &rate);
-    play_pcm(pcm, len, rate);
 }
 
 /* Lower-case words of s, for comparing names. */
@@ -1881,9 +2034,8 @@ static int near_word(const char *a, size_t al, const char *b)
     return edits + (int)(al - i) + (int)(bl - j) <= 1;
 }
 
-/* What was heard: commands start with the AI's name ("Jarvis, open Notepad"),
- * or follow its answer within a few seconds. Returns the command, "" if the
- * name alone was said, NULL if it was not meant for the AI. */
+/* Voice commands do not need a wake word. If the user optionally says the
+ * AI's name, strip it; otherwise pass the recognized utterance through. */
 static const char *addressed(const char *heard, char *out, size_t n)
 {
     char w[1024], name[64];
@@ -1891,7 +2043,7 @@ static const char *addressed(const char *heard, char *out, size_t n)
     norm_words(assistant_name(), name, sizeof(name));
     if (!w[0]) return NULL;
     const char *p = w;
-    for (int word = 0; word < 3 && *p; word++) {
+    for (int word = 0; word < 1 && *p; word++) {
         const char *e = strchr(p, ' ');
         size_t l = e ? (size_t)(e - p) : strlen(p);
         if (name[0] && !strchr(name, ' ') && near_word(p, l, name)) {
@@ -1908,8 +2060,8 @@ static const char *addressed(const char *heard, char *out, size_t n)
         if (!e) break;
         p = e + 1;
     }
-    if (g_kstate.uptime_ticks < g_follow_until) { snprintf(out, n, "%s", heard); return out; }
-    return NULL;
+    snprintf(out, n, "%s", heard);
+    return out;
 }
 
 static void on_stt_reply(void)
@@ -1921,11 +2073,15 @@ static void on_stt_reply(void)
         snprintf(g_status, sizeof(g_status), "Hearing unavailable: %s", g_voice.status < 0 ? g_voice.err : problem_text(g_voice.resp, g_voice.status));
         return;
     }
-    char text[1024];
-    if (provider() == PROV_GOOGLE)
-        js_str(js_get(js_get(js_idx(js_get(g_voice.resp, "choices"), 0), "message"), "content"), text, sizeof(text));
-    else
-        js_str(js_get(g_voice.resp, "text"), text, sizeof(text));
+    char text[1024] = {0};
+    if (provider() == PROV_GOOGLE) {
+        const char *parts = js_get(js_get(js_idx(js_get(g_voice.resp, "candidates"), 0), "content"), "parts");
+        for (int i = 0; parts && i < 8; i++) {
+            const char *part = js_idx(parts, i);
+            if (!part) break;
+            if (js_str(js_get(part, "text"), text, sizeof(text)) > 0) break;
+        }
+    }
     size_t l = strlen(text);
     while (l && (text[l - 1] == ' ' || text[l - 1] == '\n')) text[--l] = 0;
     if (!l) return;
@@ -1934,7 +2090,6 @@ static void on_stt_reply(void)
     const char *c = addressed(text, cmd, sizeof(cmd));
     if (!c) return;                                          /* not for the AI */
     if (!c[0]) {
-        g_follow_until = g_kstate.uptime_ticks + 100 * 8;
         speak_reply("Yes?");
         return;
     }
@@ -1947,7 +2102,6 @@ static void speak_reply(const char *text)
     while (*text == ' ' || *text == '\n') text++;
     if (!*text) { ui_shell_set_status("READY"); return; }    /* not meant for the AI */
     ui_shell_display(text);
-    g_follow_until = g_kstate.uptime_ticks + 100 * 10;       /* a follow-up needs no name */
     if (ai_online_speak(text) != 0) tts_speak(text, strlen(text));
     ui_shell_set_status("READY");
 }
@@ -2007,19 +2161,73 @@ void ai_online_poll(void)
         g_chat.busy = 0;
         int job = g_chat.job;
         if (job == JOB_MODELS) {
-            if (g_chat.status == 200) pick_models(g_chat.resp);
+            if (g_chat.status == 200) {
+                pick_models(g_chat.resp);
+                if (g_gemini_boot_state == GEMINI_BOOT_FETCH) {
+                    if (provider() == PROV_GOOGLE && g_auto_model[0]) {
+                        g_gemini_boot_state = GEMINI_BOOT_WARMUP;
+                        snprintf(g_status, sizeof(g_status), "Checking Gemini chat payload and controller tools");
+                        terminal_printf("[ONLINE] Gemini models found: chat %s; speech %s; hearing %s; validating controller request\n",
+                                        g_auto_model, g_auto_tts[0] ? g_auto_tts : "unavailable",
+                                        g_auto_stt[0] ? g_auto_stt : g_auto_model);
+                        if (start_gemini_bootstrap_request() != 0) {
+                            g_gemini_boot_state = GEMINI_BOOT_FAILED;
+                            snprintf(g_status, sizeof(g_status), "Could not start Gemini's controller payload check");
+                            terminal_puts("[ONLINE] Gemini controller payload check could not start\n");
+                            if (assistant_enabled()) ui_shell_set_status("OFFLINE");
+                        }
+                    } else if (provider() == PROV_GOOGLE) {
+                        g_gemini_boot_state = GEMINI_BOOT_FAILED;
+                        snprintf(g_status, sizeof(g_status), "Gemini is reachable, but this key has no compatible chat model");
+                        terminal_puts("[ONLINE] Gemini model discovery returned no usable chat model\n");
+                        if (assistant_enabled()) ui_shell_set_status("OFFLINE");
+                    }
+                }
+            }
             else {
-                char problem[200];
+                char problem[256];
                 provider_error(g_chat.resp, problem, sizeof(problem));
-                terminal_printf("[ONLINE] model list: HTTP %d %s %s\n", g_chat.status, problem, g_chat.status < 0 ? g_chat.err : "");
+                if (g_gemini_boot_state == GEMINI_BOOT_FETCH) {
+                    if (g_chat.status >= 0) snprintf(g_status, sizeof(g_status), "Gemini model check failed (HTTP %d): %.200s", g_chat.status, problem);
+                    else snprintf(g_status, sizeof(g_status), "Gemini connection failed: %.210s", g_chat.err);
+                    g_gemini_boot_state = GEMINI_BOOT_FAILED;
+                }
+                if (g_gemini_boot_state == GEMINI_BOOT_FAILED && assistant_enabled()) ui_shell_set_status("OFFLINE");
+                terminal_printf("[ONLINE] model list: HTTP %d %.240s %s\n", g_chat.status, problem, g_chat.status < 0 ? g_chat.err : "");
                 if (g_state == ST_MODELS && try_next_provider(g_chat.status, g_chat.resp)) return;
             }
             if (g_state == ST_MODELS) {
                 char model[96];
                 chat_model(model, sizeof(model));
                 if (!model[0]) fail(g_chat.status < 0 ? g_chat.err : key_problem(g_chat.resp) ? "the API key was not accepted"
-                                    : g_chat.status != 200 ? http_problem(g_chat.status) : "no suitable model was found");
+                                    : g_chat.status != 200 ? problem_text(g_chat.resp, g_chat.status) : "no suitable model was found");
                 else send_chat();
+            }
+        } else if (job == JOB_BOOTSTRAP) {
+            const char *candidate = js_idx(js_get(g_chat.resp, "candidates"), 0);
+            if (g_chat.status == 200 && candidate) {
+                g_gemini_boot_state = GEMINI_BOOT_READY;
+                snprintf(g_status, sizeof(g_status), "Ready: Gemini (%s)", g_auto_model);
+                terminal_printf("[ONLINE] Gemini startup ready: chat %s; speech %s; hearing %s\n",
+                                g_auto_model, g_auto_tts[0] ? g_auto_tts : "unavailable",
+                                g_auto_stt[0] ? g_auto_stt : g_auto_model);
+                refresh_voice_input_route();
+                if (assistant_enabled()) ui_shell_set_status("READY");
+            } else {
+                g_gemini_boot_state = GEMINI_BOOT_FAILED;
+                if (g_chat.status >= 0) {
+                    char problem[256];
+                    snprintf(g_status, sizeof(g_status), "Gemini request rejected (HTTP %d): %.210s",
+                             g_chat.status, problem_text(g_chat.resp, g_chat.status));
+                    provider_error(g_chat.resp, problem, sizeof(problem));
+                    terminal_printf("[ONLINE] Gemini startup request failed (HTTP %d): %.240s\n",
+                                    g_chat.status, problem[0] ? problem : problem_text(g_chat.resp, g_chat.status));
+                } else {
+                    snprintf(g_status, sizeof(g_status), "Gemini connection failed: %.210s", g_chat.err);
+                    terminal_printf("[ONLINE] Gemini startup request failed: %.230s\n", g_chat.err);
+                }
+                refresh_voice_input_route();
+                if (assistant_enabled()) ui_shell_set_status("OFFLINE");
             }
         } else if (job == JOB_CHAT && g_state == ST_CHAT) {
             on_chat_reply();
@@ -2071,7 +2279,9 @@ void ai_online_poll(void)
 
     /* Requests share one conversation and tool pipeline, so the controller
      * runs them in order while normal OS processes continue concurrently. */
-    if (g_state == ST_IDLE && !g_chat.busy && !g_cancel && g_task_count) {
+    int waiting_for_network = g_task_count && g_gemini_boot_state == GEMINI_BOOT_WAIT_NET &&
+                              ai_online_enabled() && provider() == PROV_GOOGLE && !net_is_offline();
+    if (g_state == ST_IDLE && !g_chat.busy && !g_cancel && g_task_count && !waiting_for_network) {
         static char next[1024];
         snprintf(next, sizeof(next), "%s", g_task_queue[g_task_head]);
         g_task_queue[g_task_head][0] = 0;
@@ -2080,6 +2290,122 @@ void ai_online_poll(void)
         if (ai_online_start(next) != 0) {
             ui_shell_display("The queued controller task could not start. Check available memory and settings.");
         }
+    }
+}
+
+/* One-time transition from saved OpenAI/Groq settings to the requested
+ * Gemini-only online service. After the migration, the user's setting toggle
+ * is respected on later boots. The microphone remains governed separately by
+ * Voice commands; enabling Gemini speech does not start listening. */
+static void migrate_gemini_defaults(void)
+{
+    if (!ai_online_builtin() || setting_get_int("gemini_boot_migration", 0) >= 1) return;
+    if (setting_get_int("ai_online_provider", PROV_GOOGLE) != PROV_LOCAL)
+        setting_set_int("ai_online_provider", PROV_GOOGLE);
+    setting_set_int("ai_online", 1);
+    setting_set_int("ai_online_speech", 1);
+    char model[96], voice_model[96];
+    setting_get("ai_online_model", model, sizeof(model));
+    if (model[0] && strncmp(model, "gemini-", 7) && strncmp(model, "models/gemini-", 14))
+        setting_set("ai_online_model", "");
+    setting_get("ai_online_voice_model", voice_model, sizeof(voice_model));
+    if (voice_model[0] && strncmp(voice_model, "gemini-", 7))
+        setting_set("ai_online_voice_model", "");
+    setting_set_int("gemini_boot_migration", 1);
+    terminal_puts("[ONLINE] Migrated saved online AI settings to Gemini; speech uses Gemini when voice commands are enabled\n");
+}
+
+/* DHCP is started before the desktop, but is asynchronous. Wait in a normal
+ * low-priority process while boot and first-run setup continue, then fetch
+ * Gemini's model list so the first user request does not wait on discovery. */
+static void gemini_status_indicator(const char *status)
+{
+    if (assistant_enabled()) ui_shell_set_status(status);
+}
+
+static void gemini_bootstrap_worker(void)
+{
+    net_info_t ni;
+    int connected = 0;
+    g_gemini_boot_state = GEMINI_BOOT_WAIT_NET;
+    gemini_status_indicator("CONNECTING");
+    for (int waited = 0; waited < 600; waited++) {  /* 60 s, sleep in 100 ms steps */
+        if (!ai_online_enabled() || net_is_offline()) {
+            g_gemini_boot_state = GEMINI_BOOT_FAILED;
+            snprintf(g_status, sizeof(g_status), "Gemini startup is off (enable Online AI and connect the network)");
+            gemini_status_indicator("OFFLINE");
+            return;
+        }
+        net_get_info(&ni);
+        if (!ni.adapter) {
+            g_gemini_boot_state = GEMINI_BOOT_FAILED;
+            snprintf(g_status, sizeof(g_status), "No supported network adapter; this build has Ethernet drivers, not Wi-Fi");
+            terminal_puts("[ONLINE] Gemini startup skipped: no supported network adapter (Wi-Fi is not implemented yet)\n");
+            gemini_status_indicator("OFFLINE");
+            return;
+        }
+        if (ni.link && ni.configured && ni.ip && ni.gateway && ni.dns) { connected = 1; break; }
+        kthread_sleep(10);
+    }
+    if (!connected) {
+        g_gemini_boot_state = GEMINI_BOOT_FAILED;
+        if (!ni.link) snprintf(g_status, sizeof(g_status), "No network link; connect Ethernet (Wi-Fi is not supported by this build)");
+        else snprintf(g_status, sizeof(g_status), "No DHCP address or DNS; Gemini could not connect during startup");
+        terminal_printf("[ONLINE] Gemini startup timed out: %s\n", g_status);
+        gemini_status_indicator("OFFLINE");
+        return;
+    }
+    if (provider() != PROV_GOOGLE) { g_gemini_boot_state = GEMINI_BOOT_IDLE; return; }
+    load_keys();
+    if (!g_keys[PROV_GOOGLE][0]) {
+        g_gemini_boot_state = GEMINI_BOOT_FAILED;
+        snprintf(g_status, sizeof(g_status), "Add a Gemini API key in Settings > AI");
+        terminal_puts("[ONLINE] Gemini startup has network access but no Gemini API key\n");
+        gemini_status_indicator("OFFLINE");
+        return;
+    }
+    if (g_chat.busy || g_state != ST_IDLE) { g_gemini_boot_state = GEMINI_BOOT_READY; return; }
+    if (lane_alloc(&g_chat, 768 * 1024, 4 * 1024 * 1024) != 0) {
+        g_gemini_boot_state = GEMINI_BOOT_FAILED;
+        snprintf(g_status, sizeof(g_status), "Not enough memory to prepare Gemini");
+        terminal_puts("[ONLINE] Gemini startup could not allocate network buffers\n");
+        gemini_status_indicator("OFFLINE");
+        return;
+    }
+    g_models_prov = -1;
+    start_models(&g_chat);
+    g_gemini_boot_state = GEMINI_BOOT_FETCH;
+    if (lane_start(&g_chat, JOB_MODELS) != 0) {
+        g_gemini_boot_state = GEMINI_BOOT_FAILED;
+        snprintf(g_status, sizeof(g_status), "Gemini startup failed: %.220s", g_chat.err);
+        terminal_printf("[ONLINE] Gemini startup could not start: %.220s\n", g_chat.err);
+        gemini_status_indicator("OFFLINE");
+    } else {
+        terminal_puts("[ONLINE] Network is ready; checking the Gemini key and preparing chat, speech and transcription models\n");
+    }
+}
+
+void ai_online_bootstrap_start(void)
+{
+    migrate_gemini_defaults();
+    if (!ai_online_enabled() || provider() != PROV_GOOGLE) {
+        g_gemini_boot_state = GEMINI_BOOT_IDLE;
+        return;
+    }
+    load_keys();
+    if (!g_keys[PROV_GOOGLE][0]) {
+        g_gemini_boot_state = GEMINI_BOOT_FAILED;
+        snprintf(g_status, sizeof(g_status), "Add a Gemini API key in Settings > AI");
+        return;
+    }
+    g_gemini_boot_state = GEMINI_BOOT_WAIT_NET;
+    snprintf(g_status, sizeof(g_status), "Waiting for the network before connecting to Gemini");
+    gemini_status_indicator("CONNECTING");
+    if (!proc_spawn("gemini-connect", gemini_bootstrap_worker, PRIO_USER, 0)) {
+        g_gemini_boot_state = GEMINI_BOOT_FAILED;
+        snprintf(g_status, sizeof(g_status), "Could not start Gemini's network readiness check");
+        terminal_puts("[ONLINE] Gemini startup could not start its network readiness check\n");
+        gemini_status_indicator("OFFLINE");
     }
 }
 
@@ -2103,12 +2429,21 @@ void ai_online_selftest(void)
 /* For Settings: one line on the online model. */
 const char *ai_online_status(void)
 {
-    static char s[160];
+    static char s[320];
     if (!assistant_enabled()) return "Off (the AI is off)";
     if (provider() == PROV_LOCAL) {
         char model[96], url[200];
         chat_model(model, sizeof(model));
         base_url(url, sizeof(url));
+        if (ai_host_online()) {
+            snprintf(s, sizeof(s), "Ready: %s (local host model)", ai_host_model());
+            return s;
+        }
+        if (ai_host_loading()) return "Loading the local model on this computer";
+        if (ai_host_failure()[0]) {
+            snprintf(s, sizeof(s), "Local model unavailable: %.120s", ai_host_failure());
+            return s;
+        }
         if (g_state != ST_IDLE) {
             if (g_task_count) snprintf(s, sizeof(s), "Controller working; %u task(s) queued", g_task_count);
             else snprintf(s, sizeof(s), "Controller working (the local model)");
@@ -2120,9 +2455,26 @@ const char *ai_online_status(void)
         return s;
     }
     if (!ai_online_enabled()) return "Off";
-    if (net_is_offline()) return "Off (airplane mode)";
-    if (provider() == PROV_CUSTOM) { char u[8]; setting_get("ai_online_url", u, sizeof(u)); if (!u[0]) return "Enter the service address"; }
+    if (net_is_offline()) return "Off (airplane mode or network adapter disabled)";
+    net_info_t ni;
+    net_get_info(&ni);
+    if (!ni.adapter) return g_gemini_boot_state == GEMINI_BOOT_FAILED && g_status[0] ? g_status :
+                              "No supported network adapter (Wi-Fi is not supported by this build)";
+    if (!ni.link) return g_gemini_boot_state == GEMINI_BOOT_FAILED && g_status[0] ? g_status :
+                           "Waiting for an Ethernet connection (no Wi-Fi driver is available)";
+    if (!ni.configured || !ni.ip || !ni.gateway || !ni.dns) {
+        if (g_gemini_boot_state == GEMINI_BOOT_FAILED && g_status[0]) return g_status;
+        if (g_gemini_boot_state == GEMINI_BOOT_WAIT_NET) return "Waiting for DHCP and DNS before Gemini connects";
+        return "Network link is up; waiting for a DHCP address and DNS";
+    }
     if (!api_key()[0]) return "Add your API key";
+    if (g_gemini_boot_state == GEMINI_BOOT_FETCH) return "Connected to the network; checking Gemini models";
+    if (g_gemini_boot_state == GEMINI_BOOT_WAIT_NET) return "Connected to the network; starting Gemini";
+    if (g_gemini_boot_state == GEMINI_BOOT_FAILED && g_status[0]) return g_status;
+    if (g_gemini_boot_state == GEMINI_BOOT_READY && g_auto_model[0]) {
+        snprintf(s, sizeof(s), "Ready: Gemini (%s)", g_auto_model);
+        return s;
+    }
     if (g_state != ST_IDLE) {
         if (g_task_count) snprintf(s, sizeof(s), "Controller working; %u task(s) queued", g_task_count);
         else snprintf(s, sizeof(s), "Controller working (%s)", prov_label());

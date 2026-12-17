@@ -595,6 +595,14 @@ static void send_key(uint16_t sc, int release)
 
 static uint8_t  g_rep_key;                 /* key held for auto-repeat */
 static uint64_t g_rep_next;
+static uint32_t g_rep_delay = 50, g_rep_every = 3;   /* ticks: Control Panel > Keyboard */
+
+/* USB keyboards repeat in software: first after delay, then every interval. */
+void usb_kbd_set_repeat(int delay_ticks, int every_ticks)
+{
+    g_rep_delay = (uint32_t)(delay_ticks < 10 ? 10 : delay_ticks);
+    g_rep_every = (uint32_t)(every_ticks < 1 ? 1 : every_ticks);
+}
 
 static void hid_keyboard(struct hid_fn *h)
 {
@@ -617,7 +625,7 @@ static void hid_keyboard(struct hid_fn *h)
         for (int k = 2; k < 8; k++) if (p[k] == r[i]) before = 1;
         if (!before) {
             send_key(r[i] < 0x66 ? HID_SET1[r[i]] : 0, 0);
-            if (r[i] != 0x39 && r[i] != 0x53) { g_rep_key = r[i]; g_rep_next = g_kstate.uptime_ticks + 50; }  /* not Caps/Num Lock */
+            if (r[i] != 0x39 && r[i] != 0x53) { g_rep_key = r[i]; g_rep_next = g_kstate.uptime_ticks + g_rep_delay; }  /* not Caps/Num Lock */
         }
     }
     memcpy(h->prev, r, 8);
@@ -1140,7 +1148,7 @@ static void usb_input_process(void)
         bt_tick();
         if (g_rep_key && g_kstate.uptime_ticks >= g_rep_next) {           /* held key: repeat */
             send_key(HID_SET1[g_rep_key], 0);
-            g_rep_next = g_kstate.uptime_ticks + 3;
+            g_rep_next = g_kstate.uptime_ticks + g_rep_every;
         }
         kmutex_unlock(g_lock);
     }
@@ -1655,8 +1663,6 @@ void usb_init(void)
 }
 
 int usb_is_ready(void)    { return usb_ready; }
-int camera_is_ready(void) { return 0; }
-
 /* For the device manager: devices currently connected. */
 static int usb_device_count(void)
 {

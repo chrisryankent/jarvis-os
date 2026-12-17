@@ -84,6 +84,7 @@ uint64_t proc_get_fs_base(void);
 #define EISCONN_ 106
 #define ESRCH_ 3
 #define EPROTONOSUPPORT_ 93
+#define ENAMETOOLONG_ 36
 #define ETOOMANYREFS_ 109
 #define ENODEV_ 19
 #define ENOSPC_ 28
@@ -93,7 +94,8 @@ uint64_t proc_get_fs_base(void);
 #define EMSGSIZE_ 90
 
 enum { FD_FREE = 0, FD_STDIN, FD_STDOUT, FD_FILE, FD_FATFILE, FD_DIR, FD_NULL, FD_ZERO, FD_RANDOM, FD_PIPE, FD_SOCK, FD_SPAIR, FD_SHM,
-       FD_EVENT, FD_EPOLL, FD_TIMER, FD_SIGNAL, FD_INOTIFY };
+       FD_EVENT, FD_EPOLL, FD_TIMER, FD_SIGNAL, FD_INOTIFY,
+       FD_LINK };                   /* FD_LINK: O_PATH|O_NOFOLLOW on a symbolic link: the link itself (path = its Linux path) */
 
 typedef struct {
     int      type;
@@ -165,6 +167,7 @@ typedef struct {
     int      nwarned;
     int      trace;                 /* log every system call (/kryzen/linux/.trace exists) */
     uint32_t uid, gid;              /* who it runs as: root, or the desktop's owner (linux_exec_as) */
+    uint32_t umask;                 /* file mode creation mask: 022 to begin with */
     int      forked;                /* started by fork: resume from uframe, not lx_main */
     uint64_t fs_base;              /* parent's TLS base, for a forked child */
     lx_uframe_t uframe;             /* parent's user registers at the fork call */
@@ -179,7 +182,20 @@ typedef struct {
     uint64_t altstack_sp, altstack_size;
     int      altstack_off;          /* SS_DISABLE */
     uint64_t alarm_at;              /* uptime tick of SIGALRM, 0 = none */
+    uint64_t alarm_interval;        /* recurring ITIMER_REAL interval in 10 ms ticks */
 } lx_proc_t;
+
+typedef struct { int64_t sec, usec; } lx_timeval_t;
+typedef struct { lx_timeval_t interval, value; } lx_itimerval_t;
+typedef struct {
+    uint32_t size;
+    uint32_t policy;
+    uint64_t flags;
+    int32_t nice;
+    uint32_t priority;
+    uint64_t runtime, deadline, period;
+    uint32_t util_min, util_max;
+} lx_sched_attr_t;
 
 static lx_proc_t g_lx[LX_MAX];
 static int lx_signal_pending(lx_proc_t *L);
@@ -236,8 +252,22 @@ typedef struct {
     int      group;                 /* index in g_lx */
     uint64_t tls, clear_tid;
     lx_uframe_t uframe;             /* where it starts: the clone() caller's registers, new stack */
+    uint64_t alt_sp, alt_size;      /* its own sigaltstack (Go gives every thread one) */
+    int      alt_off;
 } lx_thread_t;
 static lx_thread_t g_lxt[LX_THREADS];
+
+static lx_thread_t *lx_thread_of(uint32_t tid);
+
+/* The calling thread's signal stack: sigaltstack is per thread on Linux.
+ * The first thread's lives in the program record. */
+typedef struct { uint64_t *sp, *size; int *off; } lx_alt_t;
+static lx_alt_t lx_alt(lx_proc_t *L)
+{
+    lx_thread_t *t = lx_thread_of(kthread_current_pid());
+    if (t) return (lx_alt_t){ &t->alt_sp, &t->alt_size, &t->alt_off };
+    return (lx_alt_t){ &L->altstack_sp, &L->altstack_size, &L->altstack_off };
+}
 
 static lx_thread_t *lx_thread_of(uint32_t tid)
 {
@@ -252,6 +282,17 @@ static lx_proc_t *lx_cur(void)
     for (int i = 0; i < LX_MAX; i++) if (g_lx[i].pid == pid) return &g_lx[i];
     lx_thread_t *t = lx_thread_of(pid);
     if (t && g_lx[t->group].pid == t->leader) return &g_lx[t->group];
+    return NULL;
+}
+
+/* The running Linux program with this pid, or the one a thread with this id
+ * belongs to (/proc/<tid> works on Linux too); NULL if there is none. */
+static lx_proc_t *proc_lx(uint32_t pid)
+{
+    if (!pid || pid == LX_PID_CLAIMED) return NULL;
+    for (int i = 0; i < LX_MAX; i++) if (g_lx[i].pid == pid && proc_exists(pid)) return &g_lx[i];
+    lx_thread_t *t = lx_thread_of(pid);
+    if (t && g_lx[t->group].pid == t->leader && t->leader) return &g_lx[t->group];
     return NULL;
 }
 
@@ -367,12 +408,12 @@ static void lx_norm(char *p)
  * by programs with symlink()) are kept in a table saved at
  * /kryzen/linux/var/lib/dpkg/kryzen-symlinks; the JARVIS file system itself
  * has no links. Paths are resolved component by component, like Linux. */
-#define LX_LINKS     8192
+#define LX_LINKS     16384                /* the built-in layers make ~4,900; room for apt installs */
 #define LX_LINK_FILE LX_ROOT "/var/lib/dpkg/kryzen-symlinks"
 
 typedef struct { char path[200]; char target[200]; int next; } lx_link_t;
 static lx_link_t g_link[LX_LINKS];
-static int g_link_bucket[4096], g_nlinks, g_links_loaded, g_links_dirty;
+static int g_link_bucket[8192], g_nlinks, g_links_loaded, g_links_dirty;
 
 static const char *const g_usr_alias[] = { "bin", "sbin", "lib", "lib32", "lib64", "libx32" };
 
@@ -380,7 +421,7 @@ static uint32_t link_hash(const char *p)
 {
     uint32_t h = 2166136261u;
     for (; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
-    return h & 4095;
+    return h & 8191;
 }
 
 static void links_index(void)
@@ -573,6 +614,33 @@ static int lx_path_f(lx_proc_t *L, int dirfd, const char *in, char *out, int fol
     if (!strcmp(full, "/dev/tty") || !strcmp(full, "/dev/stdout") || !strcmp(full, "/dev/stderr")) { snprintf(out, 256, "%s", full); return FD_STDOUT; }
     if (!strcmp(full, "/dev/stdin")) { snprintf(out, 256, "%s", full); return FD_STDIN; }
     if (!strcmp(full, "/proc/self/exe")) { snprintf(out, 256, "%s", L->exe); return 0; }
+    /* /proc/<pid>/fd/N leads to the open file itself, as Linux's "magic"
+     * links do: systemd changes a file's mode with chmod("/proc/self/fd/N")
+     * (systemd-sysusers, so systemd's and polkitd's setup scripts need it),
+     * and reopening a descriptor through it is common. Only for files and
+     * folders; a pipe or socket there stays a /proc name. */
+    if (follow && !strncmp(full, "/proc/", 6)) {
+        const char *r = full + 6, *e;
+        lx_proc_t *T = NULL;
+        if (!strncmp(r, "self/", 5)) { T = L; r += 5; }
+        else if (!strncmp(r, "thread-self/", 12)) { T = L; r += 12; }
+        else {
+            unsigned long pid = 0;
+            for (e = r; *e >= '0' && *e <= '9' && pid < 0x100000000UL; e++) pid = pid * 10 + (unsigned long)(*e - '0');
+            if (e != r && *e == '/') { T = pid == L->pid ? L : proc_lx((uint32_t)pid); r = e + 1; }
+        }
+        if (T && T->fd && !strncmp(r, "fd/", 3) && r[3] >= '0' && r[3] <= '9') {
+            int fdn = 0;
+            for (e = r + 3; *e >= '0' && *e <= '9' && fdn < LX_FDS; e++) fdn = fdn * 10 + (*e - '0');
+            if (!*e && fdn < LX_FDS) {
+                const lx_fd_t *f = &T->fd[fdn];
+                if ((f->type == FD_FILE || f->type == FD_DIR || f->type == FD_FATFILE) && f->path[0]) {
+                    snprintf(out, 256, "%s", f->path);
+                    return 0;
+                }
+            }
+        }
+    }
     if (!strncmp(full, "/kryzen", 7) && (full[7] == 0 || full[7] == '/')) { snprintf(out, 256, "%s", full); return 0; }
     snprintf(out, 256, "%s%s", LX_ROOT, strcmp(full, "/") ? full : "");
     return 0;
@@ -882,10 +950,12 @@ static int shm_resize(int s, uint64_t size)
 static void shm_unref(int s)
 {
     lx_shm_t *o = &g_shm[s];
-    if (--o->refs > 0 || o->named) return;          /* a /dev/shm name keeps it until shm_unlink */
+    uint64_t irq = lx_cli();                        /* programs share the object: one count change at a time */
+    if (--o->refs > 0 || o->named) { lx_sti(irq); return; }   /* a /dev/shm name keeps it until shm_unlink */
     shm_free_pages(o, 0);
     if (o->frames) kfree_large(o->frames, (size_t)o->cap * 8);
     memset(o, 0, sizeof(*o));
+    lx_sti(irq);
 }
 
 /* Copies in or out at off; returns the bytes done. */
@@ -914,7 +984,11 @@ static struct { int used, refs, sem; uint64_t count; } g_evt[LX_EVT_MAX];
 /* ---- epoll: a list of descriptors to wait on (checked like poll) ---- */
 #define LX_EP_MAX 256
 #define LX_EP_FDS 256
-typedef struct { int fd; uint32_t events; uint64_t data; } lx_epi_t;
+/* fired: under EPOLLET, the events already reported and not seen to end since.
+ * An edge is a change from not ready to ready; this layer sees one when a scan
+ * finds the descriptor not ready, or when the program's own read or write on it
+ * comes back EAGAIN, which is what an edge-triggered program waits for. */
+typedef struct { int fd; uint32_t events; uint64_t data; uint32_t fired; } lx_epi_t;
 static struct { int used, refs, n; lx_epi_t *items; } g_ep[LX_EP_MAX];
 
 static int obj_new_evt(void)
@@ -937,6 +1011,11 @@ static int obj_new_ep(void)
     if (s < 0) kfree(items);
     return s;
 }
+
+/* A read (dir 1) or write (dir 4) on fd came back EAGAIN: the program has used
+ * up what was there, so under EPOLLET the next time the descriptor is ready is a
+ * new edge to report. */
+static void ep_rearm(lx_proc_t *L, int fd, uint32_t dir);
 
 /* ---- timerfd: a clock a program waits on like a file ------------------------
  * The timer counts in scheduler ticks (a hundred a second). Each time it
@@ -1020,15 +1099,52 @@ static int g_ino_any;                                       /* nothing is watche
 
 static int obj_new_ino(void)
 {
-    int s = -1;
-    for (int i = 0; i < LX_INO_MAX && s < 0; i++) {
-        if (!g_ino[i]) g_ino[i] = (lx_ino_t *)kmalloc_large(sizeof(lx_ino_t));
-        if (!g_ino[i]) continue;
+    for (int i = 0; i < LX_INO_MAX; i++) {
         uint64_t f = lx_cli();
-        if (!g_ino[i]->used) { memset(g_ino[i], 0, sizeof(lx_ino_t)); g_ino[i]->used = g_ino[i]->refs = 1; s = i; }
+        lx_ino_t *o = g_ino[i];
+        if (o && !o->used) {
+            memset(o, 0, sizeof(*o));
+            o->used = o->refs = 1;
+            lx_sti(f);
+            return i;
+        }
         lx_sti(f);
+        if (o) continue;
+
+        /* kmalloc_large returns uninitialised pages. Initialise a fresh
+         * object before publishing it: reading o->used first could treat
+         * leftover page contents as a live inotify instance. */
+        lx_ino_t *fresh = (lx_ino_t *)kmalloc_large(sizeof(lx_ino_t));
+        if (!fresh) continue;
+        memset(fresh, 0, sizeof(*fresh));
+        fresh->used = fresh->refs = 1;
+
+        f = lx_cli();
+        int slot = -1;
+        if (!g_ino[i]) {
+            g_ino[i] = fresh;
+            fresh = NULL;
+            slot = i;
+        } else if (!g_ino[i]->used) {
+            memset(g_ino[i], 0, sizeof(*g_ino[i]));
+            g_ino[i]->used = g_ino[i]->refs = 1;
+            slot = i;
+        }
+        lx_sti(f);
+        if (fresh) kfree_large(fresh, sizeof(*fresh));
+        if (slot >= 0) return slot;
     }
-    return s;
+    return -1;
+}
+
+static lx_ino_t *ino_object(unsigned obj)
+{
+    return obj && obj <= LX_INO_MAX ? g_ino[obj - 1] : NULL;
+}
+
+static lx_ino_t *ino_for_fd(const lx_fd_t *f)
+{
+    return f && f->type == FD_INOTIFY ? ino_object((unsigned)f->obj) : NULL;
 }
 
 /* One event on the queue: struct inotify_event, its name padded to 4 bytes. */
@@ -1036,7 +1152,7 @@ static void ino_queue(lx_ino_t *o, int wd, uint32_t mask, const char *name)
 {
     size_t nl = name && name[0] ? strlen(name) + 1 : 0;
     size_t pad = (nl + 3) & ~(size_t)3;
-    if (o->qlen + 16 + pad > LX_INO_QUEUE) return;          /* full: Linux drops events here too */
+    if (o->qlen > LX_INO_QUEUE || 16 + pad > LX_INO_QUEUE - o->qlen) return; /* full: drop the event */
     uint8_t *e = o->q + o->qlen;
     memset(e, 0, 16 + pad);
     memcpy(e, &wd, 4);
@@ -1060,6 +1176,16 @@ static void ino_event(const char *jp, uint32_t mask)
     for (int i = 0; i < LX_INO_MAX; i++) {
         lx_ino_t *o = g_ino[i];
         if (!o || !o->used || !o->nw) continue;
+        if (o->nw < 0 || o->nw > LX_INO_WATCHES || o->qlen > LX_INO_QUEUE) {   /* something wrote over it: report, never walk it */
+            static int told;
+            if (told++ < 4) {
+                const uint64_t *w = (const uint64_t *)o;
+                terminal_printf("[LINUX] inotify instance %d at %p is damaged (nw %d, qlen %u): %llx %llx %llx %llx %llx %llx\n",
+                                i, (void *)o, o->nw, o->qlen, (unsigned long long)w[0], (unsigned long long)w[1],
+                                (unsigned long long)w[2], (unsigned long long)w[3], (unsigned long long)w[4], (unsigned long long)w[5]);
+            }
+            continue;
+        }
         for (int k = 0; k < o->nw; k++) {
             if (!o->w[k].wd || !(o->w[k].mask & mask)) continue;
             int on_dir = !strcmp(o->w[k].path, dir), on_self = !strcmp(o->w[k].path, jp);
@@ -1090,7 +1216,19 @@ static void sysv_drop(int i)
  * writes). It is filled from the file, follows ftruncate, is dropped when the
  * file is deleted, and msync writes it back. */
 #define LX_FMAP_MAX 64
-static struct { int used, shm; char path[256]; } g_fmap[LX_FMAP_MAX];
+static struct { int used, shm; uint32_t gen; char path[256]; } g_fmap[LX_FMAP_MAX];
+static uint32_t g_fmap_gen;
+
+/* The mappings now in place: which address space holds which file's object
+ * where. munmap, msync, exit and execve write the object back to its file
+ * (Go's linker, for one, writes the whole program it builds this way); when a
+ * file's last mapping goes, its object goes too, so a later mapping reads
+ * the file afresh. */
+#define LX_FMM_MAX 512
+static struct { int used, fmap, space; uint32_t gen; uint64_t addr, size; } g_fmm[LX_FMM_MAX];
+
+static void pc_forget(const char *path);                    /* the file page cache: below, with mmap */
+static void pc_usage(uint64_t *pages, uint64_t *only);
 
 static int fmap_find(const char *path)
 {
@@ -1098,13 +1236,15 @@ static int fmap_find(const char *path)
     return -1;
 }
 
-static void fmap_forget(const char *path)
+static void fmap_drop(int i)
 {
-    int i = fmap_find(path);
-    if (i < 0) return;
+    if (i < 0 || !g_fmap[i].used) return;
     g_fmap[i].used = 0;
     shm_unref(g_fmap[i].shm);
+    for (int k = 0; k < LX_FMM_MAX; k++) if (g_fmm[k].used && g_fmm[k].fmap == i) g_fmm[k].used = 0;
 }
+
+static void fmap_forget(const char *path) { fmap_drop(fmap_find(path)); }
 
 /* The object for this file, holding at least `end` bytes (new ones read from the file). */
 static int fmap_object(const char *path, uint64_t end)
@@ -1117,6 +1257,7 @@ static int fmap_object(const char *path, uint64_t end)
         if (s < 0) return -1;
         g_fmap[i].used = 1;
         g_fmap[i].shm = s;
+        g_fmap[i].gen = ++g_fmap_gen;
         snprintf(g_fmap[i].path, sizeof(g_fmap[i].path), "%s", path);
     }
     int s = g_fmap[i].shm;
@@ -1143,15 +1284,15 @@ static int fmap_object(const char *path, uint64_t end)
     return s;
 }
 
-/* msync: the object's bytes back into the file. */
-static void fmap_writeback(const char *path)
+/* The object's bytes back into the file, up to the file's own length (a
+ * mapping never makes a file longer). */
+static void fmap_write_obj(int i)
 {
-    int i = fmap_find(path);
-    if (i < 0) return;
+    if (i < 0 || !g_fmap[i].used) return;
     lx_shm_t *o = &g_shm[g_fmap[i].shm];
-    long fsize = vfs_size(path);
+    long fsize = vfs_size(g_fmap[i].path);
     if (fsize <= 0) return;
-    int fd = vfs_open(path, VFS_FLAG_WRITE);
+    int fd = vfs_open(g_fmap[i].path, VFS_FLAG_WRITE);
     if (fd < 0) return;
     for (uint64_t at = 0; at < (uint64_t)fsize && at < o->size; at += 4096) {
         size_t k = (size_t)((uint64_t)fsize - at < 4096 ? (uint64_t)fsize - at : 4096);
@@ -1160,13 +1301,60 @@ static void fmap_writeback(const char *path)
     vfs_close(fd);
 }
 
+/* msync: the object's bytes back into the file. */
+static void fmap_writeback(const char *path) { fmap_write_obj(fmap_find(path)); }
+
+static void fmm_add(int space, int fmap, uint64_t addr, uint64_t size)
+{
+    if (fmap < 0) return;
+    for (int k = 0; k < LX_FMM_MAX; k++)
+        if (!g_fmm[k].used) {
+            g_fmm[k].used = 1; g_fmm[k].fmap = fmap; g_fmm[k].gen = g_fmap[fmap].gen;
+            g_fmm[k].space = space; g_fmm[k].addr = addr; g_fmm[k].size = size;
+            return;
+        }
+}
+
+/* Mappings of [addr, addr+size) in `space` (all of the space when size is 0)
+ * are going: each file's object is written back, and dropped once nothing
+ * maps it any more. write_back is 0 where the disk cannot be used (a program
+ * killed from outside, interrupts off). */
+static void fmm_unmapped(int space, uint64_t addr, uint64_t size, int write_back)
+{
+    for (int k = 0; k < LX_FMM_MAX; k++) {
+        if (!g_fmm[k].used || g_fmm[k].space != space) continue;
+        uint64_t a = g_fmm[k].addr, e = a + g_fmm[k].size;
+        if (size && (e <= addr || a >= addr + size)) continue;
+        int i = g_fmm[k].fmap;
+        int live = g_fmap[i].used && g_fmap[i].gen == g_fmm[k].gen;
+        if (live && write_back) fmap_write_obj(i);
+        if (size && (a < addr || e > addr + size)) continue;     /* only part of it went: the rest stays mapped */
+        g_fmm[k].used = 0;
+        if (!live) continue;
+        int still = 0;
+        for (int m = 0; m < LX_FMM_MAX && !still; m++) still = g_fmm[m].used && g_fmm[m].fmap == i && g_fmm[m].gen == g_fmap[i].gen;
+        if (!still) fmap_drop(i);
+    }
+}
+
+/* fork: the child's copy of the space maps the same objects. */
+static void fmm_cloned(int from, int to)
+{
+    for (int k = 0; k < LX_FMM_MAX; k++)
+        if (g_fmm[k].used && g_fmm[k].space == from) {
+            int f = g_fmm[k].fmap; uint64_t a = g_fmm[k].addr, z = g_fmm[k].size; uint32_t g = g_fmm[k].gen;
+            for (int m = 0; m < LX_FMM_MAX; m++)
+                if (!g_fmm[m].used) { g_fmm[m].used = 1; g_fmm[m].fmap = f; g_fmm[m].gen = g; g_fmm[m].space = to; g_fmm[m].addr = a; g_fmm[m].size = z; break; }
+        }
+}
+
 static void vfd_ref(const lx_fd_t *f)
 {
     if (f->type == FD_EVENT && f->obj > 0) g_evt[f->obj - 1].refs++;
     if (f->type == FD_EPOLL && f->obj > 0) g_ep[f->obj - 1].refs++;
     if (f->type == FD_TIMER && f->obj > 0) g_tmr[f->obj - 1].refs++;
     if (f->type == FD_SIGNAL && f->obj > 0) g_sfd[f->obj - 1].refs++;
-    if (f->type == FD_INOTIFY && f->obj > 0 && g_ino[f->obj - 1]) g_ino[f->obj - 1]->refs++;
+    if (f->type == FD_INOTIFY) { lx_ino_t *o = ino_for_fd(f); if (o) o->refs++; }
     if (f->type == FD_SHM && f->shm > 0) g_shm[f->shm - 1].refs++;
     if (f->type == FD_FILE && f->vfd >= 0 && f->vfd < LX_VFD_MAX) g_vfd_refs[f->vfd]++;
     if (f->type == FD_SOCK && sock_slot(f) >= 0) g_sock_refs[sock_slot(f)]++;
@@ -1177,11 +1365,69 @@ static void fd_drop(lx_fd_t *f);
 static void fd_close(lx_proc_t *L, int fd) { fd_drop(&L->fd[fd]); }
 
 /* Lets go of what a descriptor holds (a file, pipe ends, a socket, shared memory). */
+/* Closes that may wait (the disk, the network) run after fd_drop's counting,
+ * with interrupts back on: queued here, drained by the outermost fd_drop. */
+#define LX_DCLOSE (LX_FDS + 128)                           /* a whole program's table fits (lx_drop_fds_dead) */
+static struct { int vfd, sock, dgram; } g_dclose[LX_DCLOSE];
+static int g_dclose_n, g_drop_depth;
+
+static void fd_defer_close(int vfd, int sock, int dgram)
+{
+    if (g_dclose_n < LX_DCLOSE) { g_dclose[g_dclose_n].vfd = vfd; g_dclose[g_dclose_n].sock = sock; g_dclose[g_dclose_n++].dgram = dgram; return; }
+    if (vfd >= 0) vfs_close(vfd);                           /* the queue is full: at once, as before */
+    if (sock >= 0) { if (dgram) udp_close(sock); else tcp_close(sock); }
+}
+
+static void fd_drop_counted(lx_fd_t *f);
+static void fd_drain_closes(void);
+
+/* Lets go of a descriptor. Its objects are shared by every program holding a
+ * copy (fork, dup, SCM_RIGHTS), and the counts are changed with interrupts
+ * off: a count lost to preemption freed a pipe buffer another program was
+ * still writing into. */
 static void fd_drop(lx_fd_t *f)
 {
+    uint64_t irq = lx_cli();
+    g_drop_depth++;
+    fd_drop_counted(f);
+    int outer = --g_drop_depth == 0;
+    lx_sti(irq);
+    if (outer) fd_drain_closes();
+}
+
+/* Runs the queued disk and network closes (none while a drop is under way). */
+static void fd_drain_closes(void)
+{
+    for (;;) {
+        uint64_t irq = lx_cli();
+        if (!g_dclose_n || g_drop_depth) { lx_sti(irq); break; }
+        int k = --g_dclose_n, vfd = g_dclose[k].vfd, sock = g_dclose[k].sock, dgram = g_dclose[k].dgram;
+        lx_sti(irq);
+        if (vfd >= 0) vfs_close(vfd);
+        if (sock >= 0) { if (dgram) udp_close(sock); else tcp_close(sock); }
+    }
+}
+
+/* A program that ended without closing its files (killed, crashed, ended
+ * for memory) lets go of them here, so what it was connected to sees the
+ * other end close: the X server drops its windows, its parent's pipes reach
+ * end of file. Interrupts are off when this runs: closes that wait for the
+ * disk or the network are queued for the next fd_drop or memory check. */
+static void lx_drop_fds_dead(lx_proc_t *L)
+{
+    if (!L->fd) return;
+    uint64_t irq = lx_cli();
+    g_drop_depth++;
+    for (int i = 0; i < LX_FDS; i++) if (L->fd[i].type) fd_drop_counted(&L->fd[i]);
+    g_drop_depth--;
+    lx_sti(irq);
+}
+
+static void fd_drop_counted(lx_fd_t *f)
+{
     if (f->type == FD_FILE && f->vfd >= 0) {
-        if (f->vfd >= LX_VFD_MAX) vfs_close(f->vfd);
-        else if (g_vfd_refs[f->vfd] <= 1) { g_vfd_refs[f->vfd] = 0; vfs_close(f->vfd); }
+        if (f->vfd >= LX_VFD_MAX) fd_defer_close(f->vfd, -1, 0);
+        else if (g_vfd_refs[f->vfd] <= 1) { g_vfd_refs[f->vfd] = 0; fd_defer_close(f->vfd, -1, 0); }
         else g_vfd_refs[f->vfd]--;
     }
     if (f->type == FD_SOCK && f->listener > 0 && g_lsn[f->listener - 1].refs > 1)
@@ -1201,7 +1447,7 @@ static void fd_drop(lx_fd_t *f)
         int k = sock_slot(f);
         if (g_sock_refs[k] <= 1) {
             g_sock_refs[k] = 0;
-            if (f->sock_dgram) udp_close(f->sock); else tcp_close(f->sock);
+            fd_defer_close(-1, f->sock, f->sock_dgram);
         } else g_sock_refs[k]--;
     }
     if (f->type == FD_SHM && f->shm > 0) shm_unref(f->shm - 1);
@@ -1212,10 +1458,12 @@ static void fd_drop(lx_fd_t *f)
     }
     if (f->type == FD_TIMER && f->obj > 0 && --g_tmr[f->obj - 1].refs <= 0) g_tmr[f->obj - 1].used = 0;
     if (f->type == FD_SIGNAL && f->obj > 0 && --g_sfd[f->obj - 1].refs <= 0) g_sfd[f->obj - 1].used = 0;
-    if (f->type == FD_INOTIFY && f->obj > 0 && g_ino[f->obj - 1] && --g_ino[f->obj - 1]->refs <= 0) {
-        g_ino[f->obj - 1]->used = 0;
+    if (f->type == FD_INOTIFY) {
+        lx_ino_t *o = ino_for_fd(f);
+        if (o && --o->refs <= 0) o->used = 0;
         int any = 0;
-        for (int i = 0; i < LX_INO_MAX; i++) if (g_ino[i] && g_ino[i]->used && g_ino[i]->nw) any = 1;
+        for (int i = 0; i < LX_INO_MAX; i++)
+            if (g_ino[i] && g_ino[i]->used && g_ino[i]->nw > 0 && g_ino[i]->nw <= LX_INO_WATCHES) any = 1;
         g_ino_any = any;
     }
     if (f->type == FD_FILE && (f->flags & 3)) ino_event(f->path, IN_CLOSE_WRITE);
@@ -1228,9 +1476,11 @@ static void fd_drop(lx_fd_t *f)
  * freed too early. */
 static void fd_copy(lx_fd_t *dst, const lx_fd_t *src)
 {
+    uint64_t irq = lx_cli();
     *dst = *src;
     pipe_ref(src);
     vfd_ref(src);
+    lx_sti(irq);
 }
 
 /* ---- descriptors passed between processes (sendmsg SCM_RIGHTS) ----------------
@@ -1298,9 +1548,14 @@ static int proc_gen(lx_proc_t *L, const char *rel, char *b, size_t cap)
         if (e[1] & (1u << 16)) P(" avx512f");
         P("\n\n");
     } else if (!strcmp(rel, "meminfo")) {
+        /* Available counts what the caches would give back: Firefox reads it
+         * to unload tabs before memory runs out */
+        uint64_t pc_pages = 0, pc_only = 0, vfs_kb = vfs_cache_bytes() >> 10;
+        pc_usage(&pc_pages, &pc_only);
         P("MemTotal:       %8llu kB\nMemFree:        %8llu kB\nMemAvailable:   %8llu kB\nBuffers:               0 kB\n"
-          "Cached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
-          (unsigned long long)(tf * 4), (unsigned long long)(ff * 4), (unsigned long long)(ff * 4));
+          "Cached:         %8llu kB\nSwapCached:            0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
+          (unsigned long long)(tf * 4), (unsigned long long)(ff * 4), (unsigned long long)(ff * 4 + pc_only * 4 + vfs_kb),
+          (unsigned long long)(pc_pages * 4 + vfs_kb));
     } else if (!strcmp(rel, "uptime")) {
         uint64_t t = g_kstate.uptime_ticks;
         P("%llu.%02llu %llu.%02llu\n", (unsigned long long)(t / 100), (unsigned long long)(t % 100), (unsigned long long)(t / 100), (unsigned long long)(t % 100));
@@ -1326,11 +1581,18 @@ static int proc_gen(lx_proc_t *L, const char *rel, char *b, size_t cap)
         P("%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\n", u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
           u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
     } else {
-        /* <pid>/...: only the caller's own program */
+        /* <pid>/...: any running Linux program (ps, pgrep, pkill and top read these) */
         char *e;
         unsigned long pid = 0;
-        for (e = (char *)rel; *e >= '0' && *e <= '9'; e++) pid = pid * 10 + (unsigned long)(*e - '0');
-        if (e == rel || *e != '/' || pid != L->pid) return -1;
+        for (e = (char *)rel; *e >= '0' && *e <= '9' && pid < 0x100000000UL; e++) pid = pid * 10 + (unsigned long)(*e - '0');
+        if (e == rel || *e != '/') return -1;
+        if (pid != L->pid) {
+            lx_proc_t *T = proc_lx((uint32_t)pid);
+            if (!T) return -1;
+            L = T;
+            leaf = strrchr(L->exe, '/');
+            leaf = leaf ? leaf + 1 : L->exe;
+        }
         const char *what = e + 1;
         if (!strcmp(what, "maps")) {
             static vm_region_info_t rg[1024];
@@ -1341,9 +1603,9 @@ static int proc_gen(lx_proc_t *L, const char *rel, char *b, size_t cap)
                   (unsigned long long)(rg[i].start + rg[i].len), rg[i].flags & VM_WRITE ? 'w' : '-', rg[i].flags & VM_EXEC ? 'x' : '-', nm);
             }
         } else if (!strcmp(what, "status")) {
-            P("Name:\t%s\nUmask:\t0022\nState:\tR (running)\nTgid:\t%u\nNgid:\t0\nPid:\t%u\nPPid:\t%u\nTracerPid:\t0\n"
+            P("Name:\t%.15s\nUmask:\t%04o\nState:\tR (running)\nTgid:\t%u\nNgid:\t0\nPid:\t%u\nPPid:\t%u\nTracerPid:\t0\n"
               "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nFDSize:\t%d\nVmRSS:\t   10240 kB\nThreads:\t%d\n",
-              leaf, L->pid, L->pid, proc_parent(L->pid), L->uid, L->uid, L->uid, L->uid, L->gid, L->gid, L->gid, L->gid,
+              leaf, L->umask, L->pid, L->pid, proc_parent(L->pid), L->uid, L->uid, L->uid, L->uid, L->gid, L->gid, L->gid, L->gid,
               LX_FDS, L->nthreads + 1);
         } else if (!strcmp(what, "stat")) {
             P("%u (%.15s) R %u %u %u 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 %d 0 %llu 104857600 2560 18446744073709551615"
@@ -1360,6 +1622,10 @@ static int proc_gen(lx_proc_t *L, const char *rel, char *b, size_t cap)
             }
         } else if (!strcmp(what, "environ") || !strcmp(what, "oom_score_adj") || !strcmp(what, "setgroups")) { if (what[0] == 'o') P("0\n"); }
         else if (!strcmp(what, "mounts")) P("rootfs / rootfs rw 0 0\nproc /proc proc rw 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n");
+        else if (!strcmp(what, "mountinfo"))   /* libmount (mountpoint, findmnt, df): the devices match what stat reports */
+            P("1 0 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+              "2 1 0:22 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n"
+              "3 1 0:25 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw\n");
         else return -1;
     }
 #undef P
@@ -1367,39 +1633,62 @@ static int proc_gen(lx_proc_t *L, const char *rel, char *b, size_t cap)
 }
 
 /* What a /proc name is, without making it: 1 a file, 2 a folder, 0 nothing. */
+static const char *const g_proc_files[] = { "cpuinfo", "meminfo", "uptime", "loadavg", "version", "mounts", "filesystems",
+    "sys/kernel/osrelease", "sys/kernel/ostype", "sys/kernel/hostname", "sys/kernel/pid_max", "sys/kernel/threads-max",
+    "sys/kernel/yama/ptrace_scope", "sys/vm/overcommit_memory", "sys/fs/file-max", "sys/kernel/random/uuid",
+    "sys/kernel/random/boot_id" };
+static const char *const g_proc_dirs[] = { "", "sys", "sys/kernel", "sys/vm", "sys/fs", "sys/kernel/random", "sys/kernel/yama" };
+static const char *const g_proc_per[] = { "maps", "status", "stat", "comm", "cmdline", "environ", "oom_score_adj", "setgroups",
+                                          "mounts", "mountinfo" };
+
 static int proc_kind(const char *rel)
 {
-    static const char *const files[] = { "cpuinfo", "meminfo", "uptime", "loadavg", "version", "mounts", "filesystems",
-        "sys/kernel/osrelease", "sys/kernel/ostype", "sys/kernel/hostname", "sys/kernel/pid_max", "sys/kernel/threads-max",
-        "sys/kernel/yama/ptrace_scope", "sys/vm/overcommit_memory", "sys/fs/file-max", "sys/kernel/random/uuid",
-        "sys/kernel/random/boot_id" };
-    static const char *const dirs[] = { "", "sys", "sys/kernel", "sys/vm", "sys/fs", "sys/kernel/random", "sys/kernel/yama" };
-    static const char *const per[] = { "maps", "status", "stat", "comm", "cmdline", "environ", "oom_score_adj", "setgroups", "mounts" };
-    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) if (!strcmp(rel, files[i])) return 1;
-    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) if (!strcmp(rel, dirs[i])) return 2;
+    const char *const *files = g_proc_files, *const *dirs = g_proc_dirs, *const *per = g_proc_per;
+    for (size_t i = 0; i < sizeof(g_proc_files) / sizeof(g_proc_files[0]); i++) if (!strcmp(rel, files[i])) return 1;
+    for (size_t i = 0; i < sizeof(g_proc_dirs) / sizeof(g_proc_dirs[0]); i++) if (!strcmp(rel, dirs[i])) return 2;
     const char *e = rel;
-    while (*e >= '0' && *e <= '9') e++;
+    unsigned long pid = 0;
+    while (*e >= '0' && *e <= '9' && pid < 0x100000000UL) pid = pid * 10 + (unsigned long)(*e++ - '0');
     if (e == rel) return 0;
+    if (!proc_lx((uint32_t)pid)) return 0;              /* no such program (kill -0 and ps agree) */
     if (!*e) return 2;                                  /* <pid> */
     if (*e != '/') return 0;
     if (!strcmp(e + 1, "fd")) return 2;
-    for (size_t i = 0; i < sizeof(per) / sizeof(per[0]); i++) if (!strcmp(e + 1, per[i])) return 1;
+    for (size_t i = 0; i < sizeof(g_proc_per) / sizeof(g_proc_per[0]); i++) if (!strcmp(e + 1, per[i])) return 1;
     return 0;
 }
 
 /* "self/x", "thread-self/x" -> "<pid>/x" */
 static void proc_rel(lx_proc_t *L, const char *in, char *out, size_t n)
 {
-    if (!strncmp(in, "self/", 5)) snprintf(out, n, "%u/%s", L->pid, in + 5);
+    if (!strcmp(in, "self") || !strcmp(in, "thread-self")) snprintf(out, n, "%u", L->pid);
+    else if (!strncmp(in, "self/", 5)) snprintf(out, n, "%u/%s", L->pid, in + 5);
     else if (!strncmp(in, "thread-self/", 12)) snprintf(out, n, "%u/%s", L->pid, in + 12);
     else snprintf(out, n, "%s", in);
 }
 
-static int64_t lx_open(lx_proc_t *L, int dirfd, uint64_t upath, int flags)
+static void perm_created(const lx_proc_t *L, const char *jp, uint32_t mode, int dir);   /* below, with stat */
+
+static int64_t lx_open(lx_proc_t *L, int dirfd, uint64_t upath, int flags, uint32_t mode)
 {
     char lp[256], jp[256];
     if (ustr(lp, sizeof(lp), upath)) return -EFAULT;
     if (!lp[0]) return -ENOENT;
+    if ((flags & 0x220000) == 0x220000 && lx_is_link(L, dirfd, lp, jp)) {   /* O_PATH|O_NOFOLLOW on a link */
+        /* A descriptor for the link itself: fstat says "link", fchownat
+         * (AT_EMPTY_PATH) works, read and write do not. systemd-tmpfiles
+         * checks every link it makes this way. */
+        int lfd = fd_alloc(L, 0);
+        if (lfd < 0) return lfd;
+        lx_fd_t *lf = &L->fd[lfd];
+        memset(lf, 0, sizeof(*lf));
+        lf->type = FD_LINK;
+        lf->flags = flags;
+        lf->cloexec = (flags & 0x80000) != 0;
+        lf->pipe = lf->pipe2 = lf->sock = lf->vfd = -1;
+        snprintf(lf->path, sizeof(lf->path), "%s", jp);
+        return lfd;
+    }
     int special = lx_path(L, dirfd, lp, jp);
     if (vfs_is_private(jp)) return -EACCES;
     int fd = fd_alloc(L, 0);
@@ -1416,8 +1705,15 @@ static int64_t lx_open(lx_proc_t *L, int dirfd, uint64_t upath, int flags)
         proc_rel(L, jp + strlen(LX_ROOT "/proc/"), rel, sizeof(rel));
         char *text = (char *)kmalloc_large(131072);         /* per call: other programs open /proc too */
         if (!text) { memset(f, 0, sizeof(*f)); return -ENOMEM; }
+        int kind = proc_kind(rel);
+        if (kind == 2) {                                    /* a folder: /proc/<pid>, /proc/<pid>/fd, /proc/sys ... */
+            kfree_large(text, 131072);
+            if (acc != 0) { memset(f, 0, sizeof(*f)); return -EISDIR; }
+            f->type = FD_DIR;
+            return fd;
+        }
         int len = proc_gen(L, rel, text, 131072);
-        if (len < 0) { kfree_large(text, 131072); memset(f, 0, sizeof(*f)); return proc_kind(rel) == 2 ? -EISDIR : -ENOENT; }
+        if (len < 0) { kfree_large(text, 131072); memset(f, 0, sizeof(*f)); return -ENOENT; }
         int s = shm_new(NULL);
         int ok = s >= 0 && (!len || shm_io(s, 0, text, (size_t)len, 1) == len);
         kfree_large(text, 131072);
@@ -1456,6 +1752,8 @@ static int64_t lx_open(lx_proc_t *L, int dirfd, uint64_t upath, int flags)
     uint32_t vf = (acc == 0 ? 0x01 : acc == 1 ? 0x02 : 0x03) | (creat ? 0x04 : 0) | (append ? 0x08 : 0) | (trunc && acc ? 0x10 : 0);
     int v = vfs_open(jp, vf | 0x01);
     if (v < 0) { memset(f, 0, sizeof(*f)); return creat ? -EACCES : -ENOENT; }
+    if (trunc && acc) pc_forget(jp);                        /* emptied: its cached pages are gone */
+    if (!exists && creat) perm_created(L, jp, (mode & 07777) & ~L->umask, 0);
     ino_event(jp, !exists && creat ? IN_CREATE : IN_OPEN);
     f->type = FD_FILE;
     f->vfd = v;
@@ -1642,15 +1940,18 @@ static int64_t fd_read(lx_proc_t *L, int fd, void *buf, size_t n, int64_t at)
         }
     }
     case FD_INOTIFY: {                                      /* whole events only, as Linux does */
-        lx_ino_t *o = g_ino[f->obj - 1];
+        lx_ino_t *o = ino_for_fd(f);
         if (!o) return -EBADF;
         for (;;) {
             uint64_t fl = lx_cli();
             if (o->qlen) {
+                if (o->qlen > LX_INO_QUEUE) { o->qlen = 0; lx_sti(fl); return -EIO; }
                 uint32_t take = 0;
                 while (take < o->qlen) {                    /* as many complete events as fit */
+                    if (take + 16 > o->qlen) { o->qlen = 0; lx_sti(fl); return -EIO; }
                     uint32_t nl;
                     memcpy(&nl, o->q + take + 12, 4);
+                    if (nl > LX_INO_QUEUE || take + 16 + nl > o->qlen) { o->qlen = 0; lx_sti(fl); return -EIO; }
                     if (take + 16 + nl > n) break;
                     take += 16 + nl;
                 }
@@ -1703,6 +2004,7 @@ static int64_t fd_write(lx_proc_t *L, int fd, const void *buf, size_t n, int64_t
     }
     case FD_FILE: {
         int r = at >= 0 ? vfs_pwrite(f->vfd, buf, n, (uint64_t)at) : vfs_write(f->vfd, buf, n);
+        if (r > 0) pc_forget(f->path);                      /* mappings made from now on see the new bytes */
         if (r >= 0) ino_event(f->path, IN_MODIFY);
         return r < 0 ? -EBADF : r;
     }
@@ -1781,7 +2083,504 @@ static int hardlink_count(const char *jp)
     return n;
 }
 
-static int64_t stat_path(const char *jp, int special, lx_stat_t *st)
+/* ---- owners and permissions ------------------------------------------------------------
+ * KryzenFS keeps no owner or mode bits. A file reads as root's, 0644 (0755 for programs
+ * and scripts; folders 0755), except:
+ *   - in the owner's places (/home/owner, /run/user/1000, /opt/tor-browser, and the JARVIS
+ *     folders outside the Linux root) it is the owner's and private: 0600 (0700), folders 0700;
+ *   - inside the shared temporary folders (/tmp, /var/tmp, /dev/shm) it belongs to whoever
+ *     asks: one person uses this PC;
+ *   - chmod and chown record the file in a table, as does making a file or folder with a
+ *     private mode (0600, 0700, set-id bits) in root's places, or a folder in a temporary one.
+ *     The table is saved to /var/lib/dpkg/kryzen-perms (temporary files are not saved).
+ * tor refuses a DataDirectory that is not its own and 0700, ssh a key others can read,
+ * tmux a socket folder others can open, git a repository someone else owns. */
+#define LX_PERMS     4096
+#define LX_PERM_FILE LX_ROOT "/var/lib/dpkg/kryzen-perms"
+
+static int64_t stat_raw(const char *jp, int special, lx_stat_t *st);
+typedef struct { char path[200]; uint16_t mode, has; uint32_t uid, gid; int next; } lx_perm_t;   /* has: 1 mode, 2 owner, 4 a socket */
+static lx_perm_t g_perm[LX_PERMS];
+static int g_perm_bucket[8192], g_nperms, g_perms_loaded, g_perms_dirty;
+static int64_t g_perms_saved_cs;
+
+static int perm_under(const char *jp, const char *dir)     /* jp is dir, or inside it */
+{
+    size_t n = strlen(dir);
+    return !strncmp(jp, dir, n) && (!jp[n] || jp[n] == '/');
+}
+
+/* the folders everyone may write to, with the sticky bit: 1777 */
+static int perm_sticky(const char *jp)
+{
+    return !strcmp(jp, LX_ROOT "/tmp") || !strcmp(jp, LX_ROOT "/var/tmp") || !strcmp(jp, LX_ROOT "/dev/shm") ||
+           !strcmp(jp, LX_ROOT "/tmp/.X11-unix") || !strcmp(jp, LX_ROOT "/tmp/.ICE-unix");
+}
+
+/* Whose a file is when nothing was recorded: 1 the owner's, 2 whoever asks, 0 root's. */
+static int perm_area(const char *jp)
+{
+    size_t rl = strlen(LX_ROOT);
+    if (strncmp(jp, LX_ROOT, rl) || (jp[rl] && jp[rl] != '/')) return 1;             /* JARVIS folders */
+    if (perm_under(jp, LX_ROOT "/home/owner") || perm_under(jp, LX_ROOT "/run/user/1000") ||
+        perm_under(jp, LX_ROOT "/opt/tor-browser")) return 1;
+    if (perm_sticky(jp)) return 0;
+    if (perm_under(jp, LX_ROOT "/tmp") || perm_under(jp, LX_ROOT "/var/tmp") || perm_under(jp, LX_ROOT "/dev/shm")) return 2;
+    return 0;
+}
+
+static void perm_default_owner(const lx_proc_t *L, const char *jp, uint32_t *uid, uint32_t *gid)
+{
+    int a = perm_area(jp);
+    *uid = a == 1 ? LINUX_OWNER_UID : a == 2 && L ? L->uid : 0;
+    *gid = a == 1 ? LINUX_OWNER_UID : a == 2 && L ? L->gid : 0;
+}
+
+static void perms_index(void)
+{
+    memset(g_perm_bucket, 0, sizeof(g_perm_bucket));
+    for (int i = 0; i < g_nperms; i++) {
+        uint32_t b = link_hash(g_perm[i].path);
+        g_perm[i].next = g_perm_bucket[b];
+        g_perm_bucket[b] = i + 1;
+    }
+}
+
+static uint32_t perm_num(const char **p, int base)
+{
+    uint32_t v = 0;
+    while (**p >= '0' && **p < '0' + base) v = v * (uint32_t)base + (uint32_t)(*(*p)++ - '0');
+    if (**p == ' ') (*p)++;
+    return v;
+}
+
+/* the saved table: "mode uid gid has path" per line, mode in octal */
+static void perms_load(void)
+{
+    if (g_perms_loaded) return;
+    g_perms_loaded = 1;
+    g_nperms = 0;
+    long size = vfs_size(LX_PERM_FILE);
+    if (size > 0 && size < 2 * 1024 * 1024) {
+        char *buf = (char *)(size + 1 >= (long)LARGE_ALLOC_THRESHOLD ? kmalloc_large((size_t)size + 1) : kmalloc((size_t)size + 1));
+        if (buf) {
+            long got = vfs_read_file(LX_PERM_FILE, buf, (size_t)size + 1);
+            buf[got > 0 && got <= size ? got : 0] = 0;
+            for (char *p = buf; *p && g_nperms < LX_PERMS;) {
+                char *eol = strchr(p, '\n');
+                if (!eol) eol = p + strlen(p);
+                const char *q = p;
+                lx_perm_t e;
+                memset(&e, 0, sizeof(e));
+                e.mode = (uint16_t)(perm_num(&q, 8) & 07777);
+                e.uid = perm_num(&q, 10);
+                e.gid = perm_num(&q, 10);
+                e.has = (uint16_t)(perm_num(&q, 10) & 7);
+                size_t pl = (size_t)(eol - q);
+                if (e.has && q < eol && *q == '/' && pl < sizeof(e.path)) {
+                    memcpy(e.path, q, pl);
+                    g_perm[g_nperms++] = e;
+                }
+                p = *eol ? eol + 1 : eol;
+            }
+            if (size + 1 >= (long)LARGE_ALLOC_THRESHOLD) kfree_large(buf, (size_t)size + 1); else kfree(buf);
+        }
+    }
+    perms_index();
+}
+
+static void perms_write(void)
+{
+    size_t cap = (size_t)g_nperms * 240 + 1;
+    char *buf = (char *)(cap >= LARGE_ALLOC_THRESHOLD ? kmalloc_large(cap) : kmalloc(cap));
+    if (!buf) return;
+    size_t o = 0;
+    for (int i = 0; i < g_nperms; i++) {
+        if (perm_area(g_perm[i].path) == 2) continue;        /* temporary: not kept across a restart */
+        o += (size_t)snprintf(buf + o, cap - o, "%o %u %u %u %s\n", g_perm[i].mode, g_perm[i].uid, g_perm[i].gid,
+                              g_perm[i].has, g_perm[i].path);
+    }
+    vfs_write_file(LX_PERM_FILE, buf, o);
+    if (cap >= LARGE_ALLOC_THRESHOLD) kfree_large(buf, cap); else kfree(buf);
+}
+
+/* Saves the table if it changed: at once when forced (a program ends), else at most every
+ * 3 seconds, so a program making many private files does not rewrite it each time. */
+static void perms_flush(int force)
+{
+    if (!g_perms_dirty) return;
+    int64_t now = lx_now_cs();
+    if (!force && now - g_perms_saved_cs < 300) return;
+    perms_write();
+    g_perms_dirty = 0;
+    g_perms_saved_cs = now;
+}
+
+static void perms_save(void)
+{
+    g_perms_dirty = 1;
+    perms_flush(0);
+}
+
+static int perm_find(const char *jp)
+{
+    perms_load();
+    if (!g_nperms) return -1;
+    for (int i = g_perm_bucket[link_hash(jp)]; i; i = g_perm[i - 1].next)
+        if (!strcmp(g_perm[i - 1].path, jp)) return i - 1;
+    return -1;
+}
+
+static void perm_drop_at(int i)
+{
+    int saved = perm_area(g_perm[i].path) != 2;
+    g_perm[i] = g_perm[--g_nperms];
+    perms_index();
+    if (saved) perms_save();
+}
+
+/* A file is gone (unlink, rmdir, or a new one made in its place): its record goes too. */
+static void perm_forget(const char *jp)
+{
+    int i = perm_find(jp);
+    if (i >= 0) perm_drop_at(i);
+}
+
+/* Records a mode (mode >= 0) and/or owner (uid or gid >= 0) for jp. A value equal to
+ * what the file reads as anyway is not kept, so the table holds only exceptions. */
+static void perm_set(const lx_proc_t *L, const char *jp, int mode, int64_t uid, int64_t gid)
+{
+    int i = perm_find(jp);
+    lx_perm_t e;
+    if (i >= 0) e = g_perm[i]; else { memset(&e, 0, sizeof(e)); snprintf(e.path, sizeof(e.path), "%s", jp); }
+    if (strlen(jp) >= sizeof(e.path)) return;
+    if (mode >= 0) {
+        lx_stat_t base;
+        stat_raw(jp, 0, &base);
+        if ((uint32_t)mode == (base.mode & 07777)) e.has &= (uint16_t)~1u;
+        else { e.mode = (uint16_t)mode; e.has |= 1; }
+    }
+    if (uid >= 0 || gid >= 0) {
+        uint32_t du, dg;
+        perm_default_owner(L, jp, &du, &dg);
+        uint32_t cu = (e.has & 2) ? e.uid : du, cg = (e.has & 2) ? e.gid : dg;
+        if (uid >= 0) cu = (uint32_t)uid;
+        if (gid >= 0) cg = (uint32_t)gid;
+        if (perm_area(jp) != 2 && cu == du && cg == dg) e.has &= (uint16_t)~2u;
+        else { e.uid = cu; e.gid = cg; e.has |= 2; }
+    }
+    if (!e.has) { if (i >= 0) perm_drop_at(i); return; }
+    if (i < 0) {
+        if (g_nperms >= LX_PERMS) return;                     /* full: it reads as the default */
+        i = g_nperms++;
+        g_perm[i] = e;
+        uint32_t b = link_hash(e.path);
+        g_perm[i].next = g_perm_bucket[b];
+        g_perm_bucket[b] = i + 1;
+    } else {
+        int next = g_perm[i].next;
+        g_perm[i] = e;
+        g_perm[i].next = next;
+    }
+    if (perm_area(jp) != 2) perms_save();
+}
+
+/* A file or folder was just made by L with the mode it asked for (umask applied).
+ * The owner's places are private anyway; in temporary folders only folders are kept
+ * (mkstemp files come and go by the thousand). */
+static void perm_created(const lx_proc_t *L, const char *jp, uint32_t mode, int dir)
+{
+    perm_forget(jp);
+    mode &= 07777;
+    int area = perm_area(jp);
+    if (area == 1 || (area == 2 && !dir)) return;
+    int narrow = dir ? (mode & 055) != 055 : (mode & 044) != 044;
+    if (narrow || (mode & 07000)) perm_set(L, jp, (int)mode, -1, -1);
+}
+
+/* rename: the record follows the file, and a folder's records follow its contents */
+static void perm_moved(const char *from, const char *to)
+{
+    perms_load();
+    if (!g_nperms) return;
+    size_t fl = strlen(from), tl = strlen(to);
+    int changed = 0;
+    for (int i = 0; i < g_nperms; i++) {
+        char *p = g_perm[i].path;
+        if (strncmp(p, from, fl) || (p[fl] && p[fl] != '/')) continue;
+        if (tl + strlen(p + fl) >= sizeof(g_perm[i].path)) { g_perm[i] = g_perm[--g_nperms]; i--; changed = 1; continue; }
+        char np[200];
+        snprintf(np, sizeof(np), "%s%s", to, p + fl);
+        memcpy(p, np, sizeof(np));
+        changed = 1;
+    }
+    if (changed) { perms_index(); perms_save(); }
+}
+
+/* A socket file (bind on a path): stat reports it as one, as Linux does, so
+ * a program that finds the file of a server that is gone (it crashed, or
+ * the computer was turned off) knows it may remove it and bind again
+ * (LibreOffice's single-instance pipe, X servers, D-Bus). */
+static void perm_mark_socket(const lx_proc_t *L, const char *jp)
+{
+    int i = perm_find(jp);
+    lx_perm_t e;
+    if (i >= 0) e = g_perm[i];
+    else {
+        if (strlen(jp) >= sizeof(e.path) || g_nperms >= LX_PERMS) return;
+        memset(&e, 0, sizeof(e));
+        snprintf(e.path, sizeof(e.path), "%s", jp);
+    }
+    uint32_t du, dg;
+    perm_default_owner(L, jp, &du, &dg);
+    if (!(e.has & 2)) { e.uid = L ? L->uid : du; e.gid = L ? L->gid : dg; e.has |= 2; }
+    if (!(e.has & 1)) { e.mode = (uint16_t)(0777 & ~(L ? L->umask : 022)); e.has |= 1; }
+    e.has |= 4;
+    if (i >= 0) g_perm[i] = e; else g_perm[g_nperms++] = e;
+    perms_index();
+    if (perm_area(jp) != 2) perms_save();
+}
+
+/* ---- kernel servers: local sockets the kernel itself answers -----------------
+ * Kryzen's display server (desktop/wayland.c) lives in the kernel, and Linux
+ * programs reach it as they reach any Wayland compositor: connect() to
+ * $XDG_RUNTIME_DIR/wayland-0. The listener has no Linux process behind it;
+ * the kernel accepts the connections and reads and writes their two pipes,
+ * with the descriptors that travel with the bytes (SCM_RIGHTS: the shared
+ * memory windows are drawn in one way, the keyboard map the other). */
+#define LX_KCONN 96
+#define LX_KFD   512
+static struct { int used, rd, wr; } g_kconn[LX_KCONN];
+static struct { int used; lx_fd_t fd; } g_kfd[LX_KFD];
+
+int linux_kserver_listen(const char *path)
+{
+    char jp[256];
+    snprintf(jp, sizeof(jp), "%s%s", LX_ROOT, path);
+    if (vfs_exists(jp)) vfs_delete(jp);                     /* left from the last session */
+    perm_forget(jp);
+    if (vfs_write_file(jp, "", 0) != 0) return -1;
+    perm_mark_socket(NULL, jp);
+    perm_set(NULL, jp, 0777, -1, -1);                       /* srwxrwxrwx: the folder above guards it */
+    uint64_t f = lx_cli();
+    int r = -1;
+    for (int i = 0; i < LX_LISTENERS && r < 0; i++) {
+        if (g_lsn[i].used) continue;
+        memset(&g_lsn[i], 0, sizeof(g_lsn[i]));
+        g_lsn[i].used = 1;
+        g_lsn[i].refs = 1;                                  /* the kernel's: never let go */
+        snprintf(g_lsn[i].upath, sizeof(g_lsn[i].upath), "%s", path);
+        r = i;
+    }
+    lx_sti(f);
+    return r;
+}
+
+/* A waiting connection, or -1 (none). */
+int linux_kserver_accept(int ls)
+{
+    if (ls < 0 || ls >= LX_LISTENERS) return -1;
+    uint64_t f = lx_cli();
+    int c = -1;
+    if (g_lsn[ls].used && g_lsn[ls].count) {
+        for (int i = 0; i < LX_KCONN && c < 0; i++) if (!g_kconn[i].used) c = i;
+        if (c >= 0) {
+            int h = g_lsn[ls].head;
+            g_kconn[c].used = 1;
+            g_kconn[c].rd = g_lsn[ls].q_rd[h];              /* the client writes this one */
+            g_kconn[c].wr = g_lsn[ls].q_wr[h];              /* and reads this one */
+            g_lsn[ls].head = (h + 1) % LX_BACKLOG;
+            g_lsn[ls].count--;
+        }
+    }
+    lx_sti(f);
+    return c;
+}
+
+static int kfd_put(const lx_fd_t *fd)
+{
+    for (int i = 0; i < LX_KFD; i++)
+        if (!g_kfd[i].used) { g_kfd[i].used = 1; g_kfd[i].fd = *fd; return i; }
+    return -1;
+}
+
+/* Bytes the client sent (non-blocking): >0 read, 0 the client is gone,
+ * -EAGAIN nothing yet. Descriptors that came with them go to kfds[]
+ * (handles for linux_kfd_*), in the order they were sent. */
+int64_t linux_kconn_read(int c, void *buf, size_t n, int *kfds, int max, int *nk)
+{
+    *nk = 0;
+    if (c < 0 || c >= LX_KCONN || !g_kconn[c].used) return 0;
+    uint64_t f = lx_cli();
+    lx_pipe_t *p = &g_pipe[g_kconn[c].rd];
+    int64_t r = p->count ? pipe_read(p, buf, n, 1) : p->writers <= 0 ? 0 : -EAGAIN;
+    if (r > 0) {
+        for (;;) {                                          /* oldest first: the order they were sent */
+            int best = -1;
+            for (int q = 0; q < LX_INFLIGHT; q++)
+                if (g_infl[q].used && g_infl[q].pipe == g_kconn[c].rd && g_infl[q].pos < p->rtotal &&
+                    (best < 0 || g_infl[q].pos < g_infl[best].pos)) best = q;
+            if (best < 0) break;
+            lx_fd_t pf = g_infl[best].fd;
+            g_infl[best].used = 0;
+            int k = *nk < max ? kfd_put(&pf) : -1;
+            if (k < 0) { lx_sti(f); fd_drop(&pf); f = lx_cli(); continue; }
+            kfds[(*nk)++] = k;
+        }
+    }
+    lx_sti(f);
+    return r;
+}
+
+/* Sends a message whole, with descriptors (handles) attached to its first
+ * byte. -EAGAIN when the client has not read enough to make room. */
+int64_t linux_kconn_write(int c, const void *buf, size_t n, const int *kfds, int nk)
+{
+    if (c < 0 || c >= LX_KCONN || !g_kconn[c].used) return -32;
+    uint64_t f = lx_cli();
+    lx_pipe_t *p = &g_pipe[g_kconn[c].wr];
+    if (p->readers <= 0) { lx_sti(f); return -32; }         /* EPIPE: the client is gone */
+    if (LX_PIPE_CAP - p->count < n) { lx_sti(f); return -EAGAIN; }
+    for (int i = 0; i < nk; i++) {
+        int k = kfds[i], slot = -1;
+        if (k < 0 || k >= LX_KFD || !g_kfd[k].used) continue;
+        for (int q = 0; q < LX_INFLIGHT && slot < 0; q++) if (!g_infl[q].used) slot = q;
+        if (slot < 0) break;
+        g_infl[slot].used = 1;
+        g_infl[slot].pipe = g_kconn[c].wr;
+        g_infl[slot].pos = p->wtotal;
+        g_infl[slot].fd = g_kfd[k].fd;                      /* its own reference while in flight */
+        pipe_ref(&g_kfd[k].fd);
+        vfd_ref(&g_kfd[k].fd);
+        g_infl[slot].fd.cloexec = 0;
+    }
+    int64_t r = pipe_write(p, buf, n, 1);
+    lx_sti(f);
+    return r;
+}
+
+/* Bytes the client can still take: what linux_kconn_write accepts whole. */
+size_t linux_kconn_room(int c)
+{
+    if (c < 0 || c >= LX_KCONN || !g_kconn[c].used) return 0;
+    return LX_PIPE_CAP - g_pipe[g_kconn[c].wr].count;
+}
+
+void linux_kconn_close(int c)
+{
+    if (c < 0 || c >= LX_KCONN || !g_kconn[c].used) return;
+    uint64_t f = lx_cli();
+    int rd = g_kconn[c].rd, wr = g_kconn[c].wr;
+    g_kconn[c].used = 0;
+    pipe_unref_one(rd, 0);                                  /* our read end, our write end */
+    pipe_unref_one(wr, 1);
+    lx_sti(f);
+}
+
+/* Shared memory a client passed: its size, and the physical page holding
+ * byte `off` (0 past the end, or when it is not shared memory). The pages
+ * are looked up on every use: the client may grow the object. */
+int64_t linux_kfd_size(int k)
+{
+    if (k < 0 || k >= LX_KFD || !g_kfd[k].used || g_kfd[k].fd.type != FD_SHM || g_kfd[k].fd.shm <= 0) return -1;
+    return (int64_t)g_shm[g_kfd[k].fd.shm - 1].size;
+}
+
+uint64_t linux_kfd_page(int k, uint64_t off)
+{
+    if (k < 0 || k >= LX_KFD || !g_kfd[k].used || g_kfd[k].fd.type != FD_SHM || g_kfd[k].fd.shm <= 0) return 0;
+    lx_shm_t *o = &g_shm[g_kfd[k].fd.shm - 1];
+    uint64_t pg = off / 4096;
+    return off < o->size && pg < o->npages ? o->frames[pg] : 0;
+}
+
+/* Copy from a Wayland client's shared pixel buffer.  Low frames are already
+ * identity-mapped; high frames are mapped one page at a time through a
+ * compositor-only scratch address so fragmented RAM works as well. */
+int linux_kfd_copy(int k, uint64_t off, void *dst, size_t n)
+{
+    int64_t fdsize = linux_kfd_size(k);
+    if (!dst || fdsize < 0 || off > (uint64_t)fdsize || n > (uint64_t)fdsize - off) return -1;
+    static int map_lock = -1;
+    if (map_lock < 0) map_lock = kmutex_create("wayland-shm-copy");
+    if (map_lock < 0 || kmutex_lock(map_lock) != 0) return -1;
+    const uint64_t scratch = 0xFFFFFF9F00000000ULL;
+    size_t done = 0;
+    int rc = 0;
+    while (done < n) {
+        uint64_t at = off + done;
+        uint64_t phys = linux_kfd_page(k, at);
+        if (!phys) { rc = -1; break; }
+        size_t in_page = (size_t)(at & 4095);
+        size_t take = 4096 - in_page;
+        if (take > n - done) take = n - done;
+        const void *src;
+        if (phys < 0x100000000ULL) src = (const void *)(phys + in_page);
+        else {
+            uint64_t frame = phys & ~4095ULL;
+            if (vmm_kernel_map_page(scratch, frame) != 0) { rc = -1; break; }
+            src = (const void *)(scratch + in_page);
+            memcpy((uint8_t *)dst + done, src, take);
+            if (vmm_kernel_unmap_page(scratch) != frame) { rc = -1; break; }
+            done += take;
+            continue;
+        }
+        memcpy((uint8_t *)dst + done, src, take);
+        done += take;
+    }
+    kmutex_unlock(map_lock);
+    return rc;
+}
+
+/* A memory object holding `data` (read-only for the client): the keyboard map. */
+int linux_kfd_new_shm(const void *data, size_t len)
+{
+    int s = shm_new(NULL);
+    if (s < 0) return -1;
+    if (shm_resize(s, len) != 0) { shm_unref(s); return -1; }
+    for (size_t o = 0; o < len; o += 4096) {
+        size_t l = len - o < 4096 ? len - o : 4096;
+        memcpy((void *)g_shm[s].frames[o / 4096], (const uint8_t *)data + o, l);
+    }
+    lx_fd_t fd;
+    memset(&fd, 0, sizeof(fd));
+    fd.type = FD_SHM;
+    fd.shm = s + 1;
+    fd.vfd = -1; fd.pipe = -1; fd.pipe2 = -1; fd.sock = -1;
+    snprintf(fd.path, sizeof(fd.path), "memfd:kryzen-keymap");
+    uint64_t f = lx_cli();
+    int k = kfd_put(&fd);
+    lx_sti(f);
+    if (k < 0) shm_unref(s);
+    return k;
+}
+
+void linux_kfd_close(int k)
+{
+    if (k < 0 || k >= LX_KFD || !g_kfd[k].used) return;
+    uint64_t f = lx_cli();
+    lx_fd_t fd = g_kfd[k].fd;
+    g_kfd[k].used = 0;
+    lx_sti(f);
+    fd_drop(&fd);
+}
+
+/* stat: the owner and mode a file reads as */
+static void perm_apply(const lx_proc_t *L, const char *jp, lx_stat_t *st)
+{
+    uint32_t uid, gid;
+    perm_default_owner(L, jp, &uid, &gid);
+    int i = perm_find(jp);
+    if (i >= 0) {
+        if (g_perm[i].has & 1) st->mode = (st->mode & ~07777u) | g_perm[i].mode;
+        if (g_perm[i].has & 2) { uid = g_perm[i].uid; gid = g_perm[i].gid; }
+        if (g_perm[i].has & 4) { st->mode = 0140000 | (st->mode & 07777u); st->size = 0; st->blocks = 0; }   /* S_IFSOCK */
+    }
+    st->uid = uid;
+    st->gid = gid;
+}
+
+static int64_t stat_raw(const char *jp, int special, lx_stat_t *st)
 {
     memset(st, 0, sizeof(*st));
     st->dev = 0x801;
@@ -1792,12 +2591,15 @@ static int64_t stat_path(const char *jp, int special, lx_stat_t *st)
     if (!strncmp(jp, LX_ROOT "/proc", strlen(LX_ROOT "/proc")) && (jp[strlen(LX_ROOT "/proc")] == '/' || !jp[strlen(LX_ROOT "/proc")])) {
         const char *rel = jp[strlen(LX_ROOT "/proc")] ? jp + strlen(LX_ROOT "/proc/") : "";
         char r2[200];
-        if (!strcmp(rel, "self") || !strcmp(rel, "thread-self")) snprintf(r2, sizeof(r2), "1");
-        else if (!strncmp(rel, "self/", 5)) snprintf(r2, sizeof(r2), "1/%s", rel + 5);
-        else if (!strncmp(rel, "thread-self/", 12)) snprintf(r2, sizeof(r2), "1/%s", rel + 12);
+        lx_proc_t *me = lx_cur();
+        unsigned mypid = me ? me->pid : 1;
+        if (!strcmp(rel, "self") || !strcmp(rel, "thread-self")) snprintf(r2, sizeof(r2), "%u", mypid);
+        else if (!strncmp(rel, "self/", 5)) snprintf(r2, sizeof(r2), "%u/%s", mypid, rel + 5);
+        else if (!strncmp(rel, "thread-self/", 12)) snprintf(r2, sizeof(r2), "%u/%s", mypid, rel + 12);
         else snprintf(r2, sizeof(r2), "%s", rel);
         int k = proc_kind(r2);
         if (!k) return -ENOENT;
+        st->dev = 0x16;                                     /* its own file system (0:22), so `mountpoint /proc` holds */
         st->mode = k == 2 ? 040555 : 0100444;               /* /proc files report size 0, as on Linux */
         st->nlink = k == 2 ? 2 : 1;
         return 0;
@@ -1807,17 +2609,37 @@ static int64_t stat_path(const char *jp, int special, lx_stat_t *st)
         st->rdev = special == FD_NULL ? 0x103 : special == FD_ZERO ? 0x105 : 0x109;
         return 0;
     }
-    if (!strcmp(jp, LX_ROOT) || vfs_is_dir(jp)) { st->mode = 040755; st->nlink = 2; st->size = 4096; return 0; }
+    if (!strncmp(jp, LX_ROOT "/dev/shm", strlen(LX_ROOT "/dev/shm")) &&
+        (!jp[strlen(LX_ROOT "/dev/shm")] || jp[strlen(LX_ROOT "/dev/shm")] == '/'))
+        st->dev = 0x19;                                     /* tmpfs 0:25, as /proc/self/mountinfo says */
+    if (!strcmp(jp, LX_ROOT) || vfs_is_dir(jp)) {
+        st->mode = perm_sticky(jp) ? 041777 : perm_area(jp) == 1 ? 040700 : 040755; st->nlink = 2; st->size = 4096;
+        st->atime = st->mtime = st->ctime = vfs_mtime(jp);
+        return 0;
+    }
     if (!vfs_exists(jp)) return -ENOENT;
+    st->atime = st->mtime = st->ctime = vfs_mtime(jp);   /* kept per file: fontconfig, .pyc and make compare them */
     long sz = vfs_size(jp);
     st->size = sz < 0 ? 0 : sz;
     st->blocks = (st->size + 511) / 512;
     int exe = 0;
     if (strstr(jp, "/bin/") || strstr(jp, "/sbin/") || strstr(jp, "/libexec/") || strstr(jp, ".so")) exe = 1;
-    else { char h[8]; exe = vfs_read_file(jp, h, sizeof(h)) >= 4 && h[0] == 0x7F && h[1] == 'E'; }
-    st->mode = exe ? 0100755 : 0100644;
+    else {   /* an ELF program, or a script (start-tor-browser, configure ...) */
+        char h[8];
+        int got = vfs_read_file(jp, h, sizeof(h));
+        exe = (got >= 4 && h[0] == 0x7F && h[1] == 'E') || (got >= 2 && h[0] == '#' && h[1] == '!');
+    }
+    st->mode = perm_area(jp) == 1 ? (exe ? 0100700 : 0100600) : exe ? 0100755 : 0100644;
     st->nlink = (uint64_t)hardlink_count(jp);
     return 0;
+}
+
+/* stat of a path, with its owner and mode (see perm_area) */
+static int64_t stat_path(const lx_proc_t *L, const char *jp, int special, lx_stat_t *st)
+{
+    int64_t r = stat_raw(jp, special, st);
+    if (!r && !special && st->dev != 0x16) perm_apply(L, jp, st);
+    return r;
 }
 
 static void stat_link(const char *lp, const char *target, lx_stat_t *st)
@@ -1829,7 +2651,7 @@ static void stat_link(const char *lp, const char *target, lx_stat_t *st)
     st->mode = 0120777;
     st->size = (int64_t)strlen(target);
     st->ino = path_ino(lp);
-    st->atime = st->mtime = st->ctime = (uint64_t)sys_utc_time();
+    st->atime = st->mtime = st->ctime = 1767225600;         /* links keep no time of their own: a fixed one */
 }
 
 static int64_t stat_fd(lx_proc_t *L, int fd, lx_stat_t *st)
@@ -1854,6 +2676,11 @@ static int64_t stat_fd(lx_proc_t *L, int fd, lx_stat_t *st)
         st->uid = L->uid; st->gid = L->gid;
         return 0;
     }
+    if (f->type == FD_LINK) {
+        const char *t = linux_link_get(f->path);
+        stat_link(f->path, t ? t : "", st);
+        return 0;
+    }
     if (f->type == FD_PIPE) {
         memset(st, 0, sizeof(*st));
         st->mode = 010644;                                  /* S_IFIFO */
@@ -1861,8 +2688,8 @@ static int64_t stat_fd(lx_proc_t *L, int fd, lx_stat_t *st)
         st->size = f->pipe >= 0 ? g_pipe[f->pipe].count : 0;
         return 0;
     }
-    if (f->type >= FD_NULL) return stat_path(f->path, f->type, st);
-    return stat_path(f->path, 0, st);
+    if (f->type >= FD_NULL) return stat_path(L, f->path, f->type, st);
+    return stat_path(L, f->path, 0, st);
 }
 
 /* ---- directories --------------------------------------------------------------------- */
@@ -1901,16 +2728,65 @@ static int64_t lx_getdents64(lx_proc_t *L, int fd, uint64_t ubuf, size_t count)
     return rc;
 }
 
+/* /proc's folders: its files, every running Linux program, a program's files and descriptors. */
+static void proc_dents(lx_proc_t *L, const char *rel, dents_t *d)
+{
+    char nm[24];
+    size_t rl = strlen(rel);
+    for (size_t i = 0; i < sizeof(g_proc_files) / sizeof(g_proc_files[0]) + sizeof(g_proc_dirs) / sizeof(g_proc_dirs[0]); i++) {
+        int is_dir = i >= sizeof(g_proc_files) / sizeof(g_proc_files[0]);
+        const char *p = is_dir ? g_proc_dirs[i - sizeof(g_proc_files) / sizeof(g_proc_files[0])] : g_proc_files[i];
+        if (!p[0]) continue;
+        if (rl ? (strncmp(p, rel, rl) || p[rl] != '/') : 0) continue;   /* not in this folder */
+        const char *name = rl ? p + rl + 1 : p;
+        if (strchr(name, '/')) continue;                    /* deeper down */
+        dents_add(d, name, strlen(name), is_dir ? 4 : 8);
+    }
+    if (!rl) {
+        dents_add(d, "self", 4, 10);
+        dents_add(d, "thread-self", 11, 10);
+        for (int i = 0; i < LX_MAX; i++) {
+            uint32_t pid = g_lx[i].pid;
+            if (!pid || pid == LX_PID_CLAIMED || !proc_exists(pid)) continue;
+            snprintf(nm, sizeof(nm), "%u", pid);
+            dents_add(d, nm, strlen(nm), 4);
+        }
+        return;
+    }
+    unsigned long pid = 0;
+    const char *e = rel;
+    while (*e >= '0' && *e <= '9' && pid < 0x100000000UL) pid = pid * 10 + (unsigned long)(*e++ - '0');
+    lx_proc_t *T = e > rel ? proc_lx((uint32_t)pid) : NULL;
+    if (!T) return;
+    if (!*e) {
+        for (size_t i = 0; i < sizeof(g_proc_per) / sizeof(g_proc_per[0]); i++) dents_add(d, g_proc_per[i], strlen(g_proc_per[i]), 8);
+        dents_add(d, "fd", 2, 4);
+        dents_add(d, "exe", 3, 10);
+        dents_add(d, "cwd", 3, 10);
+    } else if (!strcmp(e, "/fd")) {
+        for (int i = 0; i < LX_FDS; i++) {
+            if (T->fd[i].type == FD_FREE) continue;
+            snprintf(nm, sizeof(nm), "%d", i);
+            dents_add(d, nm, strlen(nm), 10);
+        }
+    }
+    (void)L;
+}
+
 static int64_t lx_getdents64_locked(lx_proc_t *L, lx_fd_t *f, uint64_t ubuf, size_t count)
 {
-    (void)L;
     static char pool[262144];
     static uint32_t off[8192];
     static uint8_t type[8192];
     dents_t d = { pool, 0, sizeof(pool), 0, 8192, off, type };
     dents_add(&d, ".", 1, 4);
     dents_add(&d, "..", 2, 4);
-    if (vfs_dir_entries(f->path, dents_vfs, &d) < 0) {
+    size_t prl = strlen(LX_ROOT "/proc");
+    if (!strncmp(f->path, LX_ROOT "/proc", prl) && (!f->path[prl] || f->path[prl] == '/')) {
+        char rel[200];
+        proc_rel(L, f->path[prl] ? f->path + prl + 1 : "", rel, sizeof(rel));
+        proc_dents(L, rel, &d);
+    } else if (vfs_dir_entries(f->path, dents_vfs, &d) < 0) {
         /* a USB drive: its listing holds full paths, one per line */
         static char listing[32768];
         if (vfs_list(f->path, listing, sizeof(listing)) < 0) listing[0] = 0;
@@ -1963,7 +2839,298 @@ static uint32_t prot_flags(int prot)
     return VM_USER | ((prot & 2) ? VM_WRITE : 0) | ((prot & 4) ? VM_EXEC : 0);
 }
 
+/* ---- the file page cache ----
+ * Private mappings of files (every library's code and data, Firefox's
+ * omni.ja, the JVM's modules) take their pages from one copy of the file
+ * kept here and shared by every program that maps it: Firefox's 170 MB
+ * libxul.so is read once and held once, however many content processes it
+ * starts. Pages are mapped copy-on-write, so a program that writes to one (a
+ * library's data, relocations) gets its own copy first. An entry is checked
+ * against the file's size and time, dropped when a program writes, renames,
+ * truncates or deletes the file, and the least recently used go once the
+ * cache holds more than a quarter of the memory.
+ *
+ * Programs use the cache at the same time, and filling it waits for the disk:
+ * an entry being filled or mapped is pinned (pins), so another program can
+ * neither evict it nor drop it for a write; a drop then only marks it dead,
+ * and the last unpin lets it go. The table itself changes with interrupts off. */
+#define LX_PC_MAX 128
+static struct { int used, shm, pins, dead; uint32_t mtime; uint64_t size, last; char path[256]; } g_pc[LX_PC_MAX];
+static uint64_t g_pc_tick;
+static int g_pc_used;
+
+static void pc_drop(int i)
+{
+    uint64_t irq = lx_cli();
+    if (!g_pc[i].used) { lx_sti(irq); return; }
+    if (g_pc[i].pins > 0) { g_pc[i].dead = 1; lx_sti(irq); return; }   /* in use: the last unpin lets it go */
+    g_pc[i].used = g_pc[i].dead = 0;
+    g_pc_used--;
+    shm_unref(g_pc[i].shm);                                 /* pages still mapped stay with their programs */
+    lx_sti(irq);
+}
+
+static void pc_unpin(int i)
+{
+    uint64_t irq = lx_cli();
+    if (g_pc[i].pins > 0) g_pc[i].pins--;
+    if (!g_pc[i].pins && g_pc[i].dead) pc_drop(i);
+    lx_sti(irq);
+}
+
+static void pc_forget(const char *path)
+{
+    if (!g_pc_used) return;
+    uint64_t irq = lx_cli();
+    for (int i = 0; i < LX_PC_MAX; i++) if (g_pc[i].used && !g_pc[i].dead && !strcmp(g_pc[i].path, path)) pc_drop(i);
+    lx_sti(irq);
+}
+
+/* With interrupts off: the live entry for this file, pinned, or -1. An entry
+ * for an older version of the file is dropped on the way. */
+static int pc_find_pin(const char *path, uint64_t size, uint32_t mt)
+{
+    for (int i = 0; i < LX_PC_MAX; i++) {
+        if (!g_pc[i].used || g_pc[i].dead || strcmp(g_pc[i].path, path)) continue;
+        if (g_pc[i].size == size && g_pc[i].mtime == mt) {
+            g_pc[i].last = ++g_pc_tick;
+            g_pc[i].pins++;
+            return i;
+        }
+        pc_drop(i);                                         /* the file changed */
+    }
+    return -1;
+}
+
+/* The cache entry for this file (made empty if need be), pinned; or -1. */
+static int pc_entry(const char *path)
+{
+    long size = vfs_size(path);
+    if (size <= 0 || strlen(path) >= sizeof(g_pc[0].path)) return -1;
+    uint32_t mt = vfs_mtime(path);
+    uint64_t irq = lx_cli();
+    int i = pc_find_pin(path, (uint64_t)size, mt);
+    lx_sti(irq);
+    if (i >= 0) return i;
+    uint32_t np = (uint32_t)(((uint64_t)size + 4095) / 4096);
+    uint64_t *frames = (uint64_t *)kmalloc_large((size_t)np * 8);
+    if (!frames) return -1;
+    memset(frames, 0, (size_t)np * 8);                      /* 0: not read in yet */
+    irq = lx_cli();
+    if ((i = pc_find_pin(path, (uint64_t)size, mt)) >= 0) {   /* another program made it meanwhile */
+        lx_sti(irq);
+        kfree_large(frames, (size_t)np * 8);
+        return i;
+    }
+    int slot = -1;
+    uint64_t total = 0;
+    for (int k = 0; k < LX_PC_MAX; k++) {
+        if (!g_pc[k].used) { if (slot < 0) slot = k; continue; }
+        total += g_pc[k].size;
+    }
+    uint64_t frames_total = 0, frames_free = 0;
+    pmm_get_stats(&frames_total, &frames_free);
+    uint64_t budget = frames_total * 4096 / 4;
+    while (slot < 0 || total + (uint64_t)size > budget) {   /* the least recently used make room */
+        int lru = -1;
+        for (int k = 0; k < LX_PC_MAX; k++)
+            if (g_pc[k].used && !g_pc[k].pins && !g_pc[k].dead && (lru < 0 || g_pc[k].last < g_pc[lru].last)) lru = k;
+        if (lru < 0) break;                                 /* the rest are in use */
+        total -= g_pc[lru].size;
+        pc_drop(lru);
+        if (slot < 0) slot = lru;
+    }
+    int s = slot >= 0 ? shm_new(NULL) : -1;
+    if (s < 0) { lx_sti(irq); kfree_large(frames, (size_t)np * 8); return -1; }
+    lx_shm_t *o = &g_shm[s];
+    o->frames = frames;
+    o->cap = o->npages = np;
+    o->size = (uint64_t)size;
+    g_pc[slot].used = 1;
+    g_pc[slot].dead = 0;
+    g_pc[slot].pins = 1;
+    g_pc[slot].shm = s;
+    g_pc[slot].mtime = mt;
+    g_pc[slot].size = (uint64_t)size;
+    g_pc[slot].last = ++g_pc_tick;
+    snprintf(g_pc[slot].path, sizeof(g_pc[slot].path), "%s", path);
+    g_pc_used++;
+    lx_sti(irq);
+    return slot;
+}
+
+/* Reads the file's pages [first, first+n) into the pinned entry where not
+ * there yet. 0, or -1 if memory or the file gave out. Two programs may fill
+ * the same pages at once: the first frame stored wins. */
+static int pc_fill(int i, uint32_t first, uint32_t n)
+{
+    lx_shm_t *o = &g_shm[g_pc[i].shm];
+    if (first >= o->npages) return 0;
+    if (n > o->npages - first) n = o->npages - first;
+    int fd = -1, rc = 0;
+    uint8_t *chunk = NULL;
+    for (uint32_t p = first; p < first + n && !rc; p++) {
+        if (o->frames[p]) continue;
+        uint32_t run = 1;
+        while (run < 16 && p + run < first + n && !o->frames[p + run]) run++;
+        if (fd < 0) {
+            fd = vfs_open(g_pc[i].path, VFS_FLAG_READ);
+            chunk = fd >= 0 ? (uint8_t *)kmalloc_large(65536) : NULL;
+            if (!chunk) { rc = -1; break; }
+        }
+        size_t want = (size_t)run * 4096, got = 0;
+        while (got < want) {
+            int r = vfs_pread(fd, chunk + got, want - got, (uint64_t)p * 4096 + got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        for (uint32_t k = 0; k < run; k++) {
+            uint64_t fr = pmm_alloc_frame();
+            if (!fr) { rc = -1; break; }
+            memset((void *)fr, 0, 4096);
+            size_t at = (size_t)k * 4096;
+            if (at < got) memcpy((void *)fr, chunk + at, got - at < 4096 ? got - at : 4096);
+            uint64_t irq = lx_cli();
+            int mine = !o->frames[p + k];
+            if (mine) o->frames[p + k] = fr;
+            lx_sti(irq);
+            if (!mine) pmm_free_frame(fr);
+        }
+        p += run - 1;
+    }
+    if (chunk) kfree_large(chunk, 65536);
+    if (fd >= 0) vfs_close(fd);
+    return rc;
+}
+
+/* Pages the cache holds, and how many of those only the cache holds (no
+ * program has them mapped): those come back if the cache lets them go. */
+static void pc_usage(uint64_t *pages, uint64_t *only)
+{
+    uint64_t n = 0, mine = 0;
+    uint64_t irq = lx_cli();
+    for (int i = 0; i < LX_PC_MAX; i++) {
+        if (!g_pc[i].used || g_pc[i].dead) continue;
+        lx_shm_t *o = &g_shm[g_pc[i].shm];
+        for (uint32_t p = 0; o->frames && p < o->npages; p++)
+            if (o->frames[p]) { n++; if (!pmm_frame_shared(o->frames[p])) mine++; }
+    }
+    lx_sti(irq);
+    if (pages) *pages = n;
+    if (only) *only = mine;
+}
+
+/* Memory is short: the least recently used files the cache holds go, until
+ * want_pages frames came back or nothing more can go (an entry being filled
+ * or mapped stays). Pages programs have mapped stay with them. */
+static uint64_t pc_reclaim(uint64_t want_pages)
+{
+    uint64_t total = 0, start = 0, now = 0;
+    pmm_get_stats(&total, &start);
+    for (;;) {
+        pmm_get_stats(&total, &now);
+        if (now >= start + want_pages) break;
+        uint64_t irq = lx_cli();
+        int lru = -1;
+        for (int k = 0; k < LX_PC_MAX; k++)
+            if (g_pc[k].used && !g_pc[k].pins && !g_pc[k].dead && (lru < 0 || g_pc[k].last < g_pc[lru].last)) lru = k;
+        if (lru >= 0) pc_drop(lru);
+        lx_sti(irq);
+        if (lru < 0) break;
+    }
+    return now > start ? now - start : 0;
+}
+
+/* Memory is short: cached file contents go, the file read cache first (its
+ * files are read again from the disk), then the mapped-file cache. Returns
+ * the frames that came back. Call only where no lock of the file system or
+ * of this layer is held: a system call's entry, a fault from user mode, the
+ * desktop's loop. */
+uint64_t linux_reclaim(uint64_t want_pages)
+{
+    uint64_t total = 0, start = 0, now = 0;
+    pmm_get_stats(&total, &start);
+    vfs_reclaim(want_pages * 4096);
+    pmm_get_stats(&total, &now);
+    if (now < start + want_pages) pc_reclaim(start + want_pages - now);
+    pmm_get_stats(&total, &now);
+    return now > start ? now - start : 0;
+}
+
+/* Below a sixteenth of memory free, the caches give back enough to reach a
+ * tenth. Programs then rarely meet an empty allocator in a page fault, where
+ * the caches cannot be touched safely. A reclaim that found nothing to free
+ * is not tried again for half a second: every system call passes here. */
+void linux_memory_check(void)
+{
+    static uint64_t quiet_until;
+    if (g_dclose_n) fd_drain_closes();                      /* files of programs that were ended */
+    uint64_t total = 0, freef = 0;
+    pmm_get_stats(&total, &freef);
+    if (!total || freef >= total / 16 || g_kstate.uptime_ticks < quiet_until) return;
+    uint64_t want = total / 10 - freef;
+    if (linux_reclaim(want) < want)                         /* the caches are spent: rest a while */
+        quiet_until = g_kstate.uptime_ticks + 50;
+}
+
+/* A program's page fault (in user mode, so nothing is locked) found no free
+ * memory and nothing left to swap. First the caches give memory back; if
+ * they have none, the program holding the most memory ends, as Linux's OOM
+ * killer does, rather than whichever program happened to touch a new page
+ * (a Python prompt died that way while the browser held the memory). The
+ * faulting program then retries. 0: nothing could be freed, it ends itself. */
+int linux_out_of_memory(void)
+{
+    uint64_t want = 256;                                    /* 1 MB: a burst of faults goes through */
+    if (linux_reclaim(want) > 0) return 1;
+
+    int mine = proc_current_space();
+    int victim = -1;
+    uint64_t most = 0;
+    for (int i = 0; i < LX_MAX; i++) {
+        if (!g_lx[i].pid || g_lx[i].space <= 0 || g_lx[i].space == mine || !proc_exists(g_lx[i].pid)) continue;
+        uint64_t n = vm_space_pages(g_lx[i].space);
+        if (n > most) { most = n; victim = i; }
+    }
+    uint64_t own = vm_space_pages(mine);
+    if (victim < 0 || most <= own) return 0;                /* this program is the biggest: it goes */
+
+    uint32_t pid = g_lx[victim].pid;
+    const char *leaf = strrchr(g_lx[victim].exe, '/');
+    terminal_printf("[MEMORY] Out of memory: ending %s (PID %u, %llu MB), the program using the most, so %s can go on\n",
+                    leaf ? leaf + 1 : g_lx[victim].exe, pid, (unsigned long long)(most >> 8), proc_current_name());
+    return proc_kill(pid) == 0;
+}
+
+/* The file's entry with pages [first, first+n) read in, pinned (pc_unpin when
+ * mapped); -1 if the cache cannot have it. */
+static int pc_get(const char *path, uint32_t first, uint32_t n)
+{
+    int pc = pc_entry(path);
+    if (pc < 0) return -1;
+    if (pc_fill(pc, first, n) != 0) { pc_unpin(pc); return -1; }
+    return pc;
+}
+
+static int64_t lx_mmap_do(lx_proc_t *L, uint64_t addr, uint64_t len, int prot, int flags, int fd, int64_t off);
+
+/* mmap, with a note in the log when memory runs out (programs often only say "out of memory"). */
 static int64_t lx_mmap(lx_proc_t *L, uint64_t addr, uint64_t len, int prot, int flags, int fd, int64_t off)
+{
+    int64_t r = lx_mmap_do(L, addr, len, prot, flags, fd, off);
+    if (r == -ENOMEM) {
+        static uint32_t told;
+        uint64_t total = 0, free_frames = 0;
+        pmm_get_stats(&total, &free_frames);
+        if (told++ < 16)
+            terminal_printf("[LINUX] %s: mmap(0x%llx, %llu KB, prot %d, flags 0x%x, fd %d) ran out of memory (%llu MB free, %d regions)\n",
+                            L->exe, (unsigned long long)addr, (unsigned long long)(len >> 10), prot, flags, fd,
+                            (unsigned long long)(free_frames >> 8), vm_region_count(L->space));
+    }
+    return r;
+}
+
+static int64_t lx_mmap_do(lx_proc_t *L, uint64_t addr, uint64_t len, int prot, int flags, int fd, int64_t off)
 {
     if (!len || (off & 0xFFF)) return -EINVAL;
     uint64_t size = (len + 0xFFF) & ~0xFFFULL;
@@ -1973,7 +3140,7 @@ static int64_t lx_mmap(lx_proc_t *L, uint64_t addr, uint64_t len, int prot, int 
     if (!anon && (fd < 0 || fd >= LX_FDS || (L->fd[fd].type != FD_FILE && L->fd[fd].type != FD_FATFILE && L->fd[fd].type != FD_ZERO &&
                                              L->fd[fd].type != FD_SHM))) return -EBADF;
     int shared = (flags & 3) == 1;                           /* MAP_SHARED */
-    int shm = -1, temp_shm = 0;
+    int shm = -1, temp_shm = 0, pc = -1;
     if (shared && !anon && L->fd[fd].type == FD_SHM) shm = L->fd[fd].shm - 1;
     if (shared && !anon && L->fd[fd].type == FD_FILE && (prot & 2)) {     /* writable: one object per file */
         shm = fmap_object(L->fd[fd].path, (uint64_t)off + size);
@@ -1989,6 +3156,7 @@ static int64_t lx_mmap(lx_proc_t *L, uint64_t addr, uint64_t len, int prot, int 
     if (fixed) {
         if (addr & 0xFFF) return -EINVAL;
         if ((flags & 0x100000) && vm_range_used(L->space, addr, size)) return -EEXIST;
+        fmm_unmapped(L->space, addr, size, 1);
         vm_region_unmap(L->space, addr, pages);
     } else if (addr && !(addr & 0xFFF) && addr >= VM_USER_BASE && addr + size < LX_MMAP_TOP && !vm_range_used(L->space, addr, size)) {
         /* the hint is free: use it */
@@ -1999,6 +3167,9 @@ static int64_t lx_mmap(lx_proc_t *L, uint64_t addr, uint64_t len, int prot, int 
     }
     if (vm_region_add(L->space, addr, pages, VM_USER | VM_WRITE, shm >= 0 ? "shared" : anon ? "anon" : "file") != 0) {
         if (temp_shm) shm_unref(shm);
+        static uint32_t told;
+        if (told++ < 8) terminal_printf("[LINUX] %s: mmap of %llu KB at 0x%llx refused: %d memory regions in use\n", L->exe,
+                                        (unsigned long long)(size >> 10), (unsigned long long)addr, vm_region_count(L->space));
         return -ENOMEM;
     }
     if (shm >= 0) {
@@ -2014,6 +3185,19 @@ static int64_t lx_mmap(lx_proc_t *L, uint64_t addr, uint64_t len, int prot, int 
             }
         }
         if (temp_shm) shm_unref(shm);                       /* the mapping keeps the pages */
+        else if (L->fd[fd].type == FD_FILE) fmm_add(L->space, fmap_find(L->fd[fd].path), addr, size);
+    } else if (!anon && L->fd[fd].type == FD_FILE && ((flags & 3) == 2 || ((flags & 3) == 1 && !(prot & 2))) && off >= 0 &&
+               (pc = pc_get(L->fd[fd].path, (uint32_t)((uint64_t)off / 4096), pages)) >= 0) {
+        /* the file's pages from the page cache, copy-on-write; past its end, zero pages as they are touched */
+        lx_shm_t *o = &g_shm[g_pc[pc].shm];
+        for (uint32_t i = 0; i < pages; i++) {
+            uint64_t pi = (uint64_t)off / 4096 + i;
+            if (pi >= o->npages || !o->frames[pi]) break;
+            uint64_t va = addr + (uint64_t)i * 4096;
+            if (vm_map_cow_page(L->space, va, o->frames[pi], VM_USER) != 0)
+                memcpy((void *)va, (const void *)o->frames[pi], 4096);   /* no room to share: a private copy */
+        }
+        pc_unpin(pc);
     } else if (!anon && L->fd[fd].type != FD_ZERO) {
         /* copy the file's bytes in (private mappings: later writes stay in memory) */
         uint64_t done = 0;
@@ -2233,10 +3417,14 @@ static int lx_load_and_enter(lx_proc_t *L, int old_space, char *const *envv, int
 
     free_file(img, mlen);
     free_file(interp, ilen);
-    if (old_space > 0 && old_space != newsp) vm_space_destroy(old_space);   /* committed: drop the old image */
+    if (old_space > 0 && old_space != newsp) {             /* committed: drop the old image */
+        fmm_unmapped(old_space, 0, 0, 1);
+        vm_space_destroy(old_space);
+    }
     { const char *lf = strrchr(L->exe, '/'); proc_set_name(lf ? lf + 1 : L->exe); }
     proc_set_note("");
     proc_mark_user();
+    if (proc_get_gs_base()) proc_set_gs_base(0);            /* a new program starts with no GS base */
     usermode_enter(entry, sp);
     return 0;                                               /* unreached */
 }
@@ -2370,10 +3558,13 @@ int linux_is_script(const char *jp)
 
 /* A command name on the Linux PATH, or a Linux path, to the JARVIS path of
  * a program or script that can run. 1 if found. */
+static const char *const g_lx_path_dirs[] = { "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin" };
+#define LX_PATH_DIRS (sizeof(g_lx_path_dirs) / sizeof(g_lx_path_dirs[0]))
+
 int linux_find_command(const char *name, char *jp, size_t n)
 {
-    static const char *const dirs[] = { "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin" };
-    for (size_t d = 0; d < (name[0] == '/' ? 1 : sizeof(dirs) / sizeof(dirs[0])); d++) {
+    const char *const *dirs = g_lx_path_dirs;
+    for (size_t d = 0; d < (name[0] == '/' ? 1 : LX_PATH_DIRS); d++) {
         char lp[512], rp[512];
         if (name[0] == '/') snprintf(lp, sizeof(lp), "%s", name);
         else snprintf(lp, sizeof(lp), "%s/%s", dirs[d], name);
@@ -2382,6 +3573,29 @@ int linux_find_command(const char *name, char *jp, size_t n)
         if (vfs_exists(jp) && !vfs_is_dir(jp) && (linux_is_program(jp) || linux_is_script(jp))) return 1;
     }
     return 0;
+}
+
+/* The path a script's interpreter is given, as Linux gives it: the one the
+ * program was started by, symbolic links NOT followed. Some scripts look at
+ * it: adduser is also "addgroup" (a link to itself) and only adds a group
+ * when $0 says addgroup; given the followed path it added a user instead,
+ * and openssh-client's setup script then found no _ssh group. `named` is
+ * that path or a bare command name (searched on PATH); it is used only if
+ * it really leads to jp, else jp's own Linux path. */
+static void script_name_for(const char *named, const char *jp, char *out, size_t n)
+{
+    if (named && named[0] && (named[0] == '/' || !strchr(named, '/'))) {
+        for (size_t d = 0; d < (named[0] == '/' ? 1 : LX_PATH_DIRS); d++) {
+            char lp[512], rp[512], cand[600];
+            if (named[0] == '/') snprintf(lp, sizeof(lp), "%s", named);
+            else snprintf(lp, sizeof(lp), "%s/%s", g_lx_path_dirs[d], named);
+            path_normalise(lp);
+            if (linux_resolve_path(lp, rp, sizeof(rp)) != 0) continue;
+            snprintf(cand, sizeof(cand), "%s%s", LX_ROOT, rp);
+            if (!strcmp(cand, jp)) { snprintf(out, n, "%s", lp); return; }
+        }
+    }
+    snprintf(out, n, "%s", !strncmp(jp, LX_ROOT "/", strlen(LX_ROOT) + 1) ? jp + strlen(LX_ROOT) : jp);
 }
 
 /* The next linux_exec() runs as this user (then root again). Programs the
@@ -2450,7 +3664,7 @@ uint32_t linux_exec(const char *path, int argc, char **argv, const char *cwd)
             char **nargv = (char **)kmalloc_large(sizeof(char *) * (LX_ARGV_MAX + 4));
             if (!nargv) return 0;
             char script_lp[512], iname[128], iarg[128];
-            snprintf(script_lp, sizeof(script_lp), "%s", !strncmp(path, LX_ROOT "/", strlen(LX_ROOT) + 1) ? path + strlen(LX_ROOT) : path);
+            script_name_for(argc > 0 && argv ? argv[0] : NULL, path, script_lp, sizeof(script_lp));
             /* argv[0] is the interpreter as the #! line names it (Linux does
              * the same); a venv's python finds its pyvenv.cfg through it */
             const char *il = strrchr(want, '/');
@@ -2480,6 +3694,7 @@ uint32_t linux_exec(const char *path, int argc, char **argv, const char *cwd)
     int mine = g_next_owner == kthread_current_pid();       /* set by our own linux_exec_as */
     L->uid = mine ? g_next_uid : 0;
     L->gid = mine ? g_next_gid : 0;
+    L->umask = 022;
     snprintf(L->cwd, sizeof(L->cwd), "%s", cwd && *cwd ? cwd : "/kryzen/data");
     size_t o = 0;
     for (int i = 0; i < argc && o < sizeof(L->args) - 2; i++) {
@@ -2558,6 +3773,8 @@ static int64_t lx_clone_thread(lx_proc_t *L, uint64_t flags, uint64_t stack, uin
     t->leader = L->pid;
     t->tls = (flags & 0x80000) ? tls : proc_get_fs_base();  /* CLONE_SETTLS */
     t->clear_tid = (flags & 0x200000) ? ctid : 0;           /* CLONE_CHILD_CLEARTID */
+    t->alt_sp = t->alt_size = 0;                            /* a new thread has no signal stack yet */
+    t->alt_off = 0;
     capture_uframe(&t->uframe);
     t->uframe.rsp = stack;
     const char *leaf = strrchr(L->exe, '/');
@@ -2576,8 +3793,10 @@ static int64_t lx_clone_thread(lx_proc_t *L, uint64_t flags, uint64_t stack, uin
 /* A thread's end: its clear_child_tid is zeroed and woken (pthread_join waits on it). */
 static void lx_thread_exit(lx_proc_t *L, lx_thread_t *t, int code)
 {
-    if (t->clear_tid && uok(t->clear_tid, 4, 1)) {
-        *(uint32_t *)t->clear_tid = 0;
+    if (t->clear_tid) {
+        if (uok(t->clear_tid, 4, 1)) *(uint32_t *)t->clear_tid = 0;
+        else terminal_printf("[LINUX] thread %u: its clear_child_tid 0x%llx is not writable at exit\n",
+                             kthread_current_pid(), (unsigned long long)t->clear_tid);
         futex_wake(L->space, t->clear_tid, 1, ~0u);
     }
     t->tid = 0;
@@ -2602,7 +3821,9 @@ static void lx_kill_other_threads(lx_proc_t *L)
 static void lx_group_exit(lx_proc_t *L, int code)
 {
     lx_kill_other_threads(L);
+    fmm_unmapped(L->space, 0, 0, 1);                        /* shared file mappings reach their files */
     for (int i = 0; i < LX_FDS; i++) if (L->fd[i].type) fd_close(L, i);
+    perms_flush(1);                                         /* modes it set are kept */
     uint32_t leader = L->pid, me = kthread_current_pid();
     L->nthreads = 0;
     L->lock_owner = 0;
@@ -2637,11 +3858,16 @@ static int64_t lx_fork_stack(lx_proc_t *L, uint64_t stack)
     C->clear_tid = 0;
     C->space = vm_space_clone(L->space, 0);
     if (C->space < 0) { C->pid = 0; return -ENOMEM; }
+    fmm_cloned(L->space, C->space);
     capture_uframe(&C->uframe);
     if (stack) C->uframe.rsp = stack;                       /* clone(CLONE_VM, stack): runs on its own stack */
     C->fs_base = proc_get_fs_base();
     C->forked = 1;
-    for (int i = 0; i < LX_FDS; i++) { pipe_ref(&C->fd[i]); vfd_ref(&C->fd[i]); }   /* the child holds every pipe end and file too */
+    {
+        uint64_t irq = lx_cli();
+        for (int i = 0; i < LX_FDS; i++) { pipe_ref(&C->fd[i]); vfd_ref(&C->fd[i]); }   /* the child holds every pipe end and file too */
+        lx_sti(irq);
+    }
 
     const char *leaf = strrchr(C->exe, '/');
     uint64_t irq;
@@ -2659,6 +3885,7 @@ static int64_t lx_fork_stack(lx_proc_t *L, uint64_t stack)
         return -EAGAIN;
     }
     C->pid = pid;
+    if (L->nthreads) proc_set_parent(pid, L->pid);          /* a thread's child is the program's: any thread may wait for it */
     if (irq & 0x200) __asm__ volatile ("sti");
     return pid;
 }
@@ -2687,7 +3914,7 @@ static int copy_user_strv(uint64_t uvec, char *buf, size_t bufsz, char **ptr, in
 /* Replaces this process's program with jp (following a #! line once). On
  * success it never returns; on failure it returns a positive errno. */
 static int lx_exec_into(lx_proc_t *L, const char *jp, char **argv, int argc,
-                        char *const *envv, int envc, int depth, const char **why)
+                        char *const *envv, int envc, int depth, const char **why, const char *named)
 {
     char interp[128], sarg[128];
     if (depth <= 4 && !linux_is_program(jp) && script_interp(jp, interp, sizeof(interp), sarg, sizeof(sarg))) {
@@ -2701,7 +3928,7 @@ static int lx_exec_into(lx_proc_t *L, const char *jp, char **argv, int argc,
         lx_xbuf_t *xb = lx_xbuf(L);
         if (!xb) { *why = "not enough memory"; return ENOMEM; }
         char slp[512], iname[128], iarg[128], **nargv = xb->nargv[depth & 1];
-        snprintf(slp, sizeof(slp), "%s", !strncmp(jp, LX_ROOT "/", strlen(LX_ROOT) + 1) ? jp + strlen(LX_ROOT) : jp);
+        script_name_for(named, jp, slp, sizeof(slp));     /* the path it was started by, links not followed */
         const char *il = strrchr(want, '/');
         snprintf(iname, sizeof(iname), "%s", il ? il + 1 : want);
         snprintf(iarg, sizeof(iarg), "%s", sarg);
@@ -2711,7 +3938,7 @@ static int lx_exec_into(lx_proc_t *L, const char *jp, char **argv, int argc,
         nargv[k++] = slp;
         for (int i = 1; i < argc && k < LX_ARGV_MAX + 2; i++) nargv[k++] = argv[i];
         nargv[k] = NULL;
-        return lx_exec_into(L, ip, nargv, k, envv, envc, depth + 1, why);
+        return lx_exec_into(L, ip, nargv, k, envv, envc, depth + 1, why, want);
     }
     snprintf(L->exe, sizeof(L->exe), "%s", jp);
     for (int s = 1; s <= 64; s++)                           /* exec: handled signals go back to default, ignored stay */
@@ -2734,6 +3961,14 @@ static int64_t lx_execve(lx_proc_t *L, uint64_t upath, uint64_t uargv, uint64_t 
 {
     char path[256];
     if (ustr(path, sizeof(path), upath)) return -EFAULT;
+    if (!path[0]) return -ENOENT;
+    if (path[0] != '/') {                                   /* "./configure", "bin/x": from the working folder, never PATH */
+        char cwd[256], full[256];
+        lx_view(L->cwd, cwd, sizeof(cwd));
+        int k = snprintf(full, sizeof(full), "%s/%s", strcmp(cwd, "/") ? cwd : "", path);
+        if (k < 0 || k >= (int)sizeof(full)) return -ENAMETOOLONG_;
+        memcpy(path, full, sizeof(path));
+    }
     char jp[512];
     if (!linux_find_command(path, jp, sizeof(jp))) return -ENOENT;
 
@@ -2752,7 +3987,7 @@ static int64_t lx_execve(lx_proc_t *L, uint64_t upath, uint64_t uargv, uint64_t 
         L->nthreads = 0;
         L->lock_owner = 0;
     }
-    int e = lx_exec_into(L, jp, argptr, argc, envptr, envc, 0, &why);
+    int e = lx_exec_into(L, jp, argptr, argc, envptr, envc, 0, &why, path);
     return -e;                                              /* only reached on failure */
 }
 
@@ -2795,15 +4030,30 @@ static int fd_ready(lx_proc_t *L, int pfd, uint16_t ev, int depth)
     } else if (f->type == FD_SIGNAL) {
         if (L->sigpending & g_sfd[f->obj - 1].mask) rev |= ev & 1;
     } else if (f->type == FD_INOTIFY) {
-        if (g_ino[f->obj - 1] && g_ino[f->obj - 1]->qlen) rev |= ev & 1;
+        lx_ino_t *o = ino_for_fd(f);
+        if (o && o->qlen && o->qlen <= LX_INO_QUEUE) rev |= ev & 1;
     } else if (f->type == FD_EPOLL) {                                            /* readable: something in it is */
         if (depth < 3) {
             lx_epi_t *it = g_ep[f->obj - 1].items;
-            for (int i = 0; i < g_ep[f->obj - 1].n && !(rev & 1); i++)
-                if (fd_ready(L, it[i].fd, (uint16_t)(it[i].events & 0xFFFF), depth + 1) & ((it[i].events & 0xFFFF) | 0x18)) rev |= ev & 1;
+            for (int i = 0; i < g_ep[f->obj - 1].n && !(rev & 1); i++) {
+                int r = fd_ready(L, it[i].fd, (uint16_t)(it[i].events & 0xFFFF), depth + 1) & (int)((it[i].events & 0xFFFF) | 0x18);
+                if (it[i].events & (1u << 31)) r &= ~(int)it[i].fired;      /* EPOLLET: only what is new */
+                if (r) rev |= ev & 1;
+            }
         }
     } else rev = ev & 5;
     return rev;
+}
+
+static void ep_rearm(lx_proc_t *L, int fd, uint32_t dir)
+{
+    if (fd < 0 || fd >= LX_FDS) return;
+    for (int p = 0; p < LX_FDS; p++) {
+        if (L->fd[p].type != FD_EPOLL) continue;
+        int e = L->fd[p].obj - 1;
+        if (e < 0 || e >= LX_EP_MAX || !g_ep[e].used) continue;
+        for (int i = 0; i < g_ep[e].n; i++) if (g_ep[e].items[i].fd == fd) g_ep[e].items[i].fired &= ~dir;
+    }
 }
 
 /* ---- system calls ----------------------------------------------------------------------------- */
@@ -2831,9 +4081,9 @@ static void lx_trace(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, uint64
     const char *path = NULL;
     if ((nr == 2 || nr == 4 || nr == 6 || nr == 21 || nr == 89) && uok(a1, 1, 0)) path = (const char *)a1;
     if ((nr == 257 || nr == 262 || nr == 267 || nr == 269) && uok(a2, 1, 0)) path = (const char *)a2;
-    if (path) terminal_printf("[LXT] %u: %u(\"%.120s\", 0x%llx) = %lld\n", L->pid, (unsigned)nr, path,
+    if (path) terminal_printf("[LXT] %u/%u: %u(\"%.120s\", 0x%llx) = %lld\n", L->pid, kthread_current_pid(), (unsigned)nr, path,
                               (unsigned long long)(nr >= 257 ? a3 : a2), (long long)r);
-    else terminal_printf("[LXT] %u: %u(0x%llx, 0x%llx, 0x%llx, 0x%llx) = %lld (0x%llx)\n", L->pid, (unsigned)nr,
+    else terminal_printf("[LXT] %u/%u: %u(0x%llx, 0x%llx, 0x%llx, 0x%llx) = %lld (0x%llx)\n", L->pid, kthread_current_pid(), (unsigned)nr,
                          (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3, (unsigned long long)a4,
                          (long long)r, (unsigned long long)r);
 }
@@ -2853,6 +4103,25 @@ static int64_t lx_now_cs(void)
         if (!base || rtc - (base + up) > 200 || (base + up) - rtc > 200) base = rtc - up;
     }
     return base + up;
+}
+
+static int lx_timeval_to_ticks(const lx_timeval_t *tv, uint64_t *ticks)
+{
+    if (!tv || tv->sec < 0 || tv->usec < 0 || tv->usec >= 1000000) return -1;
+    uint64_t sec = (uint64_t)tv->sec;
+    if (sec > (UINT64_MAX - 100) / 100) return -1;
+    uint64_t t = sec * 100 + ((uint64_t)tv->usec + 9999) / 10000;
+    if (!t && (tv->sec || tv->usec)) t = 1;   /* never fire a nonzero timer early */
+    *ticks = t;
+    return 0;
+}
+
+static lx_timeval_t lx_ticks_to_timeval(uint64_t ticks)
+{
+    lx_timeval_t tv;
+    tv.sec = (int64_t)(ticks / 100);
+    tv.usec = (int64_t)(ticks % 100) * 10000;
+    return tv;
 }
 
 /* ---- signals ---------------------------------------------------------------------
@@ -2879,7 +4148,13 @@ static int sig_default_kills(int sig)
 /* Something for this program to act on now (and not blocked). */
 static int lx_signal_pending(lx_proc_t *L)
 {
-    if (L->alarm_at && g_kstate.uptime_ticks >= L->alarm_at) { L->alarm_at = 0; L->sigpending |= SIG_BIT(14); }
+    if (L->alarm_at && g_kstate.uptime_ticks >= L->alarm_at) {
+        uint64_t now = g_kstate.uptime_ticks;
+        L->alarm_at = L->alarm_interval
+                    ? (L->alarm_interval > UINT64_MAX - now ? UINT64_MAX : now + L->alarm_interval)
+                    : 0;
+        L->sigpending |= SIG_BIT(14);
+    }
     return (L->sigpending & ~(L->sigblocked & ~LX_UNBLOCKABLE)) != 0;
 }
 
@@ -2912,8 +4187,9 @@ static uint64_t lx_push_sigframe(lx_proc_t *L, int sig, const uint64_t gr[18], c
 {
     uint64_t fl = L->sigact[sig].flags, ursp = gr[15];
     uint64_t sp = ursp - 128;                                       /* below the red zone */
-    if ((fl & SA_ONSTACK_) && !L->altstack_off && L->altstack_size && !(ursp >= L->altstack_sp && ursp < L->altstack_sp + L->altstack_size))
-        sp = L->altstack_sp + L->altstack_size;
+    lx_alt_t alt = lx_alt(L);
+    if ((fl & SA_ONSTACK_) && !*alt.off && *alt.size && !(ursp >= *alt.sp && ursp < *alt.sp + *alt.size))
+        sp = *alt.sp + *alt.size;
     sp = (sp - 512) & ~63ULL;                                       /* fxsave image, 64-aligned */
     uint64_t fpstate = sp;
     sp -= 128;                                                      /* siginfo */
@@ -2931,7 +4207,7 @@ static uint64_t lx_push_sigframe(lx_proc_t *L, int sig, const uint64_t gr[18], c
     if (code > 0) *(uint64_t *)(info + 16) = addr;                  /* a fault: si_addr */
     else { si[4] = (int)L->pid; si[5] = (int)L->uid; }              /* sent: si_pid, si_uid */
     uint64_t *u = (uint64_t *)uc;
-    u[2] = L->altstack_sp; ((int *)&u[3])[0] = L->altstack_off ? 2 : 0; u[4] = L->altstack_size;
+    u[2] = *alt.sp; ((int *)&u[3])[0] = (*alt.off || !*alt.size) ? 2 : 0; u[4] = *alt.size;
     uint64_t *mc = &u[5];
     for (int r = 0; r < 18; r++) mc[r] = gr[r];
     ((uint16_t *)&mc[18])[0] = 0x2B;                                /* cs */
@@ -3052,9 +4328,14 @@ int64_t linux_syscall(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3, uint64
         if (t) { t->tid = 0; proc_set_shared_vm(1); kthread_exit(137); }   /* its program is gone */
         return -ENOSYS;
     }
+    linux_memory_check();                                   /* nothing is locked yet: caches may go if memory is short */
     lx_lock(L);
     int64_t r = nr == 15 ? lx_sigreturn(L) : lx_syscall(L, nr, a1, a2, a3, a4, a5, a6);
     if (L->trace) lx_trace(L, nr, a1, a2, a3, a4, r);
+    if (r == -EAGAIN) {
+        if (nr == 0 || nr == 17 || nr == 19 || nr == 295 || nr == 43 || nr == 288 || nr == 45 || nr == 47 || nr == 299) ep_rearm(L, (int)a1, 1);
+        else if (nr == 1 || nr == 18 || nr == 20 || nr == 296 || nr == 44 || nr == 46 || nr == 307) ep_rearm(L, (int)a1, 4);
+    }
     if (r == -32 && (nr == 1 || nr == 20 || nr == 44 || nr == 46 || nr == 18 || nr == 296)) lx_send_signal(L, 13);   /* EPIPE: SIGPIPE too */
     if (nr != 15) r = lx_deliver(L, nr, r);
     lx_unlock(L);
@@ -3076,7 +4357,12 @@ void linux_group_ending(uint32_t pid)
         g_lxt[i].tid = 0;
         proc_kill(tid);
     }
-    for (int i = 0; i < LX_MAX; i++) if (g_lx[i].pid == pid) { g_lx[i].nthreads = 0; g_lx[i].lock_owner = 0; }
+    for (int i = 0; i < LX_MAX; i++)
+        if (g_lx[i].pid == pid) {
+            g_lx[i].nthreads = 0; g_lx[i].lock_owner = 0;
+            fmm_unmapped(g_lx[i].space, 0, 0, 0);           /* interrupts are off here: no disk writes */
+            lx_drop_fds_dead(&g_lx[i]);                     /* (a normal exit closed them already) */
+        }
 }
 
 static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
@@ -3115,9 +4401,9 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         }
         return total;
     }
-    case 2: return lx_open(L, -100, a1, (int)a2);           /* open */
-    case 257: return lx_open(L, (int)a1, a2, (int)a3);      /* openat */
-    case 85: return lx_open(L, -100, a1, 0x241);            /* creat */
+    case 2: return lx_open(L, -100, a1, (int)a2, (uint32_t)a3);         /* open */
+    case 257: return lx_open(L, (int)a1, a2, (int)a3, (uint32_t)a4);    /* openat */
+    case 85: return lx_open(L, -100, a1, 0x241, (uint32_t)a2);          /* creat */
     case 3:                                                 /* close */
         if (a1 >= LX_FDS || L->fd[a1].type == FD_FREE) return -EBADF;
         fd_close(L, (int)a1);
@@ -3127,7 +4413,7 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         if (!lp[0]) return -ENOENT;                         /* "" is no file (not the current folder) */
         const char *t;
         if (nr == 6 && (t = lx_is_link(L, -100, lp, jp2))) stat_link(jp2, t, &st);
-        else { int sp = lx_path(L, -100, lp, jp); int64_t r = stat_path(jp, sp, &st); if (r) return r; }
+        else { int sp = lx_path(L, -100, lp, jp); int64_t r = stat_path(L, jp, sp, &st); if (r) return r; }
         return copy_out(a2, &st, sizeof(st));
     }
     case 5:                                                 /* fstat */
@@ -3138,9 +4424,9 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         int64_t r;
         const char *t;
         if (!lp[0] && !(a4 & 0x1000)) return -ENOENT;
-        if (!lp[0] && (a4 & 0x1000)) r = (int)a1 == -100 ? stat_path(L->cwd, 0, &st) : stat_fd(L, (int)a1, &st);
+        if (!lp[0] && (a4 & 0x1000)) r = (int)a1 == -100 ? stat_path(L, L->cwd, 0, &st) : stat_fd(L, (int)a1, &st);
         else if ((a4 & 0x100) && (t = lx_is_link(L, (int)a1, lp, jp2))) { stat_link(jp2, t, &st); r = 0; }
-        else { int sp = lx_path(L, (int)a1, lp, jp); r = stat_path(jp, sp, &st); }
+        else { int sp = lx_path(L, (int)a1, lp, jp); r = stat_path(L, jp, sp, &st); }
         if (r) return r;
         return copy_out(a3, &st, sizeof(st));
     }
@@ -3201,6 +4487,10 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         if (a1 >= LX_FDS || L->fd[a1].type != FD_EPOLL) return -EBADF;
         if (a3 >= LX_FDS || L->fd[a3].type == FD_FREE) return -EBADF;
         if (a3 == a1) return -EINVAL;
+        {                                                   /* files, folders and /dev/null cannot be waited on: EPERM, as */
+            int t = L->fd[a3].type;                         /* on Linux, so Go and libuv read them the ordinary way */
+            if (a2 != 2 && (t == FD_FILE || t == FD_FATFILE || t == FD_DIR || t == FD_NULL || t == FD_ZERO || t == FD_SHM)) return -EPERM;
+        }
         int e = L->fd[a1].obj - 1;
         lx_epi_t *it = g_ep[e].items;
         int at = -1;
@@ -3214,12 +4504,12 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         if (a2 == 1) {                                      /* EPOLL_CTL_ADD */
             if (at >= 0) return -EEXIST;
             if (g_ep[e].n >= LX_EP_FDS) return -ENOSPC_;
-            it[g_ep[e].n++] = (lx_epi_t){ (int)a3, events, data };
+            it[g_ep[e].n++] = (lx_epi_t){ (int)a3, events, data, 0 };
             return 0;
         }
         if (at < 0) return -ENOENT;
         if (a2 == 2) { it[at] = it[--g_ep[e].n]; return 0; }      /* EPOLL_CTL_DEL */
-        if (a2 == 3) { it[at].events = events; it[at].data = data; return 0; }   /* MOD */
+        if (a2 == 3) { it[at].events = events; it[at].data = data; it[at].fired = 0; return 0; }   /* MOD: reported afresh */
         return -EINVAL;
     }
     case 232: case 281: case 441: {                         /* epoll_wait, epoll_pwait, epoll_pwait2 */
@@ -3242,6 +4532,11 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
                 uint32_t want = it[i].events & 0xFFFF;
                 if (!want && !(it[i].events & 0x18)) continue;               /* EPOLLONESHOT already fired */
                 int r = fd_ready(L, it[i].fd, (uint16_t)want, 0) & (int)(want | 0x18);
+                if (it[i].events & (1u << 31)) {            /* EPOLLET: only what became ready since it was last reported */
+                    int fresh = r & ~(int)it[i].fired;
+                    it[i].fired = (uint32_t)r;
+                    r = fresh;
+                }
                 if (!r) continue;
                 uint8_t *out = (uint8_t *)a2 + (uint64_t)got * 12;
                 uint32_t rv = (uint32_t)r;
@@ -3339,7 +4634,7 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
     }
     case 254: {                                             /* inotify_add_watch(fd, path, mask) */
         if (a1 >= LX_FDS || L->fd[a1].type != FD_INOTIFY) return -EBADF;
-        lx_ino_t *o = g_ino[L->fd[a1].obj - 1];
+        lx_ino_t *o = ino_for_fd(&L->fd[a1]);
         if (!o) return -EBADF;
         if (ustr(lp, sizeof(lp), a2)) return -EFAULT;
         lx_path(L, -100, lp, jp);
@@ -3361,7 +4656,7 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
     }
     case 255: {                                             /* inotify_rm_watch(fd, wd) */
         if (a1 >= LX_FDS || L->fd[a1].type != FD_INOTIFY) return -EBADF;
-        lx_ino_t *o = g_ino[L->fd[a1].obj - 1];
+        lx_ino_t *o = ino_for_fd(&L->fd[a1]);
         if (!o) return -EBADF;
         for (int i = 0; i < o->nw; i++)
             if (o->w[i].wd == (int)a2) { o->w[i].wd = 0; o->w[i].path[0] = 0; return 0; }
@@ -3491,8 +4786,8 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
     case 219: return -EINTR;                                /* restart_syscall: the call it would resume returns EINTR */
     case 437: {                                             /* openat2(dirfd, path, *how, size) */
         if (a4 < 24 || !uok(a3, 24, 0)) return -EINVAL;
-        uint64_t flags = ((const uint64_t *)a3)[0];
-        return lx_open(L, (int)a1, a2, (int)flags);
+        uint64_t flags = ((const uint64_t *)a3)[0], how_mode = ((const uint64_t *)a3)[1];
+        return lx_open(L, (int)a1, a2, (int)flags, (uint32_t)how_mode);
     }
     case 29: {                                              /* shmget(key, size, flags) */
         int32_t key = (int32_t)a1;
@@ -3603,6 +4898,7 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
     }
     case 11:                                                /* munmap */
         if (a1 & 0xFFF) return -EINVAL;
+        if (a2) fmm_unmapped(L->space, a1, (a2 + 0xFFF) & ~0xFFFULL, 1);
         vm_region_unmap(L->space, a1, (uint32_t)((a2 + 0xFFF) >> 12));
         return 0;
     case 12:                                                /* brk */
@@ -3654,18 +4950,22 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         *(uint64_t *)a1 = L->sigpending & L->sigblocked;
         return 0;
     }
-    case 131: {                                             /* sigaltstack(ss, old_ss) */
+    case 131: {                                             /* sigaltstack(ss, old_ss): this thread's */
+        lx_alt_t alt = lx_alt(L);
         if (a2) {
             if (!uok(a2, 24, 1)) return -EFAULT;
             uint64_t *o = (uint64_t *)a2;
-            o[0] = L->altstack_sp; o[1] = L->altstack_off ? 2 : 0; o[2] = L->altstack_size;
+            /* none set is SS_DISABLE, as on Linux: "enabled, size 0" made
+             * Go (cgo builds such as the go command) record an empty
+             * signal stack and die at the first SIGCHLD */
+            o[0] = *alt.sp; o[1] = (*alt.off || !*alt.size) ? 2 : 0; o[2] = *alt.size;
         }
         if (a1) {
             if (!uok(a1, 24, 0)) return -EFAULT;
             const uint64_t *n = (const uint64_t *)a1;
-            L->altstack_off = (int)(n[1] & 2);
-            L->altstack_sp = n[0];
-            L->altstack_size = n[2];
+            *alt.off = (int)(n[1] & 2);
+            *alt.sp = n[0];
+            *alt.size = n[2];
         }
         return 0;
     }
@@ -3682,10 +4982,48 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         if (r == 0) { uint64_t *k = (uint64_t *)syscall_kernel_rsp; uint64_t *u = (uint64_t *)k[-6]; u[5 + 32] = keep; }
         return r;
     }
+    case 36: {                                              /* getitimer(ITIMER_REAL) */
+        if (a1 != 0) return -EINVAL;                        /* only wall-clock timers are implemented */
+        if (!uok(a2, sizeof(lx_itimerval_t), 1)) return -EFAULT;
+        lx_itimerval_t value;
+        value.interval = lx_ticks_to_timeval(L->alarm_interval);
+        uint64_t now = g_kstate.uptime_ticks;
+        value.value = lx_ticks_to_timeval(L->alarm_at > now ? L->alarm_at - now : 0);
+        return copy_out(a2, &value, sizeof(value));
+    }
     case 37: {                                              /* alarm(seconds) */
         uint64_t left = L->alarm_at > g_kstate.uptime_ticks ? (L->alarm_at - g_kstate.uptime_ticks + 99) / 100 : 0;
-        L->alarm_at = a1 ? g_kstate.uptime_ticks + a1 * 100 : 0;
+        uint64_t now = g_kstate.uptime_ticks;
+        L->alarm_at = !a1 ? 0 : a1 > (UINT64_MAX - now) / 100 ? UINT64_MAX : now + a1 * 100;
+        L->alarm_interval = 0;
         return (int64_t)left;
+    }
+    case 38: {                                              /* setitimer(ITIMER_REAL) */
+        if (a1 != 0) return -EINVAL;
+        if (!uok(a2, sizeof(lx_itimerval_t), 0)) return -EFAULT;
+        lx_itimerval_t requested;
+        memcpy(&requested, (const void *)a2, sizeof(requested));
+        uint64_t expire, interval;
+        if (lx_timeval_to_ticks(&requested.value, &expire) != 0 ||
+            lx_timeval_to_ticks(&requested.interval, &interval) != 0)
+            return -EINVAL;
+
+        if (a3) {
+            lx_itimerval_t old;
+            uint64_t now = g_kstate.uptime_ticks;
+            old.interval = lx_ticks_to_timeval(L->alarm_interval);
+            old.value = lx_ticks_to_timeval(L->alarm_at > now ? L->alarm_at - now : 0);
+            int64_t rc = copy_out(a3, &old, sizeof(old));
+            if (rc) return rc;
+        }
+
+        L->alarm_interval = interval;
+        if (!expire) L->alarm_at = 0;
+        else {
+            uint64_t now = g_kstate.uptime_ticks;
+            L->alarm_at = expire > UINT64_MAX - now ? UINT64_MAX : now + expire;
+        }
+        return 0;
     }
     case 16: {                                              /* ioctl */
         if (a1 >= LX_FDS) return -EBADF;
@@ -3700,6 +5038,20 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
             int n = f->sock < 0 ? 0 : f->sock_dgram ? (udp_pending(f->sock) ? 1 : 0) : (tcp_pending(f->sock) & 1);
             return copy_out(a3, &n, 4);
         }
+        if (a2 == 0x541B && (t == FD_PIPE || t == FD_SPAIR || t == FD_FILE)) {
+            /* FIONREAD on a pipe, a local connection (127.0.0.1, AF_UNIX, socketpair) or a file:
+             * the bytes waiting. Firefox's sockets ask it on every read (PR_Available); ENOTTY
+             * made its connection to tor's control port fail at once. */
+            lx_fd_t *f = &L->fd[a1];
+            int64_t n = 0;
+            if (t == FD_FILE) {
+                int64_t pos = vfs_lseek(f->vfd, 0, 1), size = vfs_size(f->path);
+                n = pos >= 0 && size > pos ? size - pos : 0;
+            } else if (f->pipe >= 0) n = g_pipe[f->pipe].count;
+            int v = n > 0x7FFFFFFF ? 0x7FFFFFFF : (int)n;
+            return copy_out(a3, &v, 4);
+        }
+        if (a2 == 0x5411 && (t == FD_SOCK || t == FD_SPAIR || t == FD_PIPE)) { int v = 0; return copy_out(a3, &v, 4); }   /* TIOCOUTQ: all sent */
         if (t != FD_STDIN && t != FD_STDOUT) return -ENOTTY;
         if (a2 == 0x5401) {                                 /* TCGETS: struct termios (kernel layout, 36 bytes) */
             uint8_t tio[36] = { 0 };
@@ -3725,6 +5077,35 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         if (sp) return 0;
         return (vfs_exists(jp) || vfs_is_dir(jp) || !strcmp(jp, LX_ROOT)) ? 0 : -ENOENT;
     }
+    case 187: {                                             /* readahead: a hint; the layer reads files directly */
+        if ((int64_t)a2 < 0) return -EINVAL;
+        if (a1 >= LX_FDS || L->fd[a1].type == FD_FREE) return -EBADF;
+        if (L->fd[a1].type != FD_FILE && L->fd[a1].type != FD_FATFILE) return -EINVAL;
+        if ((L->fd[a1].flags & 3) == 1) return -EBADF;       /* not open for reading */
+        return 0;                                           /* valid request, no separate page cache to warm */
+    }
+    case 149: case 150: case 325: {                        /* mlock, munlock, mlock2 */
+        if (nr == 325 && (a3 & ~1ULL)) return -EINVAL;       /* MLOCK_ONFAULT */
+        return vm_lock_range(L->space, a1, a2, nr != 150, nr == 325 && (a3 & 1)) == 0 ? 0 : -ENOMEM;
+    }
+    case 151: {                                             /* mlockall */
+        if ((a1 & ~7ULL) || !(a1 & 3)) return -EINVAL;       /* MCL_CURRENT/FUTURE/ONFAULT */
+        return vm_lock_all(L->space, (a1 & 1) != 0, (a1 & 2) != 0, (a1 & 4) != 0) == 0 ? 0 : -ENOMEM;
+    }
+    case 152: vm_unlock_all(L->space); return 0;             /* munlockall */
+    case 239: {                                             /* get_mempolicy: this layer has one default NUMA node */
+        if (a5 & ~4ULL) return -EINVAL;                     /* MPOL_F_MEMS_ALLOWED is the only supported flag */
+        if (a1 && !uok(a1, sizeof(int), 1)) return -EFAULT;
+        if (a3 > 65536) return -EINVAL;
+        if (a2 && a3) {
+            size_t bytes = ((size_t)a3 + 63) / 64 * sizeof(uint64_t);
+            if (!uok(a2, bytes, 1)) return -EFAULT;
+            memset((void *)a2, 0, bytes);
+            if (a5 & 4) *(uint64_t *)a2 = 1;                 /* node 0 is the sole available node */
+        }
+        if (a1) *(int *)a1 = 0;                             /* MPOL_DEFAULT */
+        return 0;
+    }
     case 24: { int h = lx_release(); kthread_yield(); lx_reacquire(h); return 0; }   /* sched_yield */
     case 32: case 33: case 292: {                           /* dup, dup2, dup3 */
         if (a1 >= LX_FDS || L->fd[a1].type == FD_FREE) return -EBADF;
@@ -3741,7 +5122,15 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         case 0: case 1030: { int n = fd_alloc(L, (int)a3); if (n < 0) return n; fd_copy(&L->fd[n], &L->fd[a1]); L->fd[n].cloexec = a2 == 1030; return n; }
         case 1: return L->fd[a1].cloexec;
         case 2: L->fd[a1].cloexec = a3 & 1; return 0;
-        case 3: return L->fd[a1].flags & ~0x80000;
+        case 3: {                                           /* F_GETFL, with the real access mode */
+            const lx_fd_t *g = &L->fd[a1];
+            int fl = g->flags & ~0x80000;
+            /* glibc's fdopen(fd, "w") checks it: a pipe's write end said
+             * O_RDONLY, so the X server's keymap pipe to xkbcomp failed */
+            if (g->type == FD_PIPE) fl = (fl & ~3) | (g->pipe_wr ? 1 : 0);
+            else if (g->type == FD_STDIN || g->type == FD_STDOUT) fl = (fl & ~3) | 2;    /* a terminal: O_RDWR */
+            return fl;
+        }
         case 5: case 36:                                    /* F_GETLK, F_OFD_GETLK: nothing else holds a lock */
             if (!uok(a3, 2, 1)) return -EFAULT;
             *(int16_t *)a3 = 2;                             /* l_type = F_UNLCK */
@@ -3796,7 +5185,7 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         return 0;
     }
     case 115: return 0;                                     /* getgroups */
-    case 95: return 022;                                    /* umask */
+    case 95: { uint32_t was = L->umask; L->umask = (uint32_t)a1 & 0777; return was; }   /* umask */
     case 60: case 231: {                                    /* exit, exit_group */
         lx_thread_t *t = lx_thread_of(kthread_current_pid());
         if (nr == 60 && t) lx_thread_exit(L, t, (int)(a1 & 0xFF));   /* one thread ends */
@@ -3881,9 +5270,12 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         }
         lx_path_f(L, d2, lp, jp2, 0);
         if (vfs_is_private(jp) || vfs_is_private(jp2)) return -EACCES;
-        if (vfs_exists(jp2) && !vfs_is_dir(jp2)) vfs_delete(jp2);
+        if (vfs_exists(jp2) && !vfs_is_dir(jp2)) { vfs_delete(jp2); perm_forget(jp2); }
         if (vfs_rename(jp, jp2) != 0) return -ENOENT;
+        perm_moved(jp, jp2);
         fmap_forget(jp);                                    /* its shared mapping belongs to the old name */
+        pc_forget(jp);
+        pc_forget(jp2);
         ino_event(jp, IN_MOVED_FROM);
         ino_event(jp2, IN_MOVED_TO);
         return 0;
@@ -3894,17 +5286,41 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         if (vfs_is_private(jp)) return -EACCES;
         if (vfs_exists(jp) || vfs_is_dir(jp)) return -EEXIST;
         if (vfs_mkdir(jp) != 0) return -ENOENT;
+        perm_created(L, jp, ((uint32_t)(nr == 83 ? a2 : a3) & 07777) & ~L->umask, 1);
         ino_event(jp, IN_CREATE | IN_ISDIR);
         return 0;
     case 132: case 235: case 280: {                         /* utime, utimes, utimensat */
-        /* KryzenFS keeps no per-file times a program can set: succeed for an
-         * existing file (touch, tar, cp -p, pip all call these) */
-        uint64_t pa = nr == 280 ? a2 : a1;
-        if (!pa) return 0;                                  /* utimensat(fd, NULL, ...) */
-        if (ustr(lp, sizeof(lp), pa)) return -EFAULT;
-        if (lx_is_link(L, nr == 280 ? (int)a1 : -100, lp, jp2)) return 0;
-        lx_path(L, nr == 280 ? (int)a1 : -100, lp, jp);
-        return vfs_exists(jp) || vfs_is_dir(jp) ? 0 : -ENOENT;
+        /* KryzenFS keeps one time per file (the change time): this sets it
+         * (touch, tar, cp -p, pip, dpkg). Access times are not kept. */
+        uint64_t pa = nr == 280 ? a2 : a1, tp = nr == 280 ? a3 : a2;
+        if (!pa) {                                          /* utimensat(fd, NULL, ...) = futimens */
+            int fd = (int)a1;
+            if (fd < 0 || fd >= LX_FDS || L->fd[fd].type != FD_FILE) return fd >= 0 && fd < LX_FDS && L->fd[fd].type != FD_FREE ? 0 : -EBADF;
+            snprintf(jp, sizeof(jp), "%s", L->fd[fd].path);
+        } else {
+            if (ustr(lp, sizeof(lp), pa)) return -EFAULT;
+            if (lx_is_link(L, nr == 280 ? (int)a1 : -100, lp, jp2) && nr == 280 && (a4 & 0x100)) return 0;   /* AT_SYMLINK_NOFOLLOW */
+            lx_path(L, nr == 280 ? (int)a1 : -100, lp, jp);
+            if (!vfs_exists(jp) && !vfs_is_dir(jp)) return -ENOENT;
+        }
+        int64_t t = -1;                                     /* -1: now, -2: leave it */
+        if (tp) {
+            int64_t v[4];
+            if (nr == 132) { if (!uok(tp, 16, 0)) return -EFAULT; memcpy(v, (const void *)tp, 16); t = v[1]; }   /* utimbuf: actime, modtime */
+            else {
+                if (!uok(tp, 32, 0)) return -EFAULT;                                              /* timeval[2] / timespec[2] */
+                memcpy(v, (const void *)tp, 32);
+                t = v[2];
+                if (nr == 280 && v[3] == ((1L << 30) - 1)) t = -1;                                /* UTIME_NOW */
+                else if (nr == 280 && v[3] == ((1L << 30) - 2)) t = -2;                           /* UTIME_OMIT */
+            }
+        }
+        if (t == -2) return 0;
+        if (t == -1) t = lx_now_cs() / 100;
+        if (t < 0) t = 0;
+        if (t > 0xFFFFFFFFLL) t = 0xFFFFFFFFLL;
+        vfs_set_mtime(jp, (uint32_t)t);
+        return 0;
     }
     case 86: case 265: {                                    /* link, linkat: a copy (no hard links on KryzenFS) */
         if (ustr(lp, sizeof(lp), nr == 86 ? a1 : a2)) return -EFAULT;
@@ -3961,7 +5377,9 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         if (want_dir && vfs_count_children(jp) > 0) return -ENOTEMPTY;
         if (vfs_delete(jp) != 0) return -ENOENT;
         hardlink_forget(jp);
+        perm_forget(jp);
         fmap_forget(jp);                                    /* a new file there starts afresh */
+        pc_forget(jp);
         ino_event(jp, IN_DELETE | (want_dir ? IN_ISDIR : 0));
         ino_event(jp, IN_DELETE_SELF);
         return 0;
@@ -3984,6 +5402,7 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
             else if (pf->type == FD_SHM) snprintf(v, sizeof(v), "/%s (deleted)", pf->path[0] ? pf->path : "memfd:");
             else if (pf->type == FD_STDIN || pf->type == FD_STDOUT) snprintf(v, sizeof(v), "/dev/pts/0");
             else if (pf->type == FD_NULL) snprintf(v, sizeof(v), "/dev/null");
+            else if (pf->type == FD_LINK) snprintf(v, sizeof(v), "%s", pf->path);
             else snprintf(v, sizeof(v), "anon_inode:[%s]", pf->type == FD_EPOLL ? "eventpoll" : pf->type == FD_EVENT ? "eventfd" : "?");
         }
         else if ((t = lx_is_link(L, nr == 89 ? -100 : (int)a1, lp, jp2))) snprintf(v, sizeof(v), "%s", t);
@@ -3992,7 +5411,40 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         int64_t r = copy_out(buf, v, l);
         return r ? r : (int64_t)l;
     }
-    case 90: case 91: case 92: case 93: case 94: case 268: case 260: return 0;   /* chmod, fchmod, chown ... */
+    case 90: case 91: case 268: case 452:                   /* chmod, fchmod, fchmodat, fchmodat2 */
+    case 92: case 93: case 94: case 260: {                  /* chown, fchown, lchown, fchownat */
+        int is_chmod = nr == 90 || nr == 91 || nr == 268 || nr == 452;
+        int by_fd = nr == 91 || nr == 93;
+        int path_arg = nr == 90 || nr == 92 || nr == 94 ? 1 : 2;           /* *at: dirfd first */
+        int dirfd = path_arg == 2 ? (int)a1 : -100;
+        uint64_t flags = nr == 452 ? a4 : nr == 260 ? a5 : nr == 94 ? 0x100 : 0;
+        uint64_t v1 = path_arg == 1 || by_fd ? a2 : a3, v2 = path_arg == 1 || by_fd ? a3 : a4;
+        if (!by_fd) {
+            if (ustr(lp, sizeof(lp), path_arg == 1 ? a1 : a2)) return -EFAULT;
+            if (!lp[0] && (flags & 0x1000)) by_fd = 1;      /* AT_EMPTY_PATH: the dirfd itself */
+            else if (!lp[0]) return -ENOENT;
+        }
+        if (by_fd) {
+            int fd = (int)a1;
+            if (fd < 0 || fd >= LX_FDS || L->fd[fd].type == FD_FREE) return -EBADF;
+            lx_fd_t *f = &L->fd[fd];
+            if (f->type != FD_FILE && f->type != FD_DIR && f->type != FD_FATFILE) return 0;   /* pipes, sockets ... */
+            snprintf(jp, sizeof(jp), "%s", f->path);
+        } else {
+            if ((flags & 0x100) && lx_is_link(L, dirfd, lp, jp2)) return is_chmod ? -EOPNOTSUPP : 0;   /* a link has no mode of its own */
+            if (lx_path(L, dirfd, lp, jp)) return 0;        /* /dev/null and friends */
+            if (strcmp(jp, LX_ROOT) && !vfs_exists(jp) && !vfs_is_dir(jp)) return -ENOENT;
+        }
+        if (vfs_is_private(jp)) return -EACCES;
+        if (!strncmp(jp, LX_ROOT "/proc", strlen(LX_ROOT "/proc")) && (!jp[strlen(LX_ROOT "/proc")] || jp[strlen(LX_ROOT "/proc")] == '/'))
+            return -EPERM;
+        if (is_chmod) { perm_set(L, jp, (int)(v1 & 07777), -1, -1); return 0; }
+        int64_t nu = (int32_t)(uint32_t)v1 == -1 ? -1 : (int64_t)(uint32_t)v1;
+        int64_t ng = (int32_t)(uint32_t)v2 == -1 ? -1 : (int64_t)(uint32_t)v2;
+        if (L->uid != 0 && ((nu >= 0 && (uint32_t)nu != L->uid) || (ng >= 0 && (uint32_t)ng != L->gid))) return -EPERM;   /* only root gives files away */
+        if (nu >= 0 || ng >= 0) perm_set(L, jp, -1, nu, ng);
+        return 0;
+    }
     case 76: case 77: {                                     /* truncate, ftruncate */
         const char *p;
         if (nr == 76) { if (ustr(lp, sizeof(lp), a1)) return -EFAULT; lx_path(L, -100, lp, jp); p = jp; }
@@ -4003,6 +5455,7 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         }
         if ((int64_t)a2 < 0) return -EINVAL;
         { int fm = fmap_find(p); if (fm >= 0) shm_resize(g_fmap[fm].shm, a2); }   /* its shared mapping follows */
+        pc_forget(p);
         if (!fatfs_owns(p)) return vfs_truncate(p, a2) == 0 ? 0 : (vfs_exists(p) ? -EIO : -ENOENT);   /* any size */
         long size = vfs_size(p);
         if (size < 0) return -ENOENT;
@@ -4067,6 +5520,22 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         diskfs_stats_t ds;
         uint64_t type = 0xEF53, bsize = 4096, blocks = 0, bfree = 0;
         if (diskfs_get_stats(&ds) == 0) { blocks = ds.total_bytes / 4096; bfree = (ds.total_bytes - ds.used_bytes) / 4096; }
+        {   /* the file system kind of the path: systemd checks /proc is proc */
+            const char *where = NULL;
+            if (nr == 137) {
+                if (ustr(lp, sizeof(lp), a1)) return -EFAULT;
+                lx_path(L, -100, lp, jp);
+                where = jp;
+            } else if ((int)a1 >= 0 && (int)a1 < LX_FDS && L->fd[(int)a1].type != FD_FREE) where = L->fd[(int)a1].path;
+            else return -EBADF;
+            size_t rl = strlen(LX_ROOT);
+            if (where && !strncmp(where, LX_ROOT, rl)) {
+                const char *r = where + rl;
+                if (!strncmp(r, "/proc", 5) && (!r[5] || r[5] == '/')) type = 0x9FA0;                 /* PROC_SUPER_MAGIC */
+                else if (!strncmp(r, "/sys", 4) && (!r[4] || r[4] == '/')) type = 0x62656572;         /* SYSFS_MAGIC */
+                else if (!strncmp(r, "/dev", 4) && (!r[4] || r[4] == '/')) type = 0x01021994;         /* TMPFS_MAGIC (devtmpfs) */
+            }
+        }
         memcpy(s, &type, 8); memcpy(s + 8, &bsize, 8); memcpy(s + 16, &blocks, 8); memcpy(s + 24, &bfree, 8); memcpy(s + 32, &bfree, 8);
         uint64_t namelen = 255;
         memcpy(s + 64, &namelen, 8);
@@ -4075,12 +5544,36 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
     case 158:                                               /* arch_prctl */
         if (a1 == 0x1002) { proc_set_fs_base(a2); return 0; }             /* ARCH_SET_FS */
         if (a1 == 0x1003) { uint64_t v = proc_get_fs_base(); return copy_out(a2, &v, 8); }
+        if (a1 == 0x1001) {                                 /* ARCH_SET_GS: Firefox's wasm sandboxes address their memory through GS */
+            if (a2 >> 47) return -EPERM;                    /* only user addresses */
+            proc_set_gs_base(a2);
+            return 0;
+        }
+        if (a1 == 0x1004) { uint64_t v = proc_get_gs_base(); return copy_out(a2, &v, 8); }   /* ARCH_GET_GS */
         return -EINVAL;
     case 218: {                                             /* set_tid_address */
         lx_thread_t *t = lx_thread_of(kthread_current_pid());
         if (t) t->clear_tid = a1; else L->clear_tid = a1;
         return kthread_current_pid();
     }
+    case 125: {                                             /* capget(header, data): root has every capability */
+        if (!uok(a1, 8, 1)) return -EFAULT;
+        uint32_t *hdr = (uint32_t *)a1;
+        if (hdr[0] != 0x19980330 && hdr[0] != 0x20071026 && hdr[0] != 0x20080522) {
+            hdr[0] = 0x20080522;                            /* _LINUX_CAPABILITY_VERSION_3 */
+            return a2 ? -EINVAL : 0;
+        }
+        if (!a2) return 0;
+        int words = hdr[0] == 0x19980330 ? 1 : 2;
+        if (!uok(a2, (uint64_t)words * 12, 1)) return -EFAULT;
+        uint32_t *d = (uint32_t *)a2;
+        for (int i = 0; i < words; i++) {
+            uint32_t all = L->uid == 0 ? (i ? 0x1FFu : 0xFFFFFFFFu) : 0;
+            d[i * 3] = all; d[i * 3 + 1] = all; d[i * 3 + 2] = 0;
+        }
+        return 0;
+    }
+    case 126: return 0;                                     /* capset: accepted (nothing to drop here) */
     case 273: return 0;                                     /* set_robust_list */
     case 334: return -ENOSYS;                               /* rseq: optional */
     case 202: {                                             /* futex(uaddr, op, val, timeout, uaddr2, val3) */
@@ -4113,9 +5606,16 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
             int held = lx_release();
             uint64_t start = g_kstate.uptime_ticks;
             int64_t r = 0;
+            if (L->trace) terminal_printf("[LXT] %u/%u: futex wait 0x%llx for %u\n", L->pid, kthread_current_pid(),
+                                          (unsigned long long)a1, (unsigned)a3);
             for (;;) {
                 f = lx_cli();
                 if (g_fw[w].woken) { lx_sti(f); break; }
+                /* The word changed without a wake reaching us: return (a
+                 * spurious wake, which Linux allows and glibc re-checks)
+                 * rather than sleep for ever - pthread_join of a thread
+                 * that has ended must not hang on a missed wake. */
+                if (uok(a1, 4, 0) && *(volatile uint32_t *)a1 != (uint32_t)a3) { lx_sti(f); break; }
                 int64_t left = limit < 0 ? 50 : limit - (int64_t)(g_kstate.uptime_ticks - start);
                 if (left <= 0) { lx_sti(f); r = -ETIMEDOUT_; break; }
                 if (lx_signal_pending(L)) { lx_sti(f); r = -EINTR; break; }
@@ -4168,6 +5668,52 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
     }
     case 203: return 0;                                     /* sched_setaffinity */
     case 140: case 141: return 0;                           /* getpriority, setpriority */
+    /* Scheduling policy: everything runs as SCHED_OTHER (0), at priority 0.
+     * Firefox asks about its threads (sched_getparam, sched_getscheduler). */
+    case 142: case 143:                                     /* sched_setparam, sched_getparam */
+        if (!a2) return -EINVAL;
+        if (!uok(a2, 4, nr == 143)) return -EFAULT;
+        if (nr == 143) { *(int *)a2 = 0; return 0; }
+        return *(const int *)a2 == 0 ? 0 : -EINVAL;
+    case 144: {                                             /* sched_setscheduler */
+        int pol = (int)a2 & ~0x40000000;                    /* SCHED_RESET_ON_FORK */
+        if (pol == 0 || pol == 3 || pol == 5) return 0;     /* OTHER, BATCH, IDLE */
+        return pol == 1 || pol == 2 ? -EPERM : -EINVAL;     /* FIFO, RR: real time is not offered */
+    }
+    case 145: return 0;                                     /* sched_getscheduler: SCHED_OTHER */
+    case 314: {                                             /* sched_setattr(pid, attr, flags) */
+        uint32_t pid = (uint32_t)a1;
+        if (a3 != 0) return -EINVAL;
+        if (pid && pid != L->pid) return proc_lx(pid) ? -EPERM : -ESRCH_;
+        if (!uok(a2, 48, 0)) return -EFAULT;
+        lx_sched_attr_t attr;
+        memset(&attr, 0, sizeof(attr));
+        memcpy(&attr, (const void *)a2, 48);
+        if (attr.size < 48 || attr.size > sizeof(attr)) return -E2BIG_;
+        if (attr.size > 48) {
+            if (!uok(a2, attr.size, 0)) return -EFAULT;
+            memcpy((uint8_t *)&attr + 48, (const uint8_t *)a2 + 48, attr.size - 48);
+        }
+        if (attr.policy != 0 && attr.policy != 3 && attr.policy != 5) return -EOPNOTSUPP;
+        if ((attr.flags & ~1ULL) || attr.priority || attr.runtime || attr.deadline || attr.period)
+            return -EOPNOTSUPP;
+        return 0;                                           /* OTHER/BATCH/IDLE share the OS scheduler */
+    }
+    case 315: {                                             /* sched_getattr(pid, attr, size, flags) */
+        uint32_t pid = (uint32_t)a1;
+        if (a4 != 0) return -EINVAL;
+        if (pid && pid != L->pid) return proc_lx(pid) ? -EPERM : -ESRCH_;
+        if (a3 < 48) return -E2BIG_;
+        if (a3 > 4096) return -E2BIG_;
+        size_t copy = a3 < sizeof(lx_sched_attr_t) ? (size_t)a3 : sizeof(lx_sched_attr_t);
+        if (!uok(a2, copy, 1)) return -EFAULT;
+        lx_sched_attr_t attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.size = sizeof(attr);
+        return copy_out(a2, &attr, copy);
+    }
+    case 146: return (a1 == 1 || a1 == 2) ? 99 : (a1 == 0 || a1 == 3 || a1 == 5) ? 0 : -EINVAL;   /* sched_get_priority_max */
+    case 147: return (a1 == 1 || a1 == 2) ? 1 : (a1 == 0 || a1 == 3 || a1 == 5) ? 0 : -EINVAL;    /* sched_get_priority_min */
     case 318: {                                             /* getrandom */
         if (!uok(a1, a2, 1)) return -EFAULT;
         crypto_random((void *)a1, (size_t)a2);
@@ -4202,6 +5748,7 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         /* wait4(pid, *status, options, *rusage); waitid(idtype, id, *info, options) */
         int32_t want = nr == 61 ? (int32_t)(int64_t)a1 : (a1 == 0 ? -1 : (int32_t)(int64_t)a2);
         int nohang = (int)(nr == 61 ? a3 : a4) & 1;
+        if (nr == 247 && (a4 & 0x01000000)) nohang |= PROC_WAIT_PEEK;   /* WNOWAIT: Go waits so, then calls wait4 */
         uint32_t cpid = 0; int code = 0;
         int r = LX_WAIT(proc_wait_child(L->pid, want, nohang, &cpid, &code));
         if (r < 0 && L->nthreads)                           /* a child started by another thread */
@@ -4502,6 +6049,7 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
                 lx_path(L, -100, key, jk);
                 if (vfs_exists(jk) || vfs_is_dir(jk)) return -EADDRINUSE_;
                 vfs_write_file(jk, "", 0);
+                perm_mark_socket(L, jk);                    /* stat says S_IFSOCK: a server left behind is recognised and cleared */
             }
             snprintf(L->fd[a1].path, sizeof(L->fd[a1].path), "%s", key);
             return 0;
@@ -4619,9 +6167,9 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         if (ustr(lp, sizeof(lp), a2)) return -EFAULT;
         int64_t r;
         const char *t;
-        if (!lp[0] && (a3 & 0x1000)) r = (int)a1 == -100 ? stat_path(L->cwd, 0, &st) : stat_fd(L, (int)a1, &st);
+        if (!lp[0] && (a3 & 0x1000)) r = (int)a1 == -100 ? stat_path(L, L->cwd, 0, &st) : stat_fd(L, (int)a1, &st);
         else if ((a3 & 0x100) && (t = lx_is_link(L, (int)a1, lp, jp2))) { stat_link(jp2, t, &st); r = 0; }
-        else { int sp = lx_path(L, (int)a1, lp, jp); r = stat_path(jp, sp, &st); }
+        else { int sp = lx_path(L, (int)a1, lp, jp); r = stat_path(L, jp, sp, &st); }
         if (r) return r;
         uint8_t sx[256];
         memset(sx, 0, sizeof(sx));
@@ -4630,6 +6178,9 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         memcpy(sx + 0, &mask, 4);
         memcpy(sx + 4, &blksize, 4);
         memcpy(sx + 16, &nlink, 4);
+        uint32_t suid = st.uid, sgid = st.gid;
+        memcpy(sx + 20, &suid, 4);
+        memcpy(sx + 24, &sgid, 4);
         memcpy(sx + 28, &mode, 2);
         memcpy(sx + 32, &st.ino, 8);
         memcpy(sx + 40, &st.size, 8);
@@ -4661,7 +6212,7 @@ static int64_t lx_syscall(lx_proc_t *L, uint64_t nr, uint64_t a1, uint64_t a2, u
         if (pi < 0) { L->fd[rfd].type = FD_FREE; return -ENFILE; }
         int nonblk = flags & 0x800, clo = (flags & 0x80000) ? 1 : 0;
         L->fd[rfd] = (lx_fd_t){ .type = FD_PIPE, .pipe = pi, .pipe_wr = 0, .cloexec = clo, .flags = nonblk };
-        L->fd[wfd] = (lx_fd_t){ .type = FD_PIPE, .pipe = pi, .pipe_wr = 1, .cloexec = clo, .flags = nonblk };
+        L->fd[wfd] = (lx_fd_t){ .type = FD_PIPE, .pipe = pi, .pipe_wr = 1, .cloexec = clo, .flags = nonblk | 1 };   /* O_WRONLY */
         ((int *)a1)[0] = rfd;
         ((int *)a1)[1] = wfd;
         return 0;
@@ -4681,7 +6232,7 @@ static const char *const g_std_groups[] = {
     "news:x:9:", "uucp:x:10:", "man:x:12:", "proxy:x:13:", "kmem:x:15:", "dialout:x:20:", "fax:x:21:", "voice:x:22:",
     "cdrom:x:24:", "floppy:x:25:", "tape:x:26:", "sudo:x:27:", "audio:x:29:", "dip:x:30:", "www-data:x:33:",
     "backup:x:34:", "operator:x:37:", "list:x:38:", "irc:x:39:", "src:x:40:", "shadow:x:42:", "utmp:x:43:",
-    "video:x:44:", "sasl:x:45:", "plugdev:x:46:", "staff:x:50:", "games:x:60:", "users:x:100:", "owner:x:1000:", "nogroup:x:65534:",
+    "video:x:44:", "sasl:x:45:", "plugdev:x:46:", "staff:x:50:", "games:x:60:", "users:x:100:", "crontab:x:105:", "owner:x:1000:", "nogroup:x:65534:",
 };
 static const char *const g_std_users[] = {
     "root:x:0:0:root:/root:/bin/sh", "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin", "bin:x:2:2:bin:/bin:/usr/sbin/nologin",
@@ -4768,6 +6319,14 @@ void linux_install_root(void)
             p = *eol ? eol + 1 : eol;
         }
         vfs_delete(from);
+    }
+    /* /tmp starts empty at every start, as it does on Linux (a tmpfs, or
+     * cleaned at boot): what programs left there is from a session that is
+     * over, and some of it misleads the next one (the lock and socket of an
+     * X server, LibreOffice's single-instance pipe, half-written files). */
+    if (vfs_is_dir(LX_ROOT "/tmp") && vfs_count_children(LX_ROOT "/tmp") > 0) {
+        vfs_delete(LX_ROOT "/tmp");
+        terminal_puts("[LINUX] /tmp emptied for the new session\n");
     }
     static const char *const dirs[] = { "", "/usr", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu",
                                         "/usr/share", "/usr/local", "/usr/local/bin", "/usr/local/sbin", "/etc", "/etc/apt", "/etc/dpkg", "/etc/dpkg/dpkg.cfg.d",

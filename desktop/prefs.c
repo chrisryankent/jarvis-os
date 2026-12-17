@@ -32,7 +32,11 @@ static const char *const PO_FIT[] = { "fill", "fit", "stretch", "center", "tile"
 static const char *const PO_ALIGN[] = { "center", "left" };
 static const char *const PO_MOUSE[] = { "slow", "normal", "fast", "fastest" };
 static const char *const PO_VOICE[] = { "male", "female" };
-static const char *const PO_PROVIDER[] = { "openai", "google", "custom", "groq", "ollama" };
+static const char *const PO_DATE[] = { "day_month", "month_day", "iso", "dd/mm/yyyy", "mm/dd/yyyy" };
+static const char *const PO_PLAN[] = { "balanced", "power_saver", "high_performance" };
+/* Preserve stored ids: slots 0-3 all mean Gemini; slot 4 is local Ollama. */
+static const char *const PO_PROVIDER[] = { "gemini", "gemini", "gemini", "gemini", "ollama" };
+static const char *const PO_CFILTER[] = { "grayscale", "inverted", "grayscale_inverted", "deuteranopia", "protanopia", "tritanopia" };
 void desktop_assistant_changed(int announce);   /* desktop_init.c */
 
 static const pref_t g_prefs[] = {
@@ -41,10 +45,12 @@ static const pref_t g_prefs[] = {
     { "night_light",      PK_BOOL, 0, 1, 0, NULL, 0, "Warmer colours that are easier on the eyes at night" },
     { "night_light_strength", PK_INT, 0, 100, 50, NULL, 0, "How warm the night light is" },
     { "night_light_auto", PK_BOOL, 0, 1, 0, NULL, 0, "Turn the night light on from 19:00 to 07:00" },
+    { "color_filter",     PK_BOOL, 0, 1, 0, NULL, 0, "Colour filter for colour blindness or less colour (Win+Ctrl+C)" },
+    { "color_filter_type", PK_ENUM, 0, 0, 0, PO_CFILTER, 6, "Which colour filter: grayscale, inverted, grayscale_inverted, deuteranopia (red-green, green weak), protanopia (red-green, red weak), tritanopia (blue-yellow)" },
     { "resolution",       PK_TEXT, 0, 0, 0, NULL, 0, "Screen resolution, e.g. 1280x720 (see 'display modes')" },
     { "screen_off_min",   PK_INT,  0, 240, 0, NULL, 0, "Turn the screen off after this many idle minutes (0 = never)" },
     /* Personalization */
-    { "theme",            PK_ENUM, 0, 0, 0, PO_THEME, 3, "Colour mode" },
+    { "theme",            PK_ENUM, 0, 2, 1, PO_THEME, 3, "Colour mode" },
     { "accent",           PK_ENUM, 0, 0, 0, PO_ACCENT, 7, "Accent colour" },
     { "wallpaper",        PK_TEXT, 0, 0, 0, NULL, 0, "kryzen, bloom, aurora, mountains, dunes, night, waves, solid, or a picture file path" },
     { "wallpaper_fit",    PK_ENUM, 0, 0, 0, PO_FIT, 5, "How a picture wallpaper fills the screen" },
@@ -64,23 +70,33 @@ static const pref_t g_prefs[] = {
     { "mouse_swap",       PK_BOOL, 0, 1, 0, NULL, 0, "Swap the left and right mouse buttons" },
     { "scroll_lines",     PK_INT,  1, 10, 3, NULL, 0, "Lines to scroll per mouse-wheel notch" },
     { "autoplay",         PK_BOOL, 0, 1, 1, NULL, 0, "Open This PC when a USB drive is plugged in" },
+    { "double_click_ms",  PK_INT, 200, 900, 500, NULL, 0, "Double-click speed: the longest gap between the two clicks, in ms" },
+    /* Keyboard and region */
+    { "key_repeat_delay", PK_INT, 250, 1000, 500, NULL, 0, "How long a key is held before it starts repeating, in ms" },
+    { "key_repeat_rate",  PK_INT, 2, 30, 30, NULL, 0, "How fast a held key repeats, in characters a second" },
+    { "kbd_layout",       PK_TEXT, 0, 0, 0, NULL, 0, "Keyboard layout: us, uk, de, fr, es ... (see Control Panel > Region)" },
+    { "date_format",      PK_ENUM, 0, 0, 0, PO_DATE, 5, "How dates are written: day_month (Wed 9 Dec 2026), month_day, iso (2026-12-09), dd/mm/yyyy, mm/dd/yyyy" },
+    { "week_starts_monday", PK_BOOL, 0, 1, 0, NULL, 0, "The calendar's weeks start on Monday (otherwise Sunday)" },
+    /* Power */
+    { "power_plan",       PK_ENUM, 0, 0, 0, PO_PLAN, 3, "Power plan: balanced, power_saver (dimmer, screen off after 2 min) or high_performance (screen stays on)" },
     /* System */
     { "dnd",              PK_BOOL, 0, 1, 0, NULL, 0, "Do not disturb: hide notification pop-ups" },
+    { "notify_seconds",   PK_INT,  0, 300, 0, NULL, 0, "Keep notification pop-ups on screen at least this many seconds (0 = the sender decides)" },
+    { "snap_windows",     PK_BOOL, 0, 1, 1, NULL, 0, "Snap windows: dragging a window to a screen edge fills half or all of the screen" },
     { "lock_after_min",   PK_INT,  0, 240, 0, NULL, 0, "Lock after this many idle minutes (0 = never)" },
     { "airplane",         PK_BOOL, 0, 1, 0, NULL, 0, "Airplane mode: stop all network traffic" },
     { "device_name",      PK_TEXT, 0, 0, 0, NULL, 0, "Name of this PC" },
     { "narrator",         PK_BOOL, 0, 1, 0, NULL, 0, "Read notifications aloud" },
     /* Assistant: off until the user turns it on */
     { "ai_enabled",       PK_BOOL, 0, 1, 0, NULL, 0, "The AI: on gives it control of apps, files, settings and resources; off, the OS runs on its own" },
-    { "ai_name",          PK_TEXT, 0, 0, 0, NULL, 0, "The AI's name, also the word you say before a voice command" },
+    { "ai_name",          PK_TEXT, 0, 0, 0, NULL, 0, "The AI's name for greetings; saying it before a voice command is optional" },
     { "ai_voice",         PK_ENUM, 0, 0, 0, PO_VOICE, 2, "The AI's voice" },
     { "voice_input",      PK_BOOL, 0, 1, 0, NULL, 0, "Voice commands: the AI listens to the microphone" },
-    { "ai_online",        PK_BOOL, 0, 1, 0, NULL, 0, "Use an online model when this PC is connected (the built-in model answers otherwise)" },
-    { "ai_online_provider", PK_ENUM, 0, 0, 0, PO_PROVIDER, 5, "Model provider: openai, google (Gemini), groq, custom (OpenAI-compatible address) or ollama (a model on this PC)" },
-    { "ai_online_voice",  PK_TEXT, 0, 0, 0, NULL, 0, "Online voice name (empty = chosen from the male/female setting)" },
+    { "ai_online",        PK_BOOL, 0, 1, 1, NULL, 0, "Use Gemini when this PC is connected (the built-in model answers otherwise)" },
+    { "ai_online_provider", PK_ENUM, 0, 0, 0, PO_PROVIDER, 5, "Online model: Gemini; or Ollama for a local model" },
+    { "ai_online_voice",  PK_TEXT, 0, 0, 0, NULL, 0, "Gemini voice name (empty = Kore for female or Charon for male)" },
     { "ai_online_model",  PK_TEXT, 0, 0, 0, NULL, 0, "Online model name (empty = chosen from the provider's model list)" },
-    { "ai_online_url",    PK_TEXT, 0, 0, 0, NULL, 0, "Service address for a custom OpenAI-compatible provider, e.g. https://host/v1" },
-    { "ai_online_speech", PK_BOOL, 0, 1, 0, NULL, 0, "The AI hears and speaks with the online provider's voice" },
+    { "ai_online_speech", PK_BOOL, 0, 1, 1, NULL, 0, "Gemini hears and speaks when Voice commands are enabled" },
     { "ai_online_voice_model", PK_TEXT, 0, 0, 0, NULL, 0, "Online voice model (empty = chosen automatically)" },
     { "ai_local",         PK_BOOL, 0, 1, 0, NULL, 0, "Use a local model (Ollama) when no online model can answer, e.g. offline" },
     { "ai_local_url",     PK_TEXT, 0, 0, 0, NULL, 0, "Address of the local model server (empty = http://127.0.0.1:11434/v1, Ollama on this PC)" },
@@ -140,6 +156,7 @@ void prefs_apply_display(void)
 {
     int warm = prefs_night_now() ? setting_get_int("night_light_strength", 50) : 0;
     fb_set_color_filter(setting_get_int("brightness", 100), warm);
+    fb_set_color_mode(setting_get_int("color_filter", 0) ? setting_get_int("color_filter_type", 0) + 1 : 0);
     desktop_invalidate();
 }
 
@@ -210,7 +227,15 @@ int prefs_set(const char *name, const char *value, char *msg, size_t n)
         break;
     case PK_ENUM: {
         int found = -1;
-        for (int i = 0; i < p->nopts; i++)
+        if (!strcmp(p->name, "ai_online_provider")) {
+            if (!strcmp(s, "gemini") || !strcmp(s, "google")) found = 1;
+            else if (!strcmp(s, "ollama")) found = 4;
+            else if (!pref_parse_int(s, &iv) && iv >= 0 && iv < 5) found = iv == 4 ? 4 : 1;
+            if (found < 0) {
+                snprintf(msg, n, "ai_online_provider takes gemini or ollama");
+                return -1;
+            }
+        } else for (int i = 0; i < p->nopts; i++)
             if (!strcmp(s, p->opts[i])) found = i;
         if (found < 0 && !strcmp(p->name, "theme") && (!strcmp(s, "hc") || !strcmp(s, "high contrast"))) found = 2;
         if (found < 0 && !pref_parse_int(s, &iv) && iv >= 0 && iv < p->nopts) found = iv;
@@ -230,7 +255,8 @@ int prefs_set(const char *name, const char *value, char *msg, size_t n)
 
     /* ---- apply ---- */
     const char *nm = p->name;
-    if (!strcmp(nm, "brightness") || !strcmp(nm, "night_light") || !strcmp(nm, "night_light_strength") || !strcmp(nm, "night_light_auto")) {
+    if (!strcmp(nm, "brightness") || !strcmp(nm, "night_light") || !strcmp(nm, "night_light_strength") || !strcmp(nm, "night_light_auto") ||
+        !strcmp(nm, "color_filter") || !strcmp(nm, "color_filter_type")) {
         setting_set_int(nm, iv);
         prefs_apply_display();
     } else if (!strcmp(nm, "resolution")) {
@@ -343,6 +369,29 @@ int prefs_set(const char *name, const char *value, char *msg, size_t n)
     } else if (!strcmp(nm, "device_name")) {
         if (!s[0] || strlen(s) > 30) { snprintf(msg, n, "The PC name must be 1 to 30 characters"); return -1; }
         setting_set(nm, s);
+    } else if (!strcmp(nm, "key_repeat_delay") || !strcmp(nm, "key_repeat_rate")) {
+        setting_set_int(nm, iv);
+        kbd_set_repeat(setting_get_int("key_repeat_delay", 500), setting_get_int("key_repeat_rate", 30));
+    } else if (!strcmp(nm, "kbd_layout")) {
+        int k = kbd_layout_by_id(s);
+        if (k < 0 || strcmp(kbd_layout_id_of(k), s)) {
+            char ids[160] = "";
+            for (int i = 0; i < kbd_layout_count(); i++)
+                snprintf(ids + strlen(ids), sizeof(ids) - strlen(ids), "%s%s", i ? ", " : "", kbd_layout_id_of(i));
+            snprintf(msg, n, "Keyboard layouts: %s", ids);
+            return -1;
+        }
+        kbd_layout_set(k);
+        setting_set(nm, s);
+    } else if (!strcmp(nm, "power_plan")) {
+        /* a plan is a set of the settings below; changing one afterwards keeps the plan's name */
+        static const int screen_off[3] = { 10, 2, 0 }, lock_after[3] = { 0, 5, 0 };
+        setting_set_int(nm, iv);
+        setting_set_int("screen_off_min", screen_off[iv]);
+        if (lock_after[iv] || iv == 2) setting_set_int("lock_after_min", lock_after[iv]);
+        if (iv == 1 && setting_get_int("brightness", 100) > 70) setting_set_int("brightness", 70);
+        if (iv == 2) setting_set_int("brightness", 100);
+        prefs_apply_display();
     } else if (p->kind == PK_TEXT) {
         setting_set(nm, s);
     } else {
@@ -375,6 +424,10 @@ int prefs_get(const char *name, char *out, size_t n)
     if (!strcmp(nm, "wallpaper_color")) { char b[16]; setting_get(nm, b, sizeof(b)); snprintf(out, n, "%s", b[0] ? b : "#204060"); return 0; }
     if (!strcmp(nm, "ai_enabled")) { snprintf(out, n, "%s", assistant_enabled() ? "on" : "off"); return 0; }
     if (!strcmp(nm, "ai_name")) { snprintf(out, n, "%s", assistant_has_name() ? assistant_name() : "(not named yet)"); return 0; }
+    if (!strcmp(nm, "ai_online_provider")) {
+        snprintf(out, n, "%s", setting_get_int(nm, 0) == 4 ? "ollama" : "gemini");
+        return 0;
+    }
     if (!strcmp(nm, "device_name")) { char b[48]; setting_get(nm, b, sizeof(b)); snprintf(out, n, "%s", b[0] ? b : "Kryzen-PC"); return 0; }
     switch (p->kind) {
     case PK_BOOL: snprintf(out, n, "%s", setting_get_int(nm, p->dflt) ? "on" : "off"); break;
@@ -395,6 +448,7 @@ void prefs_describe(char *out, size_t n, int with_help)
         prefs_get(p->name, v, sizeof(v));
         if (p->kind == PK_BOOL) snprintf(allowed, sizeof(allowed), "on/off");
         else if (p->kind == PK_INT) snprintf(allowed, sizeof(allowed), "%d-%d", p->lo, p->hi);
+        else if (!strcmp(p->name, "ai_online_provider")) snprintf(allowed, sizeof(allowed), "gemini/ollama");
         else if (p->kind == PK_ENUM)
             for (int k = 0; k < p->nopts; k++)
                 snprintf(allowed + strlen(allowed), sizeof(allowed) - strlen(allowed), "%s%s", k ? "/" : "", p->opts[k]);

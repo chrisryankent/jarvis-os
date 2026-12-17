@@ -34,6 +34,7 @@ typedef enum {
 typedef struct {
     ui_shell_mode_t mode;
     int initialized;
+    int boot_progress;
     int cursor_x;
     int cursor_y;
     int mic_level;
@@ -394,10 +395,6 @@ static void fs_voice_wave(int cx, int cy, int half_w, int max_h, int level, uint
 }
 
 
-/* 13 px text helpers for dense pages (installer). */
-static void fs_t13(int x, int y, const char *text, uint32_t col) { fb_text(x, y, text, col, FONT_UI); }
-static void fs_fit13(int x, int y, int max_w, const char *text, uint32_t col) { fs_text_fit(x, y, max_w, text, col, FONT_UI); }
-
 /*
  * First boot of an installed system: the Debian packages, Wine and the Tor
  * Browser that travelled inside the media are unpacked and installed now.
@@ -434,6 +431,8 @@ static void draw_first_setup(void)
     if (!msg[0]) snprintf(msg, sizeof(msg), "Preparing the built-in software");
 
     draw_backdrop();
+    int panel_w = W < 820 ? W - 32 : 760;
+    fb_blend_rounded_rect(cx - panel_w / 2, cy - 232, panel_w, 438, 22, 0x00111B31, 225);
     icon_kryzen_logo(cx - 44, cy - 182, 88);
     fs_text_center(0, cy - 86, W, "Getting Kryzen ready", FS_WHITE, FONT_HEADLINE);
     fs_text_center(0, cy - 38, W,
@@ -459,14 +458,17 @@ static void draw_first_setup(void)
     }
     fs_text_center(0, cy + 70, W, msg, FS_WHITE, FONT_UI);
     if (state == LAYERS_FAILED)
-        fs_text_center(0, cy + 100, W, "This step did not finish. You can sign in and retry it from Settings.",
+        fs_text_center(0, cy + 100, W, "Setup stopped. Read the Terminal output, retry now, or continue.",
                        T(DANGER), FONT_UI);
     else
-        fs_text_center(0, cy + 100, W, "Leave the computer on. This runs once.", FS_FAINT, FONT_UI);
+        fs_text_center(0, cy + 100, W, "The packages are on this system already. This setup runs once.", FS_FAINT, FONT_UI);
 
-    {   /* nobody is trapped here: the desktop is usable while it finishes */
+    if (state == LAYERS_FAILED) {
+        fs_secondary(cx - 220, cy + 146, 210, 36, "Retry setup", 1);
+        fs_secondary(cx + 10, cy + 146, 210, 36, "Continue", 1);
+    } else {   /* nobody is trapped here: the desktop is usable while it finishes */
         int bx = cx - 110, by = cy + 146;
-        fs_secondary(bx, by, 220, 36, "Continue without waiting", 1);
+        fs_secondary(bx, by, 220, 36, "Continue while it finishes", 1);
     }
 }
 
@@ -480,9 +482,8 @@ static void draw_loading(void)
     fs_text_center(0, cy - 22, W, "Kryzen OS", FS_WHITE, FONT_HEADLINE);
     fs_text_center(0, cy + 30, W, "Neural Hybrid Desktop  \x80  by Chris Ryan Kent", UI_NEON_CYAN, FONT_UI);
 
-    int progress = 15 + (g_ui.line_count * 12) % 80;
     fb_blend_rounded_rect(cx - 130, cy + 64, 260, 8, 4, 0x00B8C4E8, 50);
-    fb_fill_rounded_rect_grad(cx - 130, cy + 64, 260 * progress / 100, 8, 4, UI_NEON_CYAN, 0x0096D8FF, 255);
+    fb_fill_rounded_rect_grad(cx - 130, cy + 64, 260 * g_ui.boot_progress / 100, 8, 4, UI_NEON_CYAN, 0x0096D8FF, 255);
     fs_text_center(0, cy + 84, W,
                    g_ui.mode == UI_MODE_SETUP ? g_ui.setup_title : g_ui.status, FS_DIM, FONT_UI);
 }
@@ -537,7 +538,19 @@ void ui_shell_show_loading_desktop(void)
 {
     ui_shell_ensure_init();
     g_ui.mode = UI_MODE_LOADING;
-    ui_copy(g_ui.status, sizeof(g_ui.status), "Starting services");
+    if (g_ui.boot_progress < 82) g_ui.boot_progress = 82;
+    ui_copy(g_ui.status, sizeof(g_ui.status), "Starting Kryzen services");
+    ui_shell_draw_frame();
+}
+
+void ui_shell_set_boot_progress(int percent, const char *detail)
+{
+    ui_shell_ensure_init();
+    g_ui.mode = UI_MODE_LOADING;
+    if (percent < g_ui.boot_progress) percent = g_ui.boot_progress;
+    if (percent > 100) percent = 100;
+    g_ui.boot_progress = percent;
+    ui_copy(g_ui.status, sizeof(g_ui.status), detail && detail[0] ? detail : "Starting Kryzen OS");
     ui_shell_draw_frame();
 }
 
@@ -622,10 +635,19 @@ void ui_shell_first_setup_poll(void)
     }
 }
 
-/* "Continue without waiting", and Enter / Escape do the same. */
+/* "Continue while it finishes" (the unpacking goes on in the background), and Enter / Escape do the same. */
 static void ui_shell_first_setup_click(int mx, int my)
 {
     int cx = (int)fb_get_width() / 2, cy = (int)fb_get_height() / 2;
+    char msg[200];
+    if (layers_state(msg, sizeof(msg)) == LAYERS_FAILED) {
+        if (ui_hit(mx, my, cx - 220, cy + 146, 210, 36)) {
+            if (layers_install() == 0) ui_shell_draw_frame();
+            return;
+        }
+        if (ui_hit(mx, my, cx + 10, cy + 146, 210, 36)) ui_shell_after_first_setup();
+        return;
+    }
     if (ui_hit(mx, my, cx - 110, cy + 146, 220, 36)) ui_shell_after_first_setup();
 }
 

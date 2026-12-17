@@ -14,11 +14,11 @@
  *   table blocks       512 file entries of 512 bytes     (path, size, extents)
  *   data blocks        file contents, in up to 14 contiguous extents per file;
  *                      also more file table: when the first 512 entries are
- *                      in use, chunks of 512 more (64 blocks each, up to 31)
+ *                      in use, chunks of 512 more (64 blocks each, up to 255)
  *                      are taken from the data area and listed in the
- *                      superblock. Such a disk is marked version 2, so an
- *                      older kernel leaves it alone instead of overwriting
- *                      the chunks; a disk that never grows stays version 1.
+ *                      superblock. A new kernel can use up to 131072 entries;
+ *                      older kernels safely reject volumes using more than
+ *                      their 16384-entry limit.
  *   A volume grown past what its space map covers gets a bigger map placed
  *   at the start of the new space (version 3): bitmap_start then points
  *   into the data area, and older kernels refuse the disk instead of
@@ -47,8 +47,8 @@
 #define FS_PRIMARY      512                 /* entries in the first table */
 #define FS_CHUNK        512                 /* entries per extension chunk */
 #define FS_CHUNK_BLOCKS (FS_CHUNK * 512 / 4096)
-#define FS_MAX_CHUNKS   31
-#define FS_MAX_FILES    (FS_PRIMARY + FS_MAX_CHUNKS * FS_CHUNK)    /* 16384 */
+#define FS_MAX_CHUNKS   255              /* 255 x 512 extension entries + 512 primary */
+#define FS_MAX_FILES    (FS_PRIMARY + FS_MAX_CHUNKS * FS_CHUNK)    /* 131072 */
 #define FS_MAX_EXTENTS  14
 #define FS_MAX_BLOCKS   (1u << 24)          /* 64 GB */
 #define FS_VERSION      1
@@ -67,12 +67,14 @@ typedef struct {
     uint32_t chunk_start[FS_MAX_CHUNKS];
 } fs_super_t;
 
+_Static_assert(sizeof(fs_super_t) <= FS_BLOCK, "file-system header must fit in its first block");
+
 typedef struct {
     uint32_t used;
     uint32_t is_dir;
     uint64_t size;
     uint32_t extent_count;
-    uint32_t reserved0;
+    uint32_t mtime;                         /* last change, Unix seconds (0 on disks from before) */
     struct { uint32_t start, count; } extents[FS_MAX_EXTENTS];
     char     path[256];
     uint8_t  reserved[120];
@@ -139,29 +141,60 @@ static void free_extents(const fs_entry_t *e)
 
 /* First-fit allocation of `blocks` blocks in at most FS_MAX_EXTENTS runs.
  * Returns 0 and fills e->extents, or -1 (nothing stays allocated). */
+/* Where the last allocation ended. New data goes after it (next fit), so
+ * the small holes deleted and rewritten files leave near the start of the
+ * volume do not chop every new file into pieces: with first fit, a 1 MB
+ * file landed in 14 one-block holes and its save failed as "disk full"
+ * on a volume that was 85% empty. */
+static uint32_t g_alloc_hint;
+
+/* The first free run of at least `want` blocks, searching from the hint and
+ * wrapping round; failing that, the longest free run seen. Returns its
+ * length (at most want), 0 when nothing is free. */
+static uint32_t find_free_run(uint32_t want, uint32_t *start)
+{
+    uint32_t total = (uint32_t)g_super.total_blocks, ds = g_super.data_start;
+    if (g_alloc_hint < ds || g_alloc_hint >= total) g_alloc_hint = ds;
+    uint32_t best = 0, best_len = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t b = pass ? ds : g_alloc_hint, end = pass ? g_alloc_hint : total;
+        while (b < end) {
+            if (!(b & 7) && b + 8 <= end && g_bitmap[b / 8] == 0xFF) { b += 8; continue; }
+            if (bit_get(b)) { b++; continue; }
+            uint32_t s0 = b;
+            while (b < total && b - s0 < want) {
+                if (!(b & 7) && b + 8 <= total && b - s0 + 8 <= want && g_bitmap[b / 8] == 0) { b += 8; continue; }
+                if (bit_get(b)) break;
+                b++;
+            }
+            if (b - s0 > best_len) { best = s0; best_len = b - s0; }
+            if (best_len >= want) { *start = best; return want; }
+        }
+    }
+    *start = best;
+    return best_len;
+}
+
 static int alloc_extents(fs_entry_t *e, uint32_t blocks)
 {
-    uint32_t total = (uint32_t)g_super.total_blocks;
-    uint32_t b = g_super.data_start;
-
     e->extent_count = 0;
-    while (blocks && b < total && e->extent_count < FS_MAX_EXTENTS) {
-        while (b < total && bit_get(b)) b++;
-        if (b >= total) break;
-        uint32_t start = b, run = 0;
-        while (b < total && !bit_get(b) && run < blocks) { b++; run++; }
+    while (blocks && e->extent_count < FS_MAX_EXTENTS) {
+        uint32_t start = 0, run = find_free_run(blocks, &start);
+        if (!run) break;
+        for (uint32_t k = 0; k < run; k++) bit_set(start + k);
         e->extents[e->extent_count].start = start;
         e->extents[e->extent_count].count = run;
         e->extent_count++;
         blocks -= run;
+        g_alloc_hint = start + run;
     }
-    if (blocks) {
+    if (blocks) {                       /* no room: give back what was taken */
+        for (uint32_t i = 0; i < e->extent_count; i++)
+            for (uint32_t k = 0; k < e->extents[i].count; k++)
+                bit_clr(e->extents[i].start + k);
         e->extent_count = 0;
         return -1;
     }
-    for (uint32_t i = 0; i < e->extent_count; i++)
-        for (uint32_t k = 0; k < e->extents[i].count; k++)
-            bit_set(e->extents[i].start + k);
     return 0;
 }
 
@@ -186,6 +219,22 @@ static int write_super(void)
     memset(g_io, 0, FS_BLOCK);
     memcpy(g_io, &g_super, sizeof(g_super));
     return wr(0, 1, g_io);
+}
+
+/* No free entry exists below this index. With 100,000+ files (the built-in
+ * Debian software) a scan from 0 for every new file cost seconds per
+ * package; entries freed below it lower it again. */
+static int g_free_hint;
+static void entry_freed(int idx) { if (idx >= 0 && idx < g_free_hint) g_free_hint = idx; }
+
+static int add_chunk(void);
+static int find_free_entry(void)
+{
+    if (g_free_hint < 0) g_free_hint = 0;
+    for (int i = g_free_hint; i < g_nent; i++)
+        if (!g_table[i].used) { g_free_hint = i; return i; }
+    g_free_hint = g_nent;
+    return add_chunk();
 }
 
 /* All entries in use: take 64 contiguous free blocks for 512 more. */
@@ -266,6 +315,7 @@ static int format(uint64_t total_blocks)
 
     memset(g_table, 0, sizeof(g_table));
     g_nent = FS_PRIMARY;
+    g_free_hint = 0;
     memset(g_io, 0, FS_BLOCK);
     memcpy(g_io, &g_super, sizeof(g_super));
 
@@ -364,6 +414,7 @@ static int diskfs_mount_range(int dev, uint64_t start_sector,
         }
     }
     g_nent = FS_PRIMARY + (int)g_super.chunk_count * FS_CHUNK;
+    g_free_hint = 0;
 
     rebuild_bitmap();
     g_mounted = 1;
@@ -373,7 +424,7 @@ static int diskfs_mount_range(int dev, uint64_t start_sector,
     for (int i = 0; i < g_nent; i++) {
         if (!g_table[i].used) continue;
         g_table[i].path[sizeof(g_table[i].path) - 1] = 0;
-        if (vfs_restore_meta(g_table[i].path, (int)g_table[i].is_dir, g_table[i].size, i) == 0) files++; else bad++;
+        if (vfs_restore_meta(g_table[i].path, (int)g_table[i].is_dir, g_table[i].size, i, g_table[i].mtime) == 0) files++; else bad++;
     }
     terminal_printf("[FS] Mounted %s (%s): %d item(s) restored, %llu of %llu MB used\n",
         info.name, info.model, files,
@@ -413,8 +464,15 @@ void diskfs_mount(void)
     }
 
     /* Preserve the existing blank-image development workflow. A partitioned
-     * disk with no KryzenFS volume is left alone by diskfs_mount_range(). */
-    if (!block_count() || diskfs_mount_range(0, 0, 0, 1) != 0) {
+     * disk with no KryzenFS volume is left alone by diskfs_mount_range().
+     * The first fixed disk is the candidate: never the installation disc
+     * (cd0) or a USB stick, which may have been found before it. */
+    int first = -1;
+    for (int dev = 0; dev < block_count() && first < 0; dev++) {
+        block_info_t info;
+        if (block_get_info(dev, &info) == 0 && strncmp(info.name, "cd", 2) && strncmp(info.name, "usb", 3)) first = dev;
+    }
+    if (first < 0 || diskfs_mount_range(first, 0, 0, 1) != 0) {
         terminal_puts("[FS] No usable Kryzen data volume: files are kept in memory only and will not survive a restart\n");
         return;
     }
@@ -445,6 +503,7 @@ int diskfs_format_partition(int dev, uint64_t start_sector, uint64_t sector_coun
         return -1;
     }
     g_nent = FS_PRIMARY;
+    g_free_hint = 0;
     g_full_reported = 0;
     rebuild_bitmap();
     if (write_bitmap() != 0 || block_flush(dev) != 0 || verify_disk_metadata() != 0) {
@@ -509,16 +568,10 @@ static int ent_grow(fs_entry_t *e, uint64_t need)
     }
     /* 2. new runs: the first free run big enough, else the biggest one */
     while (must && e->extent_count < FS_MAX_EXTENTS) {
-        uint32_t best = 0, best_len = 0, b = g_super.data_start;
-        while (b < total) {
-            while (b < total && bit_get(b)) b++;
-            uint32_t s = b;
-            while (b < total && !bit_get(b) && b - s < want) b++;
-            if (b - s > best_len) { best = s; best_len = b - s; }
-            if (best_len >= want) break;
-        }
+        uint32_t best = 0, best_len = find_free_run(want > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)want, &best);
         if (!best_len) break;
         for (uint32_t k = 0; k < best_len; k++) bit_set(best + k);
+        g_alloc_hint = best + best_len;
         e->extents[e->extent_count].start = best;
         e->extents[e->extent_count].count = best_len;
         e->extent_count++;
@@ -664,14 +717,14 @@ int diskfs_direct_create(int old_idx, const char *path, const void *data, uint64
         /* a save that ran just before may have given this file an entry already */
         idx = -1;
         for (int i = 0; i < g_nent && idx < 0; i++) if (g_table[i].used && !strcmp(g_table[i].path, path)) idx = i;
-        for (int i = 0; i < g_nent && idx < 0; i++) if (!g_table[i].used) idx = i;
-        if (idx < 0) idx = add_chunk();
+        if (idx < 0) idx = find_free_entry();
     }
     int rc = -1;
     if (idx >= 0) {
         fs_entry_t fresh;
         memset(&fresh, 0, sizeof(fresh));
         fresh.used = 1;
+        fresh.mtime = g_table[idx].used ? g_table[idx].mtime : 0;   /* the next sync stores the file's own */
         strncpy(fresh.path, path, sizeof(fresh.path) - 1);
         if (ent_grow(&fresh, (size + FS_BLOCK - 1) / FS_BLOCK) != 0) { free_extents(&fresh); rc = -2; }
         else if (size && ent_io(&fresh, 0, (void *)data, (size_t)size, 1) != 0) free_extents(&fresh);
@@ -695,6 +748,7 @@ static int save_direct(int slot, const vfs_slot_info_t *s)
     if (idx < 0 || idx >= g_nent || !g_table[idx].used) return -2;
     fs_entry_t *e = &g_table[idx];
     if (strcmp(e->path, s->path)) { memset(e->path, 0, sizeof(e->path)); strncpy(e->path, s->path, sizeof(e->path) - 1); }
+    e->mtime = s->mtime;
     if (write_entry(idx) != 0) return -2;
     vfs_slot_synced(slot, idx, s->gen);
     return 0;
@@ -705,9 +759,7 @@ static int save_slot(int slot, const vfs_slot_info_t *s)
 {
     int idx = s->disk_idx;
     if (idx < 0) {
-        for (int i = 0; i < g_nent; i++)
-            if (!g_table[i].used) { idx = i; break; }
-        if (idx < 0) idx = add_chunk();
+        idx = find_free_entry();
         if (idx < 0) return -1;
     }
 
@@ -716,6 +768,7 @@ static int save_slot(int slot, const vfs_slot_info_t *s)
     fresh.used = 1;
     fresh.is_dir = (uint32_t)s->is_dir;
     fresh.size = s->is_dir ? 0 : s->size;
+    fresh.mtime = s->mtime;
     strncpy(fresh.path, s->path, sizeof(fresh.path) - 1);
 
     uint32_t blocks = (uint32_t)((fresh.size + FS_BLOCK - 1) / FS_BLOCK);
@@ -763,6 +816,7 @@ int diskfs_sync(void)
             free_extents(&g_table[idx]);
             memset(&g_table[idx], 0, sizeof(g_table[idx]));
             write_entry(idx);
+            entry_freed(idx);
             changed++;
         }
     }
@@ -985,7 +1039,7 @@ int diskfs_resize(uint64_t new_blocks, char *err, size_t n)
 static diskfs_check_t g_chk;
 static int g_chk_surface, g_chk_repair;
 static int g_chk_need_save[FS_MAX_FILES], g_chk_referenced[FS_MAX_FILES];
-static int32_t g_chk_seen[32768];          /* duplicate-path detection */
+static int32_t g_chk_seen[262144];         /* duplicate-path detection for the expanded file table */
 static uint8_t g_chk_owned[FS_MAX_BLOCKS / 8];
 static uint8_t g_chk_buf[65536], g_chk_mem[65536];
 
@@ -1048,7 +1102,7 @@ static void diskfs_check_process(void)
         {   /* duplicates: paths hashed into an open-addressed table */
             uint32_t h = 2166136261u;
             for (const char *q = e->path; *q; q++) h = (h ^ (uint8_t)*q) * 16777619u;
-            for (uint32_t k = h & 32767;; k = (k + 1) & 32767) {
+            for (uint32_t k = h & 262143;; k = (k + 1) & 262143) {
                 if (!g_chk_seen[k]) { g_chk_seen[k] = i + 1; break; }
                 if (!strcmp(g_table[g_chk_seen[k] - 1].path, e->path)) { chk_issue("%s is stored twice (%ld)", e->path, g_chk_seen[k] - 1); need_save[i] = 1; break; }
             }
@@ -1164,6 +1218,7 @@ static void diskfs_check_process(void)
             if (g_table[i].used && !referenced[i]) {        /* release unused entries */
                 free_extents(&g_table[i]);
                 memset(&g_table[i], 0, sizeof(g_table[i]));
+                entry_freed(i);
                 write_entry(i);
                 g_chk.repaired++;
             }
@@ -1173,6 +1228,7 @@ static void diskfs_check_process(void)
             vfs_slot_info_t si;
             if (vfs_slot_info(s, &si) == 0 && si.disk_idx >= 0 && si.disk_idx < g_nent && need_save[si.disk_idx]) {
                 memset(&g_table[si.disk_idx], 0, sizeof(fs_entry_t));      /* forget the bad blocks */
+                entry_freed(si.disk_idx);
                 rebuild_bitmap();
                 if (save_slot(s, &si) == 0) g_chk.repaired++;
             }

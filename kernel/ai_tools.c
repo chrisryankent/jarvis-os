@@ -31,7 +31,9 @@
 
 void voice_serial_puts(const char *s);
 int  file_explorer_trash_path(const char *path);
+void file_explorer_open_location(const char *path);
 void notepad_open_file(const char *path);
+void photos_open_file(const char *path);
 void desktop_system_shutdown(void);
 void desktop_system_restart(void);
 int file_explorer_operation(const char *operation, const char *path, const char *to,
@@ -154,10 +156,16 @@ int ai_host_online(void)
  * claiming it did not understand. */
 static uint64_t g_loading_beat;
 static int g_loading_seen;
+static char g_host_failure[160];
 
 int ai_host_loading(void)
 {
     return !ai_host_online() && g_loading_seen && g_kstate.uptime_ticks - g_loading_beat < 500;
+}
+
+const char *ai_host_failure(void)
+{
+    return g_host_failure[0] ? g_host_failure : "";
 }
 
 const char *ai_host_model(void)
@@ -168,7 +176,7 @@ const char *ai_host_model(void)
 /* Send one protocol line; newlines in text are escaped as \n. */
 static void send_line(const char *prefix, const char *text)
 {
-    static char out[4200];
+    static char out[131072];
     size_t n = 0;
     for (const char *p = prefix; *p && n < sizeof(out) - 2; p++) out[n++] = *p;
     for (const char *p = text; *p && n < sizeof(out) - 3; p++) {
@@ -1037,21 +1045,61 @@ static void tool_drives(out_t *o)
     }
 }
 
+/* Everything that can be opened: the built-in apps, then the installed
+ * ones (packages, and Linux applications with what each one is for), so the
+ * model can pick the right one for a request ("write a letter" -> the word
+ * processor) whatever happens to be installed on this PC. */
 static void tool_apps(out_t *o)
 {
-    outf(o, "Apps:");
-    for (int i = 0; i < desktop_app_count(); i++) {
+    outf(o, "Built-in apps:");
+    int n = desktop_app_count(), first = 1;
+    for (int i = 0; i < n; i++) {
+        if (desktop_app_kind(i, NULL, 0) != DESKTOP_APP_BUILTIN) continue;
         desktop_app_t *a = desktop_app_get(i);
-        outf(o, " %s%s%s", i ? "," : "", a->name, a->window ? " (open)" : "");
+        outf(o, "%s %s%s", first ? "" : ",", a->name, desktop_app_window_count(i) ? " (open)" : "");
+        first = 0;
     }
+    first = 1;
+    for (int i = 0; i < n; i++) {
+        char about[200];
+        int k = desktop_app_kind(i, about, sizeof(about));
+        if (k == DESKTOP_APP_BUILTIN || k < 0) continue;
+        if (first) outf(o, "\nInstalled apps:");
+        first = 0;
+        desktop_app_t *a = desktop_app_get(i);
+        outf(o, "\n- %s%s%s", a->name, about[0] ? " -- " : "", about);
+    }
+    if (first) outf(o, "\nNo other apps are installed.");
 }
 
 /* ---- Confirmation for destructive tools ---------------------------------- */
 static struct {
     int  active;
-    char id[16], name[32], args[1024];
+    char id[16], name[32], args[60001];
     char text[160];
 } g_pending;
+
+/* Source operations run on the host so filesystem edits and compilation do
+ * not stall the guest desktop loop. Their results return over CODE_RESULT. */
+typedef struct {
+    int active;
+    char id[96];
+    char name[32];
+    char detail[160];
+} code_pending_t;
+static code_pending_t g_code_pending[8];
+
+/* Gemini media jobs use the linked host bridge for the large Interactions API
+ * response. The guest streams a source picture in bounded base64 records and
+ * writes the returned image/video straight into its persistent VFS. */
+typedef struct {
+    int active, fd, video, next_chunk;
+    char token[16], id[96], name[32], detail[160], path[256], mime[32];
+    long expected, received;
+} media_pending_t;
+static media_pending_t g_media_pending[4];
+static unsigned g_media_token, g_media_file_seq;
+static char g_media_tx[50032];
 
 int ai_tools_pending(char *text, size_t n)
 {
@@ -1114,7 +1162,7 @@ static wm_window_t *app_window(const char *name, int open, char *label, size_t l
         return NULL;
     }
     desktop_app_t *app = desktop_app_get(i);
-    if (!desktop_app_active_window(i) && open) desktop_app_launch(i);
+    if (!desktop_app_active_window(i) && open) desktop_app_launch_new(i);
     if (label) snprintf(label, ln, "%s", app->name);
     return desktop_app_active_window(i);
 }
@@ -1125,6 +1173,21 @@ static void bring_front(wm_window_t *w)
     if (w->minimized) wm_set_minimized(w, 0);
     wm_raise_window(w);
     wm_set_focused(w);
+}
+
+static int request_close_app_windows(int app)
+{
+    wm_window_t *windows[128];
+    int count = desktop_app_window_count(app);
+    if (count > (int)(sizeof(windows) / sizeof(windows[0])))
+        count = (int)(sizeof(windows) / sizeof(windows[0]));
+    int found = 0;
+    for (int i = 0; i < count; i++) windows[i] = desktop_app_window_at(app, i);
+    for (int i = 0; i < count; i++) if (windows[i] && desktop_window_is_open(windows[i])) {
+        wm_request_close(windows[i]);
+        found++;
+    }
+    return found;
 }
 
 static void send_event(int type, uint32_t key, int mods, char ch)
@@ -1421,29 +1484,42 @@ static void tool_window(const char *args, out_t *o)
     if (!strcmp(act, "open")) {
         int i = desktop_app_find(a);
         if (i < 0) { outf(o, "error: no app called \"%s\". ", a); tool_apps(o); return; }
-        int was = desktop_app_window_count(i) != 0;
-        desktop_app_launch(i);
-        wm_window_t *w = desktop_app_active_window(i);
-        if (!w) { outf(o, "error: %s did not open", desktop_app_get(i)->name); return; }
+        if (i >= desktop_app_builtin_count()) {
+            if (desktop_app_start(i) != 0) { outf(o, "error: %s could not be started", desktop_app_get(i)->name); return; }
+            outf(o, "Started a new %s instance.", desktop_app_get(i)->name);
+            return;
+        }
+        int before = desktop_app_window_count(i);
+        wm_window_t *w = desktop_app_launch_new(i);
+        if (!w || desktop_app_window_count(i) <= before) {
+            outf(o, "error: another %s window could not be opened (the window limit may have been reached)", desktop_app_get(i)->name);
+            return;
+        }
         bring_front(w);
-        outf(o, was ? "%s was already open; it is now in front." : "Opened %s.", desktop_app_get(i)->name);
+        outf(o, "Opened a new %s window.", desktop_app_get(i)->name);
         return;
     }
     if (!strcmp(act, "new")) {
         int i = desktop_app_find(a);
         if (i < 0) { outf(o, "error: no app called \"%s\". ", a); tool_apps(o); return; }
-        int supports_new = i == desktop_app_find("Notepad") || i == desktop_app_find("Files");
-        if (!supports_new) {
-            if (desktop_app_window_count(i)) { outf(o, "%s uses one window. Its existing window is in front.", desktop_app_get(i)->name); return; }
-            desktop_app_launch(i);
-            outf(o, "Opened %s.", desktop_app_get(i)->name);
+        if (i >= desktop_app_builtin_count()) {
+            if (desktop_app_start(i) != 0) { outf(o, "error: %s could not be started", desktop_app_get(i)->name); return; }
+            outf(o, "Started a new %s instance.", desktop_app_get(i)->name);
             return;
         }
         int before = desktop_app_window_count(i);
-        desktop_app_launch_new(i);
-        if (desktop_app_window_count(i) > before)
+        wm_window_t *w = desktop_app_launch_new(i);
+        if (w && desktop_app_window_count(i) > before)
             outf(o, "Opened a separate %s window.", desktop_app_get(i)->name);
         else outf(o, "error: another %s window could not be opened (the window limit may have been reached)", desktop_app_get(i)->name);
+        return;
+    }
+    if (!strcmp(act, "close_all")) {
+        int i = desktop_app_find(a);
+        if (i < 0) { outf(o, "error: no app called \"%s\"", a); return; }
+        int count = request_close_app_windows(i);
+        outf(o, count ? "Asked %s to close all %d window%s." : "%s has no open windows.",
+             desktop_app_get(i)->name, count, count == 1 ? "" : "s");
         return;
     }
     if (!strcmp(act, "show_desktop")) { wm_minimize_all(); outf(o, "Minimized every window."); return; }
@@ -1629,9 +1705,7 @@ static void tool_workspace(const char *args, out_t *o)
         for (int i = 0; i < count; i++) {
             int app_id = desktop_app_find(items[i].app);
             if (app_id < 0 || app_id >= desktop_app_builtin_count()) { missing++; continue; }
-            if (app_id == desktop_app_find("Notepad") && desktop_app_window_count(app_id)) desktop_app_launch_new(app_id);
-            else desktop_app_launch(app_id);
-            wm_window_t *w = desktop_app_active_window(app_id);
+            wm_window_t *w = desktop_app_launch_new(app_id);
             if (!w) { missing++; continue; }
             if (w->state != WIN_STATE_NORMAL) wm_restore_window(w);
             w->minimized = 0;
@@ -1736,19 +1810,29 @@ static int tool_dispatch(const char *name, const char *args, out_t *o)
             tool_terminal(cmd, &t);
             if (strstr(r, "command not found")) outf(o, "error: there is no app or installed program called \"%s\"", a);
             else outf(o, "%s", r);
+        } else if (desktop_app_kind(i, NULL, 0) != DESKTOP_APP_BUILTIN) {
+            /* an installed app: started as its .desktop file says (a window of its own, or the Terminal) */
+            desktop_app_t *app = desktop_app_get(i);
+            if (desktop_app_start(i) != 0)
+                outf(o, "error: %s could not be started", app->name);
+            else
+                outf(o, "Started %s. It takes a few seconds to appear; use window list or read_screen to see it.", app->name);
         } else {
-            int was = desktop_app_window_count(i) != 0;
-            desktop_app_launch(i);
-            bring_front(desktop_app_active_window(i));
-            outf(o, !desktop_app_active_window(i) ? "error: %s did not open" : was ? "%s was already open; it is now in front." : "Opened %s.",
-                 desktop_app_get(i)->name);
+            wm_window_t *w = desktop_app_launch_new(i);
+            if (!w) { outf(o, "error: another %s window could not be opened", desktop_app_get(i)->name); return 0; }
+            bring_front(w);
+            outf(o, "Opened a new %s window.", desktop_app_get(i)->name);
         }
     } else if (!strcmp(name, "close_app")) {
         json_str(args, "name", a, sizeof(a));
         int i = desktop_app_find(a);
         desktop_app_t *app = i >= 0 ? desktop_app_get(i) : NULL;
-        if (!app || !app->window) outf(o, "%s is not open.", a);
-        else { wm_request_close(app->window); outf(o, "Asked %s to close.", app->name); }
+        if (!app) outf(o, "No app called %s is installed.", a);
+        else {
+            int count = request_close_app_windows(i);
+            outf(o, count ? "Asked %s to close all %d window%s." : "%s is not open.",
+                 app->name, count, count == 1 ? "" : "s");
+        }
     } else if (!strcmp(name, "list_apps")) {
         tool_apps(o);
     } else if (!strcmp(name, "list_files")) {
@@ -1780,8 +1864,7 @@ static int tool_dispatch(const char *name, const char *args, out_t *o)
     } else if (!strcmp(name, "open_file")) {
         json_str(args, "path", a, sizeof(a)); resolve(a, p1, sizeof(p1));
         if (vfs_is_dir(p1)) {
-            void file_explorer_navigate_to(const char *path);
-            desktop_app_launch(desktop_app_find("Files")); file_explorer_navigate_to(p1);
+            file_explorer_open_new_window(p1);
             outf(o, "Opened the folder %s in Files.", p1);
         } else if (vfs_exists(p1)) { notepad_open_file(p1); outf(o, "Opened %s in Notepad.", p1); }
         else outf(o, "error: %s does not exist", p1);
@@ -1816,7 +1899,7 @@ static int tool_dispatch(const char *name, const char *args, out_t *o)
         uint32_t pid = diskfs_check_start(surface, repair);
         if (pid) {
             g_ai_check_pid = pid;
-            desktop_app_launch(desktop_app_find("Disks"));
+            desktop_app_launch_new(desktop_app_find("Disks"));
             outf(o, "Started %s as process %u; it runs in the background and the result appears in Disks and is announced when done.",
                  repair ? "a disk check with repair" : surface ? "a full surface scan" : "a disk check", pid);
         } else {
@@ -1862,20 +1945,52 @@ static int tool_dispatch(const char *name, const char *args, out_t *o)
                if (!text[0]) snprintf(msg, sizeof(msg), "give a path or the text to print"); }
         outf(o, rc ? "error: not printed: %s" : "Printing: %s", msg);
     } else if (!strcmp(name, "bluetooth")) {
-        char st[96], nm[64], addr[24];
+        char st[112], nm[64], addr[24];
         const char *kind;
         int rssi;
         json_str(args, "action", a, sizeof(a));
-        int r = bt_status(st, sizeof(st));
-        if (r < 0) outf(o, "error: this PC has no Bluetooth adapter the OS can use");
-        else if (!strcmp(a, "scan")) outf(o, bt_scan() == 0 ? "Scanning for nearby Bluetooth devices for about 12 seconds; use action list afterwards."
-                                                             : "error: the Bluetooth adapter is not ready yet");
-        else if (!strcmp(a, "list")) {
-            int n = 0;
-            for (int i = 0; bt_device(i, nm, sizeof(nm), addr, sizeof(addr), &kind, &rssi) == 0; i++, n++)
-                outf(o, "%s (%s, %s, %d dBm)\n", nm, kind, addr, rssi);
-            if (!n) outf(o, bt_scanning() ? "Still scanning." : "Nothing found yet: scan first.");
-        } else outf(o, "Bluetooth adapter: %s", st);
+        int host = host_bt_status(st, sizeof(st));
+        if (host == 1) {
+            if (!strcmp(a, "scan"))
+                outf(o, host_bt_scan() == 0 ? "Scanning nearby Bluetooth devices through the host adapter. Results appear in Settings > Bluetooth & devices."
+                                             : "error: the host Bluetooth bridge is not connected");
+            else if (!strcmp(a, "list")) {
+                int n = 0;
+                for (int i = 0; i < 24; i++) {
+                    char device[64], address[24];
+                    if (host_bt_device(i, device, sizeof(device), address, sizeof(address)) != 0) break;
+                    outf(o, "%s (%s)\n", device, address); n++;
+                }
+                if (!n) outf(o, host_bt_scanning() ? "The scan is still running." : "No host Bluetooth scan results yet; scan first.");
+            } else outf(o, "Host Bluetooth: %s. Use action scan to discover nearby devices.", st);
+        } else {
+            int r = bt_status(st, sizeof(st));
+            if (r < 0) outf(o, host == 0 ? "error: no Bluetooth adapter is available" : "error: this PC has no Bluetooth adapter the OS can use");
+            else if (!strcmp(a, "scan")) outf(o, bt_scan() == 0 ? "Scanning for nearby devices for about 12 seconds; use action list afterwards."
+                                                                 : "error: the Bluetooth adapter is not ready yet");
+            else if (!strcmp(a, "list")) {
+                int n = 0;
+                for (int i = 0; bt_device(i, nm, sizeof(nm), addr, sizeof(addr), &kind, &rssi) == 0; i++, n++)
+                    outf(o, "%s (%s, %s, %d dBm)\n", nm, kind, addr, rssi);
+                if (!n) outf(o, bt_scanning() ? "Still scanning." : "Nothing found yet: scan first.");
+            } else outf(o, "Bluetooth adapter: %s", st);
+        }
+    } else if (!strcmp(name, "camera")) {
+        json_str(args, "action", a, sizeof(a));
+        char status[160];
+        camera_status(status, sizeof(status));
+        if (!strcmp(a, "open")) {
+            wm_window_t *w = desktop_app_launch_new(desktop_app_find("Camera"));
+            if (w) { bring_front(w); outf(o, "Opened the Camera app. %s", status); }
+            else outf(o, "error: the Camera window could not be opened");
+        } else if (!strcmp(a, "capture")) {
+            if (camera_capture_request() != 0) {
+                camera_status(status, sizeof(status));
+                outf(o, "error: %s", status);
+            }
+            else outf(o, camera_capture_pending() ? "Photo capture started. The Camera app shows and saves the picture when the frame arrives."
+                                                  : "Photo capture requested. Open Camera to see the result.");
+        } else outf(o, "%s", status);
     } else if (!strcmp(name, "notify")) {
         json_str(args, "title", a, sizeof(a)); json_str(args, "text", b, sizeof(b));
         notification_show(a[0] ? a : assistant_name(), b, NOTIF_INFO, 6000);
@@ -1899,7 +2014,7 @@ static int tool_dispatch(const char *name, const char *args, out_t *o)
     } else if (!strcmp(name, "run_program")) {
         json_str(args, "path", a, sizeof(a));
         uint32_t pid = strchr(a, '/') ? (resolve(a, p1, sizeof(p1)), user_exec(p1)) : pkg_run(a);
-        if (pid) desktop_app_launch(desktop_app_find("Terminal"));
+        if (pid) desktop_app_launch_new(desktop_app_find("Terminal"));
         outf(o, pid ? "Started as process %u; its output is in the Terminal." : "error: could not start it", pid);
     } else if (!strcmp(name, "linux_software")) {
         /* Debian software: the AI adds whatever the owner asks for. */
@@ -2125,7 +2240,6 @@ static int tool_dispatch(const char *name, const char *args, out_t *o)
     } else if (!strcmp(name, "open_settings")) {
         json_str(args, "page", a, sizeof(a));
         for (char *c = a; *c; c++) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c + 32);
-        desktop_app_launch(desktop_app_find("Settings"));
         settings_show_page(a[0] ? a : "home");
         desktop_invalidate();
         outf(o, "Opened Settings%s%s.", a[0] ? " at " : "", a);
@@ -2185,7 +2299,7 @@ static int path_args_private(const char *args)
 /* Every tool name, for "jarvis tools" in the Terminal. */
 const char *ai_tool_names(void)
 {
-    return "  apps:      open_app close_app list_apps window read_screen click type_text press_keys\n"
+    return "  apps:      open_app close_app list_apps window read_screen click type_text press_keys camera\n"
            "             notepad terminal open_settings\n"
            "  files:     list_files find_files read_file write_file create_folder delete move copy open_file file_operation\n"
            "  shell:     environment_variable (list/get/set/unset/reload)\n"
@@ -2220,6 +2334,280 @@ static void tool_reply(const char *id, const char *result)
     send_line(head, result);
 }
 
+static media_pending_t *media_by_token(const char *token)
+{
+    for (size_t i = 0; i < sizeof(g_media_pending) / sizeof(g_media_pending[0]); i++)
+        if (g_media_pending[i].active && !strcmp(g_media_pending[i].token, token)) return &g_media_pending[i];
+    return NULL;
+}
+
+static void media_finish(media_pending_t *m, const char *error)
+{
+    if (!m || !m->active) return;
+    if (m->fd >= 0) { vfs_close(m->fd); m->fd = -1; }
+    char id[96], name[32], detail[160], path[256], reply[640];
+    snprintf(id, sizeof(id), "%s", m->id);
+    snprintf(name, sizeof(name), "%s", m->name);
+    snprintf(detail, sizeof(detail), "%s", m->detail);
+    snprintf(path, sizeof(path), "%s", m->path);
+    int failed = error && error[0];
+    if (failed && path[0] && vfs_exists(path)) vfs_delete(path);
+    if (failed) snprintf(reply, sizeof(reply), "error: %s", error);
+    else if (m->video) snprintf(reply, sizeof(reply), "Generated video saved to %s. Opened its folder in Files.", path);
+    else snprintf(reply, sizeof(reply), "Generated image saved to %s and opened in Photos.", path);
+    m->active = 0;
+    ai_history_record(name, detail, failed ? AI_ACT_FAILED : AI_ACT_DONE);
+    if (failed) {
+        notification_show("Gemini media", "Media generation failed. See the AI reply for details.", NOTIF_WARNING, 7000);
+    } else if (path[0]) {
+        if (m->video) file_explorer_open_location(path);
+        else photos_open_file(path);
+        notification_show("Gemini media", "Your generated media is ready.", NOTIF_INFO, 6000);
+    }
+    tool_reply(id, reply);
+    terminal_printf("[AI MEDIA] %s -> %s\n", name, failed ? "failed" : path);
+}
+
+static int media_base64_decode(const char *s, uint8_t *out, size_t cap, size_t *written)
+{
+    static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    uint32_t acc = 0;
+    unsigned bits = 0;
+    size_t n = 0;
+    for (; *s; s++) {
+        if (*s == '=') break;
+        const char *p = strchr(table, *s);
+        if (!p) return -1;
+        acc = (acc << 6) | (uint32_t)(p - table);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (n >= cap) return -1;
+            out[n++] = (uint8_t)(acc >> bits);
+        }
+    }
+    if (written) *written = n;
+    return 0;
+}
+
+static long media_parse_uint(const char *p)
+{
+    long value = 0;
+    if (!p || *p < '0' || *p > '9') return -1;
+    for (; *p >= '0' && *p <= '9'; p++) {
+        if (value > 100000000L) return -1;
+        value = value * 10 + (*p - '0');
+    }
+    return value;
+}
+
+static int media_is_picture(const char *path)
+{
+    const char *dot = strrchr(path, '.');
+    return dot && (!strcmp(dot, ".jpg") || !strcmp(dot, ".jpeg") || !strcmp(dot, ".png") || !strcmp(dot, ".webp"));
+}
+
+static int media_latest_camera_photo(char *out, size_t n)
+{
+    const char *last = camera_last_path();
+    if (last && last[0] && vfs_exists(last)) { snprintf(out, n, "%s", last); return 0; }
+    static char entries[32768];
+    if (vfs_list("/kryzen/data/Pictures/Camera", entries, sizeof(entries)) < 0) return -1;
+    uint32_t best_time = 0;
+    char best[256] = "";
+    for (char *line = entries; *line;) {
+        char *end = strchr(line, '\n');
+        if (end) *end = 0;
+        if (!strncmp(line, "[file] ", 7) && media_is_picture(line + 7)) {
+            uint32_t mt = vfs_mtime(line + 7);
+            if (!best[0] || mt >= best_time) { snprintf(best, sizeof(best), "%s", line + 7); best_time = mt; }
+        }
+        if (!end) break;
+        line = end + 1;
+    }
+    if (!best[0]) return -1;
+    snprintf(out, n, "%s", best);
+    return 0;
+}
+
+static int media_start(const char *id, const char *args, const char *detail)
+{
+    char action[32], prompt[5000], source[256], aspect[16];
+    json_str(args, "action", action, sizeof(action));
+    json_str(args, "prompt", prompt, sizeof(prompt));
+    json_str(args, "path", source, sizeof(source));
+    json_str(args, "aspect_ratio", aspect, sizeof(aspect));
+    if (!prompt[0]) { tool_reply(id, "error: describe what the generated image or video should contain"); return -1; }
+    int video = !strcmp(action, "generate_video") || !strcmp(action, "animate_image");
+    int with_source = !strcmp(action, "edit_image") || !strcmp(action, "animate_image");
+    if (!video && strcmp(action, "generate_image") && strcmp(action, "edit_image")) {
+        tool_reply(id, "error: action must be generate_image, edit_image, generate_video or animate_image"); return -1;
+    }
+    if (with_source) {
+        if (!source[0] && media_latest_camera_photo(source, sizeof(source)) != 0) {
+            tool_reply(id, "error: no saved Camera photo was found; capture a photo or provide its file path"); return -1;
+        }
+        char resolved[256];
+        resolve(source, resolved, sizeof(resolved));
+        snprintf(source, sizeof(source), "%s", resolved);
+        if (!vfs_exists(source) || vfs_is_dir(source) || !media_is_picture(source)) {
+            tool_reply(id, "error: the source path must be an existing PNG, JPEG or WebP picture"); return -1;
+        }
+        long size = vfs_size(source);
+        if (size <= 0 || size > 4L * 1024L * 1024L) {
+            tool_reply(id, "error: source pictures must be between 1 byte and 4 MiB for this transfer"); return -1;
+        }
+    }
+    if (!speech_host_bridge_active()) {
+        tool_reply(id, "error: Gemini media generation needs the running host bridge; start the OS with make run"); return -1;
+    }
+    if (strlen(args) > 60000) { tool_reply(id, "error: the media prompt exceeds the bridge request limit"); return -1; }
+    media_pending_t *m = NULL;
+    for (size_t i = 0; i < sizeof(g_media_pending) / sizeof(g_media_pending[0]); i++)
+        if (!g_media_pending[i].active) { m = &g_media_pending[i]; break; }
+    if (!m) { tool_reply(id, "error: four Gemini media jobs are already running"); return -1; }
+    memset(m, 0, sizeof(*m));
+    m->active = 1;
+    m->fd = -1;
+    m->video = video;
+    snprintf(m->id, sizeof(m->id), "%s", id);
+    snprintf(m->name, sizeof(m->name), "create_media");
+    snprintf(m->detail, sizeof(m->detail), "%s", detail);
+    snprintf(m->token, sizeof(m->token), "m%u", ++g_media_token);
+
+    char payload[60200];
+    snprintf(payload, sizeof(payload), "%s:%s:%s", m->token, action, args);
+    send_line("MEDIA_REQ:", payload);
+
+    if (with_source) {
+        long size = vfs_size(source);
+        uint8_t *bytes = (uint8_t *)kmalloc_large((size_t)size + 1);
+        if (!bytes) {
+            char end[40]; snprintf(end, sizeof(end), "MEDIA_SRC_END:%s\n", m->token); voice_serial_puts(end);
+            media_finish(m, "not enough memory to read the source picture"); return -1;
+        }
+        int got = vfs_read_file(source, (char *)bytes, (size_t)size + 1);
+        if (got != size) {
+            kfree_large(bytes, (size_t)size + 1);
+            char end[40]; snprintf(end, sizeof(end), "MEDIA_SRC_END:%s\n", m->token); voice_serial_puts(end);
+            media_finish(m, "the source picture could not be read completely"); return -1;
+        }
+        static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        size_t offset = 0;
+        int seq = 0;
+        while (offset < (size_t)size) {
+            size_t amount = (size_t)size - offset;
+            if (amount > 36u * 1024u) amount = 36u * 1024u;
+            if (offset + amount < (size_t)size) amount -= amount % 3;
+            int head = snprintf(g_media_tx, sizeof(g_media_tx), "MEDIA_SRC:%s:%d:", m->token, seq++);
+            size_t out = (size_t)head;
+            for (size_t i = 0; i < amount; i += 3) {
+                uint32_t v = (uint32_t)bytes[offset + i] << 16 |
+                             (i + 1 < amount ? (uint32_t)bytes[offset + i + 1] << 8 : 0) |
+                             (i + 2 < amount ? bytes[offset + i + 2] : 0);
+                g_media_tx[out++] = b64[(v >> 18) & 63];
+                g_media_tx[out++] = b64[(v >> 12) & 63];
+                g_media_tx[out++] = i + 1 < amount ? b64[(v >> 6) & 63] : '=';
+                g_media_tx[out++] = i + 2 < amount ? b64[v & 63] : '=';
+            }
+            g_media_tx[out] = 0;
+            voice_serial_puts(g_media_tx);
+            voice_serial_puts("\n");
+            offset += amount;
+        }
+        kfree_large(bytes, (size_t)size + 1);
+        char end[40];
+        snprintf(end, sizeof(end), "MEDIA_SRC_END:%s\n", m->token);
+        voice_serial_puts(end);
+    }
+    ui_shell_set_status("WORKING");
+    notification_show("Gemini media", video ? "Gemini is creating your video. This may take a few minutes." :
+                      "Gemini is creating your image.", NOTIF_INFO, 9000);
+    terminal_printf("[AI MEDIA] Started %s (%s)\n", action, m->token);
+    return 0;
+}
+
+static void media_host_line(const char *line)
+{
+    const char *p = line;
+    char token[16];
+    if (!strncmp(p, "MEDIA_PROGRESS:", 15)) {
+        p += 15;
+        const char *sep = strchr(p, ':');
+        if (!sep || (size_t)(sep - p) >= sizeof(token)) return;
+        memcpy(token, p, (size_t)(sep - p)); token[sep - p] = 0;
+        if (media_by_token(token)) terminal_printf("[AI MEDIA] %s\n", sep + 1);
+        return;
+    }
+    if (!strncmp(p, "MEDIA_ERR:", 10)) {
+        p += 10;
+        const char *sep = strchr(p, ':');
+        if (!sep || (size_t)(sep - p) >= sizeof(token)) return;
+        memcpy(token, p, (size_t)(sep - p)); token[sep - p] = 0;
+        media_finish(media_by_token(token), sep + 1);
+        return;
+    }
+    if (!strncmp(p, "MEDIA_OUT:", 10)) {
+        p += 10;
+        const char *a = strchr(p, ':'); if (!a) return;
+        const char *b = strchr(a + 1, ':'); if (!b || (size_t)(a - p) >= sizeof(token)) return;
+        memcpy(token, p, (size_t)(a - p)); token[a - p] = 0;
+        media_pending_t *m = media_by_token(token); if (!m) return;
+        char mime[32]; size_t mime_n = (size_t)(b - a - 1);
+        if (mime_n >= sizeof(mime)) return;
+        memcpy(mime, a + 1, mime_n); mime[mime_n] = 0;
+        m->expected = media_parse_uint(b + 1);
+        if (m->expected <= 0 || m->expected > 32L * 1024L * 1024L ||
+            (m->video ? strcmp(mime, "video/mp4") :
+             (strcmp(mime, "image/png") && strcmp(mime, "image/jpeg")))) {
+            media_finish(m, "Gemini returned an unsupported or oversized media file"); return;
+        }
+        snprintf(m->mime, sizeof(m->mime), "%s", mime);
+        const char *dir = m->video ? "/kryzen/data/Videos/AI" : "/kryzen/data/Pictures/AI";
+        if (!vfs_is_dir(m->video ? "/kryzen/data/Videos" : "/kryzen/data/Pictures"))
+            vfs_mkdir(m->video ? "/kryzen/data/Videos" : "/kryzen/data/Pictures");
+        if (!vfs_is_dir(dir) && vfs_mkdir(dir) != 0) { media_finish(m, "could not create the media output folder"); return; }
+        for (int tries = 0; tries < 10000; tries++) {
+            unsigned seq = ++g_media_file_seq;
+            snprintf(m->path, sizeof(m->path), "%s/%s-%04u.%s", dir,
+                     m->video ? "video" : "image", seq,
+                     m->video ? "mp4" : !strcmp(m->mime, "image/jpeg") ? "jpg" : "png");
+            if (!vfs_exists(m->path)) break;
+            m->path[0] = 0;
+        }
+        if (!m->path[0]) { media_finish(m, "could not choose a new output filename"); return; }
+        m->fd = vfs_open(m->path, VFS_FLAG_WRITE | VFS_FLAG_CREATE | VFS_FLAG_TRUNC);
+        if (m->fd < 0) { media_finish(m, "could not create the output file in the VFS"); return; }
+        m->received = 0;
+        m->next_chunk = 0;
+        return;
+    }
+    if (!strncmp(p, "MEDIA_OUT_CHUNK:", 16)) {
+        p += 16;
+        const char *a = strchr(p, ':'); if (!a) return;
+        const char *b = strchr(a + 1, ':'); if (!b || (size_t)(a - p) >= sizeof(token)) return;
+        memcpy(token, p, (size_t)(a - p)); token[a - p] = 0;
+        media_pending_t *m = media_by_token(token); if (!m) return;
+        long seq = media_parse_uint(a + 1);
+        if (seq != m->next_chunk++ || m->fd < 0) { media_finish(m, "Gemini media bytes arrived out of order"); return; }
+        static uint8_t decoded[36u * 1024u];
+        size_t n = 0;
+        if (media_base64_decode(b + 1, decoded, sizeof(decoded), &n) != 0 ||
+            m->received + (long)n > m->expected || vfs_write(m->fd, decoded, n) != (int)n) {
+            media_finish(m, "the generated media could not be written to the OS filesystem"); return;
+        }
+        m->received += (long)n;
+        return;
+    }
+    if (!strncmp(p, "MEDIA_OUT_END:", 14)) {
+        media_pending_t *m = media_by_token(p + 14);
+        if (!m) return;
+        if (m->fd >= 0) { vfs_close(m->fd); m->fd = -1; }
+        if (m->received != m->expected) { media_finish(m, "the generated media transfer was incomplete"); return; }
+        media_finish(m, NULL);
+    }
+}
+
 void ai_tools_confirm(int allow)
 {
     if (!g_pending.active) return;
@@ -2249,6 +2637,14 @@ void ai_tools_run(const char *id, const char *name, const char *args)
 static int needs_confirm(const char *name, const char *args, char *why, size_t n)
 {
     char a[160], b[160], path[200];
+    if (!strcmp(name, "os_code_build")) {
+        json_str(args, "target", a, sizeof(a));
+        if (!strcmp(a, "clean")) {
+            snprintf(why, n, "remove generated build files and the cached software layer");
+            return 1;
+        }
+        return 0;
+    }
     if (!strcmp(name, "write_file")) {
         return 0;
     }
@@ -2393,6 +2789,10 @@ static int tool_changes_state(const char *name, const char *args)
         json_str(args, "action", action, sizeof(action));
         return strcmp(action, "status") && strcmp(action, "list");
     }
+    if (!strcmp(name, "camera")) {
+        json_str(args, "action", action, sizeof(action));
+        return !strcmp(action, "capture");
+    }
     if (!strcmp(name, "disk_action")) {
         json_str(args, "action", action, sizeof(action));
         return strcmp(action, "list") && strcmp(action, "info");
@@ -2414,6 +2814,7 @@ static int tool_changes_state(const char *name, const char *args)
         "system_status", "list_processes", "list_devices", "device_details", "list_disks",
         "disk_check_status", "network_info", "get_settings", "terminal_status", "read_screen",
         "list_packages", "list_drives", "web_search", "read_webpage", "research",
+        "os_code_status", "os_code_search", "os_code_read", "os_code_diagnose",
     };
     for (size_t i = 0; i < sizeof(READ_ONLY) / sizeof(READ_ONLY[0]); i++)
         if (!strcmp(name, READ_ONLY[i])) return 0;
@@ -2424,7 +2825,7 @@ static int tool_changes_state(const char *name, const char *args)
  * that says most about what it would do. */
 static void act_detail(const char *name, const char *args, char *out, size_t n)
 {
-    static const char *const KEYS[] = { "command", "path", "text", "name", "url", "query", "action", "value" };
+    static const char *const KEYS[] = { "command", "path", "text", "name", "url", "query", "action", "value", "target", "symptom" };
     char v[120];
     out[0] = 0;
     for (size_t i = 0; i < sizeof(KEYS) / sizeof(KEYS[0]); i++) {
@@ -2444,8 +2845,11 @@ static void run_tool(const char *id, const char *name, const char *args, int con
     char why[160];
     result[0] = 0;
 
-    /* The account and settings folder is off limits, whatever the path. */
-    {
+    /* The account and settings folder is off limits, whatever the path.
+     * os_code_* has its own host-repository path checks; scanning source text
+     * as if it were an ordinary VFS path would reject code that discusses a
+     * key file or contains a JSON field named "path". */
+    if (strncmp(name, "os_code_", 8)) {
         char raw[200], chk[200];
         static const char *const keys[] = { "path", "from", "to" };
         for (int i = 0; i < 3; i++) {
@@ -2489,6 +2893,47 @@ static void run_tool(const char *id, const char *name, const char *args, int con
         return;                                             /* the result is sent after the choice */
     }
 
+    if (!strncmp(name, "os_code_", 8)) {
+        if (!speech_host_bridge_active()) {
+            ai_history_record(name, detail, AI_ACT_FAILED);
+            tool_reply(id, "error: source-tree operations require the linked host bridge and a Kryzen OS checkout");
+            return;
+        }
+        code_pending_t *pending = NULL;
+        for (size_t i = 0; i < sizeof(g_code_pending) / sizeof(g_code_pending[0]); i++)
+            if (!g_code_pending[i].active) { pending = &g_code_pending[i]; break; }
+        if (!pending) {
+            ai_history_record(name, detail, AI_ACT_FAILED);
+            tool_reply(id, "error: too many source operations are already running");
+            return;
+        }
+        if (strlen(args) > 60000) {
+            ai_history_record(name, detail, AI_ACT_FAILED);
+            tool_reply(id, "error: source operation arguments exceed the serial bridge limit");
+            return;
+        }
+        memset(pending, 0, sizeof(*pending));
+        pending->active = 1;
+        snprintf(pending->id, sizeof(pending->id), "%s", id);
+        snprintf(pending->name, sizeof(pending->name), "%s", name);
+        snprintf(pending->detail, sizeof(pending->detail), "%s", detail);
+        char head[144];
+        snprintf(head, sizeof(head), "CODE:%s:%s:", id, name);
+        if (!strcmp(name, "os_code_build")) {
+            ui_shell_set_status("WORKING");
+            ui_shell_display("Building Kryzen OS from source on the host. The desktop remains available.");
+        }
+        send_line(head, args);
+        terminal_printf("[AI CODE] Started %s on the host\n", name);
+        return;
+    }
+
+    if (!strcmp(name, "create_media")) {
+        if (media_start(id, args, detail) != 0)
+            ai_history_record(name, detail, AI_ACT_FAILED);
+        return;                         /* result arrives after Gemini and file transfer finish */
+    }
+
     tool_dispatch(name, args, &o);
 
     /* Completed, or could not be completed: tools report a failure by
@@ -2497,6 +2942,34 @@ static void run_tool(const char *id, const char *name, const char *args, int con
 
     tool_reply(id, result);
     terminal_printf("[AI TOOL] %s -> %u bytes\n", name, (unsigned)o.len);
+}
+
+void ai_tools_code_result(const char *id, const char *escaped)
+{
+    code_pending_t *pending = NULL;
+    for (size_t i = 0; i < sizeof(g_code_pending) / sizeof(g_code_pending[0]); i++) {
+        if (g_code_pending[i].active && !strcmp(g_code_pending[i].id, id)) {
+            pending = &g_code_pending[i];
+            break;
+        }
+    }
+    if (!pending) return; /* late or duplicate bridge reply */
+
+    static char decoded[6144];
+    size_t n = 0;
+    for (const char *p = escaped; *p && n + 1 < sizeof(decoded); p++) {
+        if (*p == '\\' && p[1] == 'n') { decoded[n++] = '\n'; p++; }
+        else if (*p == '\\' && p[1] == '\\') { decoded[n++] = '\\'; p++; }
+        else decoded[n++] = *p;
+    }
+    decoded[n] = 0;
+    int failed = !strncmp(decoded, "error:", 6);
+    ai_history_record(pending->name, pending->detail, failed ? AI_ACT_FAILED : AI_ACT_DONE);
+    terminal_printf("[AI CODE] %s -> %u bytes\n", pending->name, (unsigned)n);
+    char saved_id[96];
+    snprintf(saved_id, sizeof(saved_id), "%s", pending->id);
+    pending->active = 0;
+    tool_reply(saved_id, decoded);
 }
 
 /* ==========================================================================
@@ -2514,6 +2987,23 @@ const char *ai_cloud_status(void)
 
 int ai_host_line(const char *line)
 {
+    if (!strncmp(line, "MEDIA_", 6)) {
+        media_host_line(line);
+        return 1;
+    }
+    if (!strncmp(line, "CODE_RESULT:", 12)) {
+        const char *id = line + 12;
+        const char *sep;
+        if (!strncmp(id, "online:", 7)) sep = strchr(id + 7, ':');
+        else sep = strchr(id, ':');
+        if (sep && sep > id && (size_t)(sep - id) < 96) {
+            char request_id[96];
+            memcpy(request_id, id, (size_t)(sep - id));
+            request_id[sep - id] = 0;
+            ai_tools_code_result(request_id, sep + 1);
+        }
+        return 1;
+    }
     if (!strncmp(line, "AI:CLOUD ", 9)) {
         snprintf(g_cloud, sizeof(g_cloud), "%s", line + 9);
         g_cloud_beat = g_kstate.uptime_ticks;
@@ -2537,11 +3027,16 @@ int ai_host_line(const char *line)
         }
         return !strncmp(line, "AI:", 3) || !strncmp(line, "REPLY:", 6);
     }
+    if (!strncmp(line, "AI:FAILED ", 10)) {
+        snprintf(g_host_failure, sizeof(g_host_failure), "%s", line + 10);
+        return 1;
+    }
     if (!strncmp(line, "AI:ONLINE", 9)) {
         int first = !governor_ai_online();
         governor_ai_heartbeat();
         const char *m = line[9] == ' ' ? line + 10 : "";
         snprintf(g_model, sizeof(g_model), "%s", m);
+        g_host_failure[0] = 0;
         if (first) {
             terminal_printf("[AI] Language model online: %s\n", g_model);
             ui_shell_display("My language model is online.");
@@ -2552,6 +3047,7 @@ int ai_host_line(const char *line)
         if (!g_loading_seen) terminal_puts("[AI] Language model is starting on the host\n");
         g_loading_beat = g_kstate.uptime_ticks;
         g_loading_seen = 1;
+        g_host_failure[0] = 0;
         return 1;
     }
     if (!strncmp(line, "AI:THINKING", 11)) {

@@ -181,6 +181,7 @@ typedef struct process {
     int            vm_space;        /* address space id, 0 = kernel's */
     uint64_t       cr3;             /* its page table, 0 = kernel's   */
     uint64_t       fs_base;         /* user TLS pointer (Linux arch_prctl) */
+    uint64_t       gs_base;         /* user GS base (arch_prctl ARCH_SET_GS: Firefox's WebAssembly sandboxes) */
     struct { uint32_t from; uint64_t value; } mailbox[MAILBOX_SIZE];
     int            mail_head, mail_count;
     uint8_t       *stack;           /* PROC_STACK_SIZE, allocated when the slot is first used, kept for reuse (last field: spawn's memset keeps it) */
@@ -194,6 +195,9 @@ typedef struct { int used; char name[24]; int count; } ksem_t;
 static process_t  proc_pool[MAX_PROCESSES];
 static process_t *current_proc = NULL;
 static uint32_t   next_pid = 1;
+
+/* The newest process id handed out: goes up whenever anything starts. */
+uint32_t proc_last_pid(void) { return next_pid - 1; }
 static int        sched_ready = 0;      /* scheduler_init() has run          */
 static int        sched_idle = 0;       /* CPU is halted waiting for work    */
 static uint64_t   sched_idle_ticks = 0;
@@ -260,6 +264,8 @@ void context_switch(void *from_void, void *to_void)
     __asm__ volatile ("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000100));
     from->fs_base = (uint64_t)hi << 32 | lo;
     __asm__ volatile ("wrmsr" :: "c"(0xC0000100), "a"((uint32_t)to->fs_base), "d"((uint32_t)(to->fs_base >> 32)));
+    if (from->gs_base != to->gs_base)
+        __asm__ volatile ("wrmsr" :: "c"(0xC0000101), "a"((uint32_t)to->gs_base), "d"((uint32_t)(to->gs_base >> 32)));
     context_switch_asm(&from->rsp, &to->rsp);
 }
 
@@ -337,6 +343,9 @@ static void schedule(void)
     if (next->fs_base != prev->fs_base)
         __asm__ volatile ("wrmsr" :: "c"(0xC0000100), "a"((uint32_t)next->fs_base),
                           "d"((uint32_t)(next->fs_base >> 32)));
+    if (next->gs_base != prev->gs_base)                 /* the kernel never uses GS: it is the program's */
+        __asm__ volatile ("wrmsr" :: "c"(0xC0000101), "a"((uint32_t)next->gs_base),
+                          "d"((uint32_t)(next->gs_base >> 32)));
 
     context_switch_asm(&prev->rsp, &next->rsp);
 }
@@ -431,6 +440,7 @@ uint32_t proc_spawn(const char *name, void (*fn)(void), int prio, uint32_t flags
     memset(p, 0, offsetof(process_t, stack));
     p->pid = next_pid++;
     p->ppid = current_proc ? current_proc->pid : 0;
+    p->gs_base = current_proc ? current_proc->gs_base : 0;  /* a Linux thread or child starts with its creator's */
     p->priority = (proc_prio_t)prio;
     p->flags = flags;
     p->entry = fn;
@@ -551,10 +561,12 @@ int proc_wait(uint32_t pid, int *code)
 /* Linux wait4/waitpid: waits for a child of `parent` (want > 0: that one;
  * otherwise any) to finish. Returns 1 with its pid and code, 0 if none has
  * finished yet and nohang is set, -1 if there is no such child. The record
- * is consumed, like a reaped zombie. */
+ * is consumed, like a reaped zombie, unless nohang has PROC_WAIT_PEEK
+ * (waitid's WNOWAIT: the child stays there to be waited for again). */
 int proc_wait_child(uint32_t parent, int32_t want, int nohang, uint32_t *pid_out, int *code_out)
 {
-    int noted = 0;
+    int noted = 0, peek = nohang & PROC_WAIT_PEEK;
+    nohang &= 1;
     for (;;) {
         uint64_t irq = irq_save();
         for (int i = 0; i < EXIT_RECORDS; i++) {
@@ -562,7 +574,7 @@ int proc_wait_child(uint32_t parent, int32_t want, int nohang, uint32_t *pid_out
             if (want > 0 && g_exits[i].pid != (uint32_t)want) continue;
             if (pid_out) *pid_out = g_exits[i].pid;
             if (code_out) *code_out = g_exits[i].code;
-            g_exits[i].pid = 0;
+            if (!peek) g_exits[i].pid = 0;
             irq_restore(irq);
             if (noted) proc_set_note(0);
             return 1;
@@ -617,9 +629,30 @@ void proc_set_fs_base(uint64_t v)
     __asm__ volatile ("wrmsr" :: "c"(0xC0000100), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)));
 }
 
+void proc_set_gs_base(uint64_t v)
+{
+    if (current_proc) current_proc->gs_base = v;
+    __asm__ volatile ("wrmsr" :: "c"(0xC0000101), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)));
+}
+
+uint64_t proc_get_gs_base(void)
+{
+    return current_proc ? current_proc->gs_base : 0;
+}
+
 uint64_t proc_get_fs_base(void)
 {
     return current_proc ? current_proc->fs_base : 0;
+}
+
+/* Makes `parent` the parent of `pid`: a Linux program's children belong to
+ * the whole program, whichever of its threads started them. */
+void proc_set_parent(uint32_t pid, uint32_t parent)
+{
+    uint64_t irq = irq_save();
+    process_t *p = proc_by_pid(pid);
+    if (p) p->ppid = parent;
+    irq_restore(irq);
 }
 
 uint32_t proc_parent(uint32_t pid)
@@ -1102,7 +1135,7 @@ void cpu_relax(void)
  * 3. PHYSICAL MEMORY MANAGER
  * Bitmap-based frame allocator.
  * One bit per 4 KB page. 0 = free, 1 = used.
- * Supports contiguous allocation for the AI model pool.
+ * Supports contiguous allocation (DMA buffers, large kernel buffers).
  * ============================================================================ */
 
 #define PAGE_SIZE  4096UL
@@ -1164,19 +1197,25 @@ void pmm_reserve_range(uint64_t base, uint64_t len)
     }
 }
 
-/* Allocate a single 4 KB frame. Searches from where the last search ended
- * rather than from frame 0 every time. */
-uint64_t pmm_alloc_frame(void)
-{
-    static uint64_t hint = 0;
-    uint64_t irqf = irq_save();
+/* Allocate one frame below a physical ceiling. Kernel page tables are
+ * reached through the identity map, so their frames must stay below 4 GiB;
+ * ordinary data can use any frame reported by the firmware. */
+static uint64_t g_frame_hint;
 
-    for (uint64_t n = 0; n < total_frames; n++) {
-        uint64_t f = (hint + n) % total_frames;
+uint64_t pmm_alloc_frame_below(uint64_t limit)
+{
+    uint64_t irqf = irq_save();
+    uint64_t ceiling = limit / PAGE_SIZE;
+    uint64_t count = total_frames < ceiling ? total_frames : ceiling;
+    if (!count) { irq_restore(irqf); return 0; }
+    uint64_t start = g_frame_hint < count ? g_frame_hint : 0;
+
+    for (uint64_t n = 0; n < count; n++) {
+        uint64_t f = (start + n) % count;
         if (f != 0 && pmm_is_free(f)) {
             pmm_set_used(f);
             free_frames--;
-            hint = f + 1;
+            g_frame_hint = f + 1;
             irq_restore(irqf);
             return f * PAGE_SIZE;
         }
@@ -1185,12 +1224,17 @@ uint64_t pmm_alloc_frame(void)
     return 0; /* out of memory */
 }
 
+uint64_t pmm_alloc_frame(void)
+{
+    return pmm_alloc_frame_below(UINT64_MAX);
+}
+
 /* Extra references to a frame: shared memory (one page mapped into several
  * processes, kernel/linux.c memfd_create / MAP_SHARED). A frame normally has
  * one owner and no entry here; each pmm_ref_frame() adds an owner, and
  * pmm_free_frame() frees the frame only when the last owner lets go. Only
  * shared frames have entries, so a small hash table does. */
-#define FREF_SLOTS 131072
+#define FREF_SLOTS (1u << 20)                  /* shared frames: page cache, MAP_SHARED, copy-on-write after fork */
 static struct { uint32_t frame; uint32_t refs; } g_fref[FREF_SLOTS];    /* frame + 1, 0 = empty */
 static uint32_t g_fref_used;
 
@@ -1237,6 +1281,15 @@ int pmm_ref_frame(uint64_t phys)
     return rc;
 }
 
+/* 1 if someone else holds this frame too (see pmm_ref_frame). */
+int pmm_frame_shared(uint64_t phys)
+{
+    uint64_t irqf = irq_save();
+    int r = g_fref_used && fref_find((uint32_t)(phys / PAGE_SIZE) + 1) >= 0;
+    irq_restore(irqf);
+    return r;
+}
+
 void pmm_free_frame(uint64_t phys)
 {
     uint64_t irqf = irq_save();
@@ -1264,7 +1317,7 @@ void pmm_get_stats(uint64_t *total, uint64_t *free_count)
     if (free_count) *free_count = free_frames;
 }
 
-/* Allocate N contiguous frames (DMA buffers: the model pool, disk, network,
+/* Allocate N contiguous frames (DMA buffers: disk, network,
  * audio and USB rings). Lowest fit, so DMA memory stays low.
  *
  * Interrupts are held off for the search: pmm_alloc_frame() may run from an
@@ -1415,12 +1468,8 @@ void kfree(void *ptr)
     irq_restore(irqf);
 }
 
-/*
- * Large allocations — backed directly by PMM pages, tracked in a small
- * side table (rather than a header in front of the returned pointer) so
- * the returned buffer stays page-aligned, which matters for DMA and for
- * any future AVX-aligned tensor loads of model weights.
- */
+/* Large allocations are page-aligned virtual buffers backed by PMM pages.
+ * Hardware DMA users must use pmm_alloc_contiguous() explicitly. */
 void heap_get_stats(uint64_t *used_bytes, uint64_t *free_bytes, uint64_t *total_bytes)
 {
     uint64_t used = 0, avail = 0;
@@ -1439,38 +1488,119 @@ void heap_get_stats(uint64_t *used_bytes, uint64_t *free_bytes, uint64_t *total_
 }
 
 #define MAX_LARGE_ALLOCS 16384     /* every file of a page or more is one (vfs.c) */
-typedef struct { void *ptr; uint64_t pages; } large_alloc_t;
+#define LARGE_KVA_BASE  0xFFFFFFA000000000ULL
+#define LARGE_KVA_END   0xFFFFFFC000000000ULL
+typedef struct {
+    void *ptr;
+    uint64_t pages;
+    uint64_t phys;                 /* nonzero only for the early contiguous fallback */
+    uint8_t mapped;
+    uint8_t ready;
+    uint8_t freeing;
+} large_alloc_t;
 static large_alloc_t large_allocs[MAX_LARGE_ALLOCS];
 
 void *kmalloc_large(size_t size)
 {
     if (size == 0) return NULL;
+    if (size > UINT64_MAX - (PAGE_SIZE - 1)) return NULL;
     uint64_t pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint64_t bytes = pages * PAGE_SIZE;
 
     uint64_t irqf = irq_save();
-    uint64_t phys = pmm_alloc_contiguous(pages);
-    if (!phys) {
+    int slot = -1;
+    for (int i = 0; i < MAX_LARGE_ALLOCS; i++)
+        if (!large_allocs[i].ptr) { slot = i; break; }
+    if (slot < 0) {
         irq_restore(irqf);
-        terminal_printf("[HEAP] kmalloc_large: failed to allocate %llu pages "
-                         "(%zu bytes requested)\n", pages, size);
+        terminal_puts("[HEAP] kmalloc_large: allocation tracking table full\n");
         return NULL;
     }
 
-    for (int i = 0; i < MAX_LARGE_ALLOCS; i++) {
-        if (!large_allocs[i].ptr) {
-            large_allocs[i].ptr   = (void *)phys;
-            large_allocs[i].pages = pages;
+    /* Large buffers need a contiguous virtual range, not physically
+     * adjacent RAM. Reserve a hole in a shared kernel-only window, then map
+     * independently allocated frames into it. This is the same model used
+     * by normal kernel vmalloc allocators and avoids failures on fragmented
+     * memory after the Linux compatibility layer has been unpacked. */
+    uint64_t virt = LARGE_KVA_BASE;
+    int found = bytes <= LARGE_KVA_END - LARGE_KVA_BASE;
+    while (found && virt <= LARGE_KVA_END - bytes) {
+        uint64_t next = virt;
+        int overlap = 0;
+        for (int i = 0; i < MAX_LARGE_ALLOCS; i++) {
+            large_alloc_t *a = &large_allocs[i];
+            if (!a->ptr || !a->mapped) continue;
+            uint64_t start = (uint64_t)a->ptr;
+            uint64_t end = start + a->pages * PAGE_SIZE;
+            if (virt < end && virt + bytes > start) {
+                next = end;
+                overlap = 1;
+                break;
+            }
+        }
+        if (!overlap) break;
+        virt = next;
+    }
+    if (virt > LARGE_KVA_END - bytes) found = 0;
+    if (found) {
+        large_allocs[slot].ptr = (void *)virt;
+        large_allocs[slot].pages = pages;
+        large_allocs[slot].mapped = 1;
+        large_allocs[slot].ready = 0;
+        large_allocs[slot].freeing = 0;
+    }
+    irq_restore(irqf);
+
+    if (found) {
+        uint64_t mapped = 0;
+        for (; mapped < pages; mapped++) {
+            uint64_t frame = pmm_alloc_frame();
+            if (!frame || vmm_kernel_map_page(virt + mapped * PAGE_SIZE, frame) != 0) {
+                if (frame) pmm_free_frame(frame);
+                break;
+            }
+        }
+        if (mapped == pages) {
+            irqf = irq_save();
+            large_allocs[slot].ready = 1;
+            irq_restore(irqf);
+            return (void *)virt;
+        }
+        while (mapped) {
+            uint64_t frame = vmm_kernel_unmap_page(virt + --mapped * PAGE_SIZE);
+            if (frame) pmm_free_frame(frame);
+        }
+        irqf = irq_save();
+        memset(&large_allocs[slot], 0, sizeof(large_allocs[slot]));
+        irq_restore(irqf);
+    }
+
+    /* Before VMM initialization, or if page-table memory is exhausted, keep
+     * the old low-memory contiguous allocation as a boot-time fallback. */
+    uint64_t phys = pmm_alloc_contiguous(pages);
+    if (phys && (bytes > 0x100000000ULL || phys > 0x100000000ULL - bytes)) {
+        for (uint64_t i = 0; i < pages; i++) pmm_free_frame(phys + i * PAGE_SIZE);
+        phys = 0;                       /* direct addresses are identity mapped only below 4 GiB */
+    }
+    if (phys) {
+        irqf = irq_save();
+        slot = -1;
+        for (int i = 0; i < MAX_LARGE_ALLOCS; i++)
+            if (!large_allocs[i].ptr) { slot = i; break; }
+        if (slot >= 0) {
+            large_allocs[slot].ptr = (void *)phys;
+            large_allocs[slot].pages = pages;
+            large_allocs[slot].phys = phys;
+            large_allocs[slot].mapped = 0;
+            large_allocs[slot].ready = 1;
+            large_allocs[slot].freeing = 0;
             irq_restore(irqf);
             return (void *)phys;
         }
+        irq_restore(irqf);
+        for (uint64_t i = 0; i < pages; i++) pmm_free_frame(phys + i * PAGE_SIZE);
     }
-
-    /* No tracking slot left — release immediately rather than hand back a
-     * pointer kfree_large() could never reclaim. */
-    for (uint64_t i = 0; i < pages; i++)
-        pmm_free_frame(phys + i * PAGE_SIZE);
-    irq_restore(irqf);
-    terminal_puts("[HEAP] kmalloc_large: tracking table full\n");
+    terminal_printf("[HEAP] kmalloc_large: failed to allocate %llu pages (%zu bytes requested)\n", pages, size);
     return NULL;
 }
 
@@ -1483,11 +1613,24 @@ void kfree_large(void *ptr, size_t size)
 
     uint64_t irqf = irq_save();
     for (int i = 0; i < MAX_LARGE_ALLOCS; i++) {
-        if (large_allocs[i].ptr == ptr) {
-            for (uint64_t f = 0; f < large_allocs[i].pages; f++)
-                pmm_free_frame((uint64_t)ptr + f * PAGE_SIZE);
-            large_allocs[i].ptr   = NULL;
-            large_allocs[i].pages = 0;
+        if (large_allocs[i].ptr == ptr && large_allocs[i].ready && !large_allocs[i].freeing) {
+            large_allocs[i].freeing = 1;
+            uint64_t pages = large_allocs[i].pages;
+            uint64_t phys = large_allocs[i].phys;
+            int mapped = large_allocs[i].mapped;
+            irq_restore(irqf);
+
+            for (uint64_t f = 0; f < pages; f++) {
+                if (mapped) {
+                    uint64_t frame = vmm_kernel_unmap_page((uint64_t)ptr + f * PAGE_SIZE);
+                    if (frame) pmm_free_frame(frame);
+                } else {
+                    pmm_free_frame(phys + f * PAGE_SIZE);
+                }
+            }
+
+            irqf = irq_save();
+            memset(&large_allocs[i], 0, sizeof(large_allocs[i]));
             irq_restore(irqf);
             return;
         }

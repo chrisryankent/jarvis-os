@@ -23,8 +23,8 @@ int  file_explorer_trash_path(const char *path);
  * that folder; it shows up here and in Files > Desktop.
  */
 #define DICON_W      92
-#define DICON_H      80
-#define DICON_GAP    4
+#define DICON_H      96
+#define DICON_GAP    8
 #define DICON_MAX    40
 #define DESKTOP_DIR  "/kryzen/desktop"
 
@@ -33,6 +33,7 @@ typedef struct {
     char target[200];       /* app name, or a path */
     icon_id_t icon;
     int is_file_item;       /* lives in DESKTOP_DIR (can be renamed / deleted) */
+    int launcher;           /* a .desktop shortcut: label and icon are its app's */
 } desktop_icon_t;
 
 static desktop_icon_t g_dicons[DICON_MAX];
@@ -42,6 +43,7 @@ static int g_dicon_selected = -1;
 static int g_dicon_last_click = -1;
 static uint32_t g_dicon_last_time = 0;
 static int g_dfiles_dirty = 1;
+static uint32_t g_dicon_apps_gen;   /* the app list the shortcuts were matched against */
 static char g_dlisting[8192];
 
 /* Inline rename of a desktop file icon */
@@ -83,6 +85,7 @@ void desktop_init(void)
     desktop_add_icon("AI Studio",      "JARVIS",                  ICON_NEURAL);
     desktop_add_icon("Code Workspace", "Notepad",                 ICON_CODE);
     desktop_add_icon("Games & Apps",   "Apps",                    ICON_STORE);
+    desktop_add_icon("Tor Browser",    "Tor Browser",             ICON_BROWSER);
     g_dicon_sys_count = g_dicon_count;
     g_dfiles_dirty = 1;
 }
@@ -95,6 +98,7 @@ static void desktop_reload_files(void)
         strncpy(selected, g_dicons[g_dicon_selected].target, sizeof(selected) - 1);
 
     g_dfiles_dirty = 0;
+    g_dicon_apps_gen = lxapps_generation();
     g_dicon_count = g_dicon_sys_count;
     if (g_dicon_selected >= g_dicon_sys_count) g_dicon_selected = -1;
     if (g_drename.idx >= 0) g_drename.idx = -1;
@@ -128,6 +132,8 @@ static void desktop_reload_files(void)
                 memcpy(d->target, full, flen);
                 d->icon = is_dir ? ICON_FOLDER : ICON_FILE;
                 d->is_file_item = 1;
+                if (!is_dir && lxapps_launcher_name(d->target, d->label, sizeof(d->label)))
+                    d->launcher = 1;            /* "LibreOffice Writer", not "libreoffice-writer.desktop" */
                 if (selected[0] && strcmp(selected, d->target) == 0)
                     g_dicon_selected = g_dicon_count;
                 g_dicon_count++;
@@ -267,7 +273,7 @@ static void panel_draw(void)
         if (focused || g_panel.hover == i)
             fb_blend_rounded_rect(x + 6, ry + 1, w - 12, PANEL_ROW_H - 2, 8, 0x00FFFFFF, focused ? 40 : 26);
         if (focused) fb_fill_rounded_rect(x + 2, ry + 9, 3, PANEL_ROW_H - 18, 1, UI_NEON_CYAN);
-        icon_draw(app->icon, shut ? x + (w - 24) / 2 : x + 14, ry + 5, 24);
+        app_icon_draw(app, shut ? x + (w - 24) / 2 : x + 14, ry + 5, 24);
         if (!shut) {
             ui_text_fit(x + 50, ry + 9, w - 70, app->name, T(TEXT));
             if (running) fb_fill_circle(x + w - 14, ry + PANEL_ROW_H / 2, 2, focused ? UI_NEON_CYAN : T(TEXT_DIM));
@@ -284,7 +290,7 @@ static int panel_click(int px, int py)
     if (hit == -1) return 0;
     if (hit == -2) { setting_set_int("panel_collapsed", !panel_collapsed()); g_panel.hover = -1; }
     else if (hit == -3) {
-        if (assistant_enabled()) desktop_app_launch(desktop_app_find("assistant"));
+        if (assistant_enabled()) desktop_app_launch_new(desktop_app_find("assistant"));
         else settings_show_assistant();
     }
     else if (hit >= 0 && hit < g_panel.count) desktop_app_activate(g_panel.app[hit]);
@@ -337,6 +343,22 @@ static int wd_days_in(int year, int month)
     return d[(month + 11) % 12];
 }
 
+static uint32_t desktop_icon_tint(icon_id_t icon)
+{
+    switch (icon) {
+    case ICON_FOLDER: case ICON_DRIVE: case ICON_USB: return 0x003B8FEA;
+    case ICON_BROWSER: return 0x002D83E8;
+    case ICON_TRASH: case ICON_PHOTOS: return 0x00E65F91;
+    case ICON_GEAR: case ICON_CONTROL: case ICON_DEVICES: return 0x00745CE0;
+    case ICON_JARVIS: case ICON_NEURAL: case ICON_COPILOT: return 0x00875FE8;
+    case ICON_CALC: case ICON_CLOCK: return 0x00D39330;
+    case ICON_STORE: case ICON_PACKAGE: return 0x002DAD87;
+    case ICON_TERMINAL: case ICON_CODE: return 0x00436CC8;
+    case ICON_SHIELD: return 0x002DAF7C;
+    default: return 0x004F62A8;
+    }
+}
+
 static void widgets_draw(void)
 {
     int x, ys, yc, ya;
@@ -348,7 +370,7 @@ static void widgets_draw(void)
     /* status strip */
     net_info_t ni;
     net_get_info(&ni);
-    ui_glass(x, ys, WIDGET_W, 40, 10);
+    ui_glass_tinted(x, ys, WIDGET_W, 40, 10, 0x004C70DA, 62);
     glyph_draw(GLYPH_DISPLAY, x + 10, ys + 11, 18, T(TEXT), 0);
     glyph_draw(GLYPH_NET, x + 38, ys + 11, 18, ni.configured ? T(TEXT) : T(TEXT_DIM), 0);
     glyph_draw(GLYPH_BELL, x + 66, ys + 11, 18, T(TEXT), 0);
@@ -371,7 +393,7 @@ static void widgets_draw(void)
         static const char *const dn[7] = { "Su", "Mo", "Tu", "We", "Th", "Fr", "Sa" };
         sys_time_t t;
         sys_get_time(&t);
-        ui_glass(x, yc, WIDGET_W, 176, 10);
+        ui_glass_tinted(x, yc, WIDGET_W, 176, 12, 0x006D55CC, 54);
         int cw = (WIDGET_W - 16) / 7;
         for (int d = 0; d < 7; d++)
             fb_text(x + 8 + d * cw + (cw - fb_text_width_font(dn[d], FONT_SMALL)) / 2, yc + 8, dn[d], T(TEXT_DIM), FONT_SMALL);
@@ -395,7 +417,7 @@ static void widgets_draw(void)
     /* the assistant's activity: microphone level over the last half minute */
     if (ya + 70 < H - TASKBAR_H) {
         char title[64];
-        ui_glass(x, ya, WIDGET_W, 70, 10);
+        ui_glass_tinted(x, ya, WIDGET_W, 70, 12, 0x005B4AB0, 58);
         snprintf(title, sizeof(title), "AI Activity  \x80  %s", assistant_enabled() ? ui_shell_get_status() : "OFF");
         ui_text_fit(x + 12, ya + 8, WIDGET_W - 24, title, T(TEXT));
         int bw = (WIDGET_W - 24) / CPU_SAMPLES;
@@ -451,7 +473,7 @@ static void dicon_rect(int i, int *x, int *y)
 
 void desktop_draw(void)
 {
-    if (g_dfiles_dirty)
+    if (g_dfiles_dirty || g_dicon_apps_gen != lxapps_generation())   /* software installed or removed */
         desktop_reload_files();
 
     wallpaper_draw();
@@ -468,10 +490,20 @@ void desktop_draw(void)
             dicon_rect(i, &x, &y);
 
             if (i == g_dicon_selected) {
-                fb_blend_rounded_rect(x, y, DICON_W, DICON_H, 10, T(ACCENT), 44);
-                fb_neon_rounded_rect(x, y, DICON_W, DICON_H, 10, 1, 0, T(ACCENT), T(ACCENT), 200);
+                fb_blend_rounded_rect(x, y, DICON_W, DICON_H, 18, T(ACCENT), 38);
+                fb_draw_rounded_rect(x, y, DICON_W, DICON_H, 18, 0x00FFFFFF);
             }
-            icon_draw(g_dicons[i].icon, x + (DICON_W - 40) / 2, y + 6, 40);
+
+            /* Rounded, softly tinted app tile, with each app's real icon. */
+            {
+                int tile = 56, tx = x + (DICON_W - tile) / 2;
+                uint32_t tint = desktop_icon_tint(g_dicons[i].icon);
+                fb_blend_rounded_rect(tx, y + 2, tile, tile, 16, tint, 92);
+                fb_draw_rounded_rect(tx, y + 2, tile, tile, 16, 0x00FFFFFF);
+                if (!g_dicons[i].launcher || !lxapps_launcher_draw_icon(g_dicons[i].target,
+                        x + (DICON_W - 44) / 2, y + 8, 44))
+                    icon_draw(g_dicons[i].icon, x + (DICON_W - 44) / 2, y + 8, 44);
+            }
 
             if (i == g_drename.idx) {
                 /* edit box, wide enough for the name being typed */
@@ -479,28 +511,21 @@ void desktop_draw(void)
                 if (bw < DICON_W + 20) bw = DICON_W + 20;
                 int bx = x + (DICON_W - bw) / 2;
                 if (bx < 2) bx = 2;
-                fb_fill_rect(bx, y + 53, bw, 22, T(INPUT));
-                fb_draw_rect(bx, y + 53, bw, 22, T(ACCENT));
+                fb_fill_rect(bx, y + 64, bw, 22, T(INPUT));
+                fb_draw_rect(bx, y + 64, bw, 22, T(ACCENT));
                 if (g_drename.fresh)
-                    fb_fill_rect(bx + 5, y + 56, fb_text_width_n(g_drename.buf, g_drename.len) + 2, 16, T(ACCENT));
-                fb_draw_text(bx + 6, y + 56, g_drename.buf,
+                    fb_fill_rect(bx + 5, y + 67, fb_text_width_n(g_drename.buf, g_drename.len) + 2, 16, T(ACCENT));
+                fb_draw_text(bx + 6, y + 67, g_drename.buf,
                              g_drename.fresh ? T(ACCENT_TEXT) : T(TEXT));
                 if (!g_drename.fresh)
-                    fb_fill_rect(bx + 7 + fb_text_width_n(g_drename.buf, g_drename.len), y + 56, 1, 16, T(TEXT));
+                    fb_fill_rect(bx + 7 + fb_text_width_n(g_drename.buf, g_drename.len), y + 67, 1, 16, T(TEXT));
                 continue;
             }
 
-            /* Label with drop shadow so it stays crisp on any background */
-            char label[48];
-            snprintf(label, sizeof(label), "%s", g_dicons[i].label);
-            int n = (int)strlen(label);
-            if (fb_text_width(label) > DICON_W + 2) {
-                while (n > 1 && fb_text_width_n(label, n) + fb_text_width(SYM_ELLIPSIS) > DICON_W + 2) n--;
-                memcpy(label + n, SYM_ELLIPSIS, 2);
-            }
-            int tx = x + (DICON_W - fb_text_width(label)) / 2;
-            fb_draw_text(tx + 1, y + 55, label, 0x00000000);
-            fb_draw_text(tx, y + 54, label, 0x00F2F5FF);
+            /* Label with drop shadow so it stays crisp on any background;
+             * a long name takes two lines ("LibreOffice" / "Writer") */
+            ui_text_label2(x + 1, y + 61, DICON_W, g_dicons[i].label, 0x00000000);
+            ui_text_label2(x, y + 60, DICON_W, g_dicons[i].label, 0x00F2F5FF);
         }
     }
 
@@ -538,6 +563,12 @@ void desktop_rename_finish(int commit)
         strcmp(g_drename.buf, g_dicons[idx].label) == 0)
         return;
 
+    if (g_dicons[idx].launcher) {               /* a shortcut's name is inside it */
+        if (lxapps_launcher_rename(g_dicons[idx].target, g_drename.buf) != 0)
+            notification_show("Rename", "The shortcut could not be renamed.", NOTIF_WARNING, 4000);
+        desktop_files_changed();
+        return;
+    }
     char target[200];
     snprintf(target, sizeof(target), "%s/%s", DESKTOP_DIR, g_drename.buf);
     if (vfs_exists(target) || vfs_rename(g_dicons[idx].target, target) != 0) {
@@ -586,7 +617,7 @@ int desktop_handle_click(int x, int y)
     switch (widgets_hit(x, y)) {
     case 1: shell_flyout_toggle(FLY_QUICK); return -2;
     case 2: shell_flyout_toggle(FLY_CALENDAR); return -2;
-    case 3: desktop_app_launch(desktop_app_find("assistant")); return -2;
+    case 3: desktop_app_launch_new(desktop_app_find("assistant")); return -2;
     default: break;
     }
 
@@ -597,7 +628,7 @@ int desktop_handle_click(int x, int y)
         if (!ui_hit(x, y, ix, iy, DICON_W, DICON_H)) continue;
 
         uint32_t now = (uint32_t)g_kstate.uptime_ticks;
-        int is_double = (g_dicon_last_click == i) && (now - g_dicon_last_time <= 50);
+        int is_double = (g_dicon_last_click == i) && (now - g_dicon_last_time <= (uint64_t)ui_double_click_ticks());
 
         g_dicon_selected = i;
         g_dicon_last_click = is_double ? -1 : i;
@@ -761,6 +792,7 @@ enum {
     CTX_REFRESH = 1, CTX_OPEN_TERMINAL, CTX_OPEN_FILES, CTX_ASK_JARVIS,
     CTX_TOGGLE_THEME, CTX_SETTINGS, CTX_SHOW_DESKTOP, CTX_NEW_FOLDER,
     CTX_NEW_TEXT, CTX_ICON_OPEN, CTX_EMPTY_TRASH, CTX_ICON_RENAME, CTX_ICON_DELETE,
+    CTX_ICON_ALLOW, CTX_ICON_LOCATION,
 };
 
 void desktop_open_icon(int icon);                       /* desktop_init.c */
@@ -790,13 +822,13 @@ static void desktop_menu_action(int id, void *ctx)
     switch (id) {
     case CTX_REFRESH:       desktop_wallpaper_invalidate(); break;
     case CTX_SHOW_DESKTOP:  wm_minimize_all(); break;
-    case CTX_OPEN_TERMINAL: desktop_app_launch(desktop_app_find("Terminal")); break;
-    case CTX_OPEN_FILES:    desktop_app_launch(desktop_app_find("Files")); break;
+    case CTX_OPEN_TERMINAL: desktop_app_launch_new(desktop_app_find("Terminal")); break;
+    case CTX_OPEN_FILES:    desktop_app_launch_new(desktop_app_find("Files")); break;
     case CTX_ASK_JARVIS:
-        if (assistant_enabled()) desktop_app_launch(desktop_app_find("assistant"));
+        if (assistant_enabled()) desktop_app_launch_new(desktop_app_find("assistant"));
         else settings_show_assistant();
         break;
-    case CTX_SETTINGS:      desktop_app_launch(desktop_app_find("Settings")); break;
+    case CTX_SETTINGS:      desktop_app_launch_new(desktop_app_find("Settings")); break;
     case CTX_TOGGLE_THEME:
         theme_set_mode(theme_get_mode() == THEME_DARK ? THEME_LIGHT : THEME_DARK);
         break;
@@ -805,6 +837,17 @@ static void desktop_menu_action(int id, void *ctx)
     case CTX_ICON_RENAME:   desktop_rename_start(g_ctx_icon); break;
     case CTX_ICON_DELETE:   g_dicon_selected = g_ctx_icon; desktop_delete_selected(); break;
     case CTX_ICON_OPEN:     desktop_open_icon(g_ctx_icon); break;
+    case CTX_ICON_ALLOW:
+        if (g_ctx_icon >= 0 && g_ctx_icon < g_dicon_count) {
+            lxapps_launcher_allow(g_dicons[g_ctx_icon].target);
+            desktop_open_icon(g_ctx_icon);
+        }
+        break;
+    case CTX_ICON_LOCATION:
+        if (g_ctx_icon >= 0 && g_ctx_icon < g_dicon_count && g_dicons[g_ctx_icon].launcher &&
+            lxapps_launcher_open_location(g_dicons[g_ctx_icon].target) != 0)
+            notification_show("Open file location", "The application executable could not be found in the Linux layer.", NOTIF_WARNING, 5000);
+        break;
     case CTX_EMPTY_TRASH:   file_explorer_empty_trash(); break;
     }
 }
@@ -826,13 +869,17 @@ void desktop_context_open(int x, int y)
     int icon = desktop_icon_at(x, y);
 
     if (icon >= 0) {
-        ui_menu_item_t items[4] = { { "Open", CTX_ICON_OPEN, 0, 0 } };
+        ui_menu_item_t items[6] = { { "Open", CTX_ICON_OPEN, 0, 0 } };
         int n = 1;
         g_ctx_icon = icon;
         g_dicon_selected = icon;
+        if (g_dicons[icon].launcher && !lxapps_launcher_trusted(g_dicons[icon].target))
+            items[n++] = (ui_menu_item_t){ "Allow launching", CTX_ICON_ALLOW, 0, 0 };
         if (g_dicons[icon].is_file_item) {
+            if (g_dicons[icon].launcher)
+                items[n++] = (ui_menu_item_t){ "Open file location", CTX_ICON_LOCATION, 0, 1 };
             items[n++] = (ui_menu_item_t){ "Rename", CTX_ICON_RENAME, 0, 1 };
-            items[n++] = (ui_menu_item_t){ "Delete", CTX_ICON_DELETE, 0, 0 };
+            items[n++] = (ui_menu_item_t){ g_dicons[icon].launcher ? "Delete shortcut" : "Delete", CTX_ICON_DELETE, 0, 0 };
         }
         if (strcmp(g_dicons[icon].target, "/kryzen/trash") == 0)
             items[n++] = (ui_menu_item_t){ "Empty Recycle Bin", CTX_EMPTY_TRASH, 0, 1 };

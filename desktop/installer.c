@@ -1,7 +1,19 @@
 /*
- * Full-screen first-install wizard. The destructive work is delegated to
- * kernel/installer.c only after the user reviews the selected disk and
- * confirms the exact guided partition layout.
+ * Full-screen install wizard (included by desktop/ui_shell.c).
+ *
+ * A step rail on the left, one question per page on the right. Nothing on
+ * any drive changes until the owner confirms the Review page; the
+ * destructive work is done by kernel/installer.c.
+ *
+ * Kryzen OS is always installed whole: the built-in software (Debian
+ * packages, developer tools, LibreOffice, Tor Browser) travels on the media
+ * and goes onto the disk with the system. Media without it is incomplete
+ * and the installer says so instead of installing half a system.
+ *
+ * Partitions: the boot partition is the EFI System Partition, FAT32 because
+ * UEFI firmware reads nothing else; it also carries the built-in software
+ * archive until the first start unpacks it. The system partition is
+ * KryzenFS, the only file system the Kryzen kernel runs from.
  */
 
 enum {
@@ -9,7 +21,6 @@ enum {
     INST_LICENSE,
     INST_LANGUAGE,
     INST_TIMEZONE,
-    INST_CHECKS,
     INST_DISKS,
     INST_LAYOUT,
     INST_REVIEW,
@@ -76,6 +87,7 @@ static const installer_zone_t installer_zones[] = {
 #define INSTALLER_ZONE_COUNT ((int)(sizeof(installer_zones) / sizeof(installer_zones[0])))
 
 #define INSTALLER_LIST_ROWS 8          /* rows visible in a scrolling list */
+#define INSTALLER_DISK_ROWS 5          /* drives shown on the drive page */
 
 static struct {
     int page;
@@ -86,15 +98,16 @@ static struct {
     int zone_chosen;           /* the owner picked a zone: no more guessing */
     int accepted;              /* the terms were accepted */
     char kbd_try[48];          /* the try-the-layout box on the language page */
+    int has_software;          /* the media carries the built-in software */
     int disk_count;
     int selected;
-    int efi_size_mb;
+    int efi_size_mb;           /* boot partition: boot files + the software archive */
+    int required_data_mb;      /* system partition minimum */
     int manual;
     int gap_count;
     int gap_selected;
     int existing_efi_part;         /* GPT partition number, 0 = create a new ESP */
     int data_size_gb;              /* 0 = use the largest size that fits */
-    int busy;
     char error[128];
     installer_disk_row_t disks[8];
     installer_gap_t gaps[DM_MAX_PARTS + 1];
@@ -102,16 +115,49 @@ static struct {
 
 static void installer_select_disk(int index);
 
+/* ---- Sizes and layout rules --------------------------------------------- */
 static uint64_t installer_align_up(uint64_t sector)
 {
     return (sector + 2047ull) & ~2047ull;
 }
 
+static void installer_fmt_size(char *out, size_t n, uint64_t mb)
+{
+    if (mb >= 10240) snprintf(out, n, "%llu GB", (unsigned long long)(mb / 1024));
+    else if (mb >= 1024) snprintf(out, n, "%llu.%llu GB", (unsigned long long)(mb / 1024),
+                                  (unsigned long long)(mb % 1024 * 10 / 1024));
+    else snprintf(out, n, "%llu MB", (unsigned long long)mb);
+}
+
+/* An existing EFI partition Kryzen can share: FAT, and big enough for the
+ * boot files and the built-in software archive (a Windows ESP of 100 MB is
+ * not; a new one is made in the free space instead). */
 static int installer_efi_partition_supported(const dm_part_t *part)
 {
     return part && part->efi_system &&
            (!strcmp(part->fs, "FAT32") || !strcmp(part->fs, "FAT16")) &&
-           part->sectors >= 32ull * 2048ull;
+           part->sectors >= (uint64_t)ins.efi_size_mb * 2048ull;
+}
+
+static int installer_media_has_offline_layers(void)
+{
+    const void *payload = NULL;
+    size_t payload_size = 0;
+    if (kernel_installer_payload(3, &payload, &payload_size) == 0 && payload_size > 1024)
+        return 1;
+    boot_iso_file_t iso;
+    return boot_iso_open("/boot/kryzen-layers.tar", &iso) == 0 && iso.size > 1024;
+}
+
+static int installer_minimum_data_mb(void)
+{
+    return ins.required_data_mb ? ins.required_data_mb : 8192;
+}
+
+/* The smallest drive a guided install fits on, in MB. */
+static uint64_t installer_disk_min_mb(void)
+{
+    return 1ull + (uint64_t)ins.efi_size_mb + (uint64_t)installer_minimum_data_mb() + 1ull;
 }
 
 static int installer_first_efi_partition(const installer_disk_row_t *row)
@@ -123,14 +169,6 @@ static int installer_first_efi_partition(const installer_disk_row_t *row)
     return 0;
 }
 
-static int installer_find_efi_partition(const installer_disk_row_t *row, int part_num)
-{
-    if (!row || row->disk.scheme != DM_GPT) return -1;
-    for (int i = 0; i < row->disk.nparts; i++)
-        if (row->disk.parts[i].num == part_num &&
-            installer_efi_partition_supported(&row->disk.parts[i])) return i;
-    return -1;
-}
 
 static void installer_cycle_efi_partition(int direction)
 {
@@ -174,7 +212,7 @@ static void installer_find_gaps(void)
         ins.gaps[ins.gap_count++] = (installer_gap_t){ start, last_usable };
 }
 
-static uint64_t installer_manual_data_mb(void)
+static uint64_t installer_manual_max_mb(void)
 {
     if (ins.gap_selected < 0 || ins.gap_selected >= ins.gap_count) return 0;
     installer_gap_t *gap = &ins.gaps[ins.gap_selected];
@@ -183,10 +221,15 @@ static uint64_t installer_manual_data_mb(void)
         : installer_align_up(gap->start + (uint64_t)ins.efi_size_mb * 2048ull);
     if (data_start > gap->end) return 0;
     uint64_t max_mb = (gap->end - data_start + 1) / 2048ull;
-    if (max_mb > 65536) max_mb = 65536;
-    if (ins.data_size_gb > 0 && (uint64_t)ins.data_size_gb * 1024ull <= max_mb)
-        return (uint64_t)ins.data_size_gb * 1024ull;
-    return max_mb;
+    return max_mb > 65536 ? 65536 : max_mb;
+}
+
+static uint64_t installer_manual_data_mb(void)
+{
+    uint64_t max_mb = installer_manual_max_mb();
+    uint64_t chosen = ins.data_size_gb > 0 && (uint64_t)ins.data_size_gb * 1024ull <= max_mb
+                    ? (uint64_t)ins.data_size_gb * 1024ull : max_mb;
+    return chosen >= (uint64_t)installer_minimum_data_mb() ? chosen : 0;
 }
 
 static uint64_t installer_guided_data_mb(const installer_disk_row_t *row)
@@ -199,6 +242,31 @@ static uint64_t installer_guided_data_mb(const installer_disk_row_t *row)
     return mb > 65536 ? 65536 : mb;
 }
 
+static int installer_disk_fits(const installer_disk_row_t *row)
+{
+    return installer_guided_data_mb(row) >= (uint64_t)installer_minimum_data_mb();
+}
+
+/* The chosen layout leaves room for the system partition: the built-in
+ * software is about 4.5 GB once unpacked, plus Tor Browser's data, Wine's
+ * drive C: and the owner's own files. */
+static int installer_layout_ok(const installer_disk_row_t *row)
+{
+    uint64_t need = (uint64_t)installer_minimum_data_mb();
+    return ins.manual ? installer_manual_data_mb() >= need
+                      : installer_guided_data_mb(row) >= need;
+}
+
+static installer_disk_row_t *installer_row(void)
+{
+    return ins.selected >= 0 && ins.selected < ins.disk_count ? &ins.disks[ins.selected] : NULL;
+}
+
+static int installer_manual_available(const installer_disk_row_t *row)
+{
+    return row && row->disk.scheme == DM_GPT && ins.gap_count > 0;
+}
+
 static void installer_scan_disks(void)
 {
     ins.disk_count = 0;
@@ -207,8 +275,8 @@ static void installer_scan_disks(void)
         block_info_t info;
         if (block_get_info(dev, &info) != 0) continue;
         /* The live installer is loaded from removable media. Keep those
-         * devices visible to the OS but out of the guided erase target list. */
-        if (!strncmp(info.name, "usb", 3)) continue;
+         * devices visible to the OS but out of the install target list. */
+        if (!strncmp(info.name, "usb", 3) || !strncmp(info.name, "cd", 2)) continue;
         installer_disk_row_t *row = &ins.disks[ins.disk_count];
         memset(row, 0, sizeof(*row));
         row->dev = dev;
@@ -226,7 +294,9 @@ static void installer_scan_disks(void)
         }
         ins.disk_count++;
     }
-    if (ins.disk_count) installer_select_disk(0);
+    int first = 0;                                  /* preselect the first drive that is big enough */
+    for (int i = 0; i < ins.disk_count; i++) if (installer_disk_fits(&ins.disks[i])) { first = i; break; }
+    if (ins.disk_count) installer_select_disk(first);
 }
 
 static void installer_select_disk(int index)
@@ -239,131 +309,333 @@ static void installer_select_disk(int index)
     installer_find_gaps();
 }
 
-static void installer_geometry(int *x, int *y, int *w, int *h)
-{
-    wizard_rect(x, y, w, h);
-}
-
-static void installer_header(int x, int y, int w, const char *title, const char *detail)
-{
-    icon_kryzen_logo(x + 30, y + 26, 44);
-    fb_text(x + 88, y + 22, title, FS_WHITE, FONT_TITLE);
-    fs_text_fit(x + 88, y + 56, w - 120, detail, FS_DIM, FONT_UI);
-    fb_blend_rect(x + 24, y + 90, w - 48, 1, 0x00FFFFFF, 36);
-}
-
-static void installer_footer(int x, int y, int w, int h)
-{
-    fb_blend_rect(x + 24, y + h - 74, w - 48, 1, 0x00FFFFFF, 36);
-}
-
 /* What can be installed from this media on this firmware. */
-static int installer_ready(int *kernel_ok, int *efi_ok, int *bios_ok)
+static int installer_media_ok(int *kernel_ok, int *efi_ok, int *bios_ok)
 {
     int k, e, b;
     installer_media_check(&k, &e, &b);
     if (kernel_ok) *kernel_ok = k;
     if (efi_ok) *efi_ok = e;
     if (bios_ok) *bios_ok = b;
-    return k && e && ins.disk_count > 0;
+    return k && e && ins.has_software;
 }
 
-static void ins_check_row(int x, int y, int ok, const char *good, const char *bad)
+static int installer_ready(void)
 {
-    glyph_draw(ok ? GLYPH_CHECK : GLYPH_WARNING, x, y, 18, ok ? T(OK) : T(DANGER), 0);
-    fb_text(x + 30, y + 1, ok ? good : bad, ok ? FS_WHITE : T(DANGER), FONT_UI);
+    return installer_media_ok(NULL, NULL, NULL) && ins.disk_count > 0;
 }
 
-static void ins_button(int x, int y, int w, int h, const char *label, int primary, int enabled)
+/* ---- Geometry shared by drawing and clicks ------------------------------- */
+#define INS_RAIL_W   196
+#define INS_BTN_H    44
+#define INS_BACK_W   112
+#define INS_NEXT_W   220
+
+static void installer_geometry(int *x, int *y, int *w, int *h)
 {
-    if (primary) fs_primary(x, y, w, h, label, enabled, 0);
-    else fs_secondary(x, y, w, h, label, enabled);
+    wizard_rect(x, y, w, h);
+}
+
+/* The page's content column: left edge, top (below the title) and width. */
+static void ins_content(int *cx, int *cy, int *cw)
+{
+    int x, y, w, h;
+    installer_geometry(&x, &y, &w, &h);
+    *cx = x + INS_RAIL_W + 28;
+    *cy = y + 112;
+    *cw = w - INS_RAIL_W - 28 - 32;
+}
+
+/* Footer buttons: Back (left of the content), the main action (right). */
+static void ins_footer(int *back_x, int *next_x, int *by)
+{
+    int x, y, w, h, cx, cy, cw;
+    installer_geometry(&x, &y, &w, &h);
+    ins_content(&cx, &cy, &cw);
+    *back_x = cx;
+    *next_x = x + w - 32 - INS_NEXT_W;
+    *by = y + h - 66;
+}
+
+static int ins_hit_back(int mx, int my)
+{
+    int bx, nx, by;
+    ins_footer(&bx, &nx, &by);
+    return ui_hit(mx, my, bx, by, INS_BACK_W, INS_BTN_H);
+}
+
+static int ins_hit_next(int mx, int my)
+{
+    int bx, nx, by;
+    ins_footer(&bx, &nx, &by);
+    return ui_hit(mx, my, nx, by, INS_NEXT_W, INS_BTN_H);
+}
+
+static void ins_buttons(int back, const char *next, int next_enabled, int arrow)
+{
+    int bx, nx, by;
+    ins_footer(&bx, &nx, &by);
+    if (back) fs_secondary(bx, by, INS_BACK_W, INS_BTN_H, "Back", 1);
+    if (next) fs_primary(nx, by, INS_NEXT_W, INS_BTN_H, next, next_enabled, arrow);
+}
+
+/* ---- Drawing -------------------------------------------------------------- */
+#define INS_ACCENT   0x0036B4FF
+#define INS_BOOT_COL 0x0036B4FF
+#define INS_SYS_COL  0x008C6CFF
+#define INS_KEEP_COL 0x00606A8C
+#define INS_FREE_COL 0x002A3050
+
+static const char *const installer_step_names[] = {
+    "Welcome", "Terms", "Language", "Time zone", "Drive", "Installation type", "Review", "Install",
+    "Your account", "Finish",
+};
+#define INSTALLER_STEPS ((int)(sizeof(installer_step_names) / sizeof(installer_step_names[0])))
+
+static int installer_step(int page)
+{
+    switch (page) {
+    case INST_WELCOME:  return 0;
+    case INST_LICENSE:  return 1;
+    case INST_LANGUAGE: return 2;
+    case INST_TIMEZONE: return 3;
+    case INST_DISKS:    return 4;
+    case INST_LAYOUT:   return 5;
+    case INST_REVIEW:   return 6;
+    case INST_COMPLETE: return 9;             /* the account step (login.c) is between */
+    default:            return 7;
+    }
+}
+
+static void ins_rail(int x, int y, int h)
+{
+    fb_blend_rounded_rect(x + 18, y + 20, INS_RAIL_W - 8, h - 40, 14, 0x000A0E22, 110);
+    icon_kryzen_logo(x + 34, y + 38, 34);
+    fb_text(x + 78, y + 40, "Kryzen OS", FS_WHITE, FONT_MEDIUM_BOLD);
+    fb_text(x + 78, y + 62, "Installer", FS_DIM, FONT_UI);
+    fb_blend_rect(x + 32, y + 92, INS_RAIL_W - 36, 1, 0x00FFFFFF, 30);
+    int cur = installer_step(ins.page);
+    int done_all = 0;                         /* on the last page Finish is the current step */
+    int pitch = (h - 136) / INSTALLER_STEPS;
+    if (pitch > 44) pitch = 44;
+    for (int i = 0; i < INSTALLER_STEPS; i++) {
+        int sy = y + 110 + i * pitch;
+        int cx = x + 46, cy = sy + 12;
+        int done = i < cur || done_all, now = i == cur && !done_all;
+        if (i + 1 < INSTALLER_STEPS)
+            fb_blend_rect(cx - 1, cy + 13, 2, pitch - 26, 0x00FFFFFF, done ? 90 : 34);
+        if (done) {
+            fb_fill_circle(cx, cy, 12, INS_ACCENT);
+            glyph_draw(GLYPH_CHECK, cx - 7, cy - 7, 14, 0x00FFFFFF, INS_ACCENT);
+        } else {
+            fb_fill_circle(cx, cy, 12, now ? INS_ACCENT : 0x00505A7C);
+            fb_fill_circle(cx, cy, 10, now ? 0x00163A6C : 0x00141830);
+            char num[4];
+            snprintf(num, sizeof(num), "%d", i + 1);
+            fs_text_center(cx - 12, cy - 8, 24, num, now ? FS_WHITE : FS_FAINT, FONT_UI);
+        }
+        fb_text(x + 68, sy + 4, installer_step_names[i], now ? FS_WHITE : done ? FS_DIM : FS_FAINT,
+                now ? FONT_UI_BOLD : FONT_UI);
+    }
+}
+
+/* A row with a glyph, a bold title and a dim line under it. */
+static void ins_feature(int x, int y, int w, glyph_id_t g, const char *title, const char *line, uint32_t line_col)
+{
+    fs_card(x, y, w, 60, 0);
+    fb_blend_rounded_rect(x + 14, y + 12, 36, 36, 10, INS_ACCENT, 40);
+    glyph_draw(g, x + 21, y + 19, 22, UI_NEON_CYAN, 0);
+    fb_text(x + 64, y + 10, title, FS_WHITE, FONT_MEDIUM_BOLD);
+    fs_text_fit(x + 64, y + 34, w - 80, line, line_col, FONT_UI);
+}
+
+/* Label on the left, value on the right (review page). */
+static void ins_kv(int x, int y, int w, const char *label, const char *value, uint32_t col)
+{
+    fb_text(x, y, label, FS_DIM, FONT_UI);
+    fs_text_fit(x + 150, y, w - 150, value, col, FONT_UI);
+}
+
+static void ins_radio(int cx, int cy, int on, int enabled)
+{
+    fb_fill_circle(cx, cy, 10, on ? INS_ACCENT : enabled ? 0x00808AAC : 0x00404864);
+    fb_fill_circle(cx, cy, 8, 0x00121630);
+    if (on) fb_fill_circle(cx, cy, 5, INS_ACCENT);
+}
+
+/* One proportional segment of the partition bar; returns the next x. */
+static int ins_bar_seg(int x, int y, int w, int h, uint32_t col, int alpha)
+{
+    if (w <= 0) return x;
+    fb_blend_rect(x, y, w, h, col, (uint8_t)alpha);
+    fb_blend_rect(x + w - 1, y, 1, h, 0x00000000, 160);
+    return x + w;
+}
+
+static void ins_legend(int x, int y, int w, uint32_t col, const char *text, const char *note)
+{
+    fb_fill_rounded_rect(x, y + 3, 12, 12, 3, col);
+    int tw = fb_text_width_font(text, FONT_UI_BOLD);
+    fb_text(x + 22, y, text, FS_WHITE, FONT_UI_BOLD);
+    if (note) fs_text_fit(x + 30 + tw, y, w - 30 - tw, note, FS_DIM, FONT_UI);
+}
+
+/* The planned layout of the selected drive, as a bar and a legend. */
+static void ins_partition_plan(int cx, int y, int cw, const installer_disk_row_t *row)
+{
+    int bar_h = 26;
+    fb_blend_rounded_rect(cx, y, cw, bar_h, 6, INS_FREE_COL, 200);
+    if (!row || !row->info.sectors) return;
+    uint64_t total = row->info.sectors;
+    char a[24], b[24], line[96];
+    int lx = y + bar_h + 14;
+    if (!ins.manual) {
+        uint64_t efi = (uint64_t)ins.efi_size_mb * 2048ull, data = installer_guided_data_mb(row) * 2048ull;
+        int we = (int)((uint64_t)cw * efi / total), wd = (int)((uint64_t)cw * data / total);
+        if (we < 8) we = 8;
+        if (we + wd > cw) wd = cw - we;
+        int px = ins_bar_seg(cx, y, we, bar_h, INS_BOOT_COL, 230);
+        ins_bar_seg(px, y, wd, bar_h, INS_SYS_COL, 230);
+        installer_fmt_size(a, sizeof(a), (uint64_t)ins.efi_size_mb);
+        snprintf(line, sizeof(line), "Boot  %s", a);
+        ins_legend(cx, lx, cw, INS_BOOT_COL, line, "EFI System  \x80  FAT32  \x80  new");
+        installer_fmt_size(b, sizeof(b), installer_guided_data_mb(row));
+        snprintf(line, sizeof(line), "System  %s", b);
+        ins_legend(cx, lx + 24, cw, INS_SYS_COL, line, "KryzenFS  \x80  new");
+        uint64_t used = 1ull + (uint64_t)ins.efi_size_mb + installer_guided_data_mb(row);
+        if (total / 2048 > used + 64) {
+            installer_fmt_size(a, sizeof(a), total / 2048 - used);
+            snprintf(line, sizeof(line), "Free  %s", a);
+            ins_legend(cx, lx + 48, cw, INS_FREE_COL + 0x00303030, line, "left unallocated (KryzenFS volumes go up to 64 GB)");
+        }
+        return;
+    }
+    /* free-space install: what is kept, and what is added in the chosen region */
+    for (int i = 0; i < row->disk.nparts; i++) {
+        const dm_part_t *p = &row->disk.parts[i];
+        int px = cx + (int)((uint64_t)cw * p->start / total), pw = (int)((uint64_t)cw * p->sectors / total);
+        if (pw < 3) pw = 3;
+        int is_boot = ins.existing_efi_part && p->num == ins.existing_efi_part;
+        ins_bar_seg(px, y, pw, bar_h, is_boot ? INS_BOOT_COL : INS_KEEP_COL, is_boot ? 230 : 200);
+    }
+    if (ins.gap_count && ins.gap_selected < ins.gap_count) {
+        const installer_gap_t *g = &ins.gaps[ins.gap_selected];
+        uint64_t at = g->start;
+        if (!ins.existing_efi_part) {
+            uint64_t efi = (uint64_t)ins.efi_size_mb * 2048ull;
+            int we = (int)((uint64_t)cw * efi / total);
+            ins_bar_seg(cx + (int)((uint64_t)cw * at / total), y, we < 6 ? 6 : we, bar_h, INS_BOOT_COL, 230);
+            at += efi;
+        }
+        uint64_t data = installer_manual_data_mb() * 2048ull;
+        int wd = (int)((uint64_t)cw * data / total);
+        ins_bar_seg(cx + (int)((uint64_t)cw * at / total), y, wd < 6 ? 6 : wd, bar_h, INS_SYS_COL, 230);
+    }
+    if (ins.existing_efi_part) {
+        snprintf(line, sizeof(line), "Boot  partition %d", ins.existing_efi_part);
+        ins_legend(cx, lx, cw, INS_BOOT_COL, line, "existing EFI System, FAT32  \x80  its files are kept");
+    } else {
+        installer_fmt_size(a, sizeof(a), (uint64_t)ins.efi_size_mb);
+        snprintf(line, sizeof(line), "Boot  %s", a);
+        ins_legend(cx, lx, cw, INS_BOOT_COL, line, "EFI System  \x80  FAT32  \x80  new");
+    }
+    installer_fmt_size(b, sizeof(b), installer_manual_data_mb());
+    snprintf(line, sizeof(line), "System  %s", installer_manual_data_mb() ? b : "-");
+    ins_legend(cx, lx + 24, cw, INS_SYS_COL, line, "KryzenFS  \x80  new, in the free space");
+    snprintf(line, sizeof(line), "Kept  %d partition%s", row->disk.nparts, row->disk.nparts == 1 ? "" : "s");
+    ins_legend(cx, lx + 48, cw, INS_KEEP_COL, line, "untouched");
 }
 
 static void installer_draw(void)
 {
-    int x, y, w, h;
+    int x, y, w, h, cx, cy, cw;
     installer_geometry(&x, &y, &w, &h);
+    ins_content(&cx, &cy, &cw);
     wizard_frame("Kryzen Installer");
+    ins_rail(x, y, h);
 
-    const char *title = "Install Kryzen OS";
-    const char *detail = "Install a bootable system on your computer";
-    if (ins.page == INST_LICENSE) { title = "Terms and privacy"; detail = "What Kryzen OS does, and what it does not do"; }
-    if (ins.page == INST_LANGUAGE) { title = "Language and keyboard"; detail = "Choose the system language and the layout of your keyboard"; }
-    if (ins.page == INST_TIMEZONE) { title = "Where are you?"; detail = "Pick the time zone this computer keeps"; }
-    if (ins.page == INST_CHECKS) { title = "System check"; detail = "Checking installer media and available storage"; }
-    if (ins.page == INST_DISKS) { title = "Choose a drive"; detail = "Select the internal drive for Kryzen OS"; }
-    if (ins.page == INST_LAYOUT) { title = "Choose a partition layout"; detail = "Use a guided erase or install into GPT free space"; }
-    if (ins.page == INST_REVIEW) { title = "Review before installing"; detail = ins.manual ? "Existing partitions will be preserved" : "The selected drive will be erased"; }
-    if (ins.page == INST_PROGRESS) { title = "Installing Kryzen OS"; detail = "Writing and verifying every boot file"; }
-    if (ins.page == INST_ERROR) { title = "Installation could not finish"; detail = "The installer stopped safely and reports the failed step below"; }
-    if (ins.page == INST_COMPLETE) { title = "Kryzen OS is ready"; detail = "Installed, verified and set up"; }
-    installer_header(x, y, w, title, detail);
-    installer_footer(x, y, w, h);
+    installer_disk_row_t *row = installer_row();
+    char drive_name[96] = "the selected drive";
+    if (row) snprintf(drive_name, sizeof(drive_name), "%s", row->info.model[0] ? row->info.model : row->info.name);
+
+    const char *title = "Install Kryzen OS", *detail = "A few questions, then the installer does the rest";
+    char detail_buf[160];
+    switch (ins.page) {
+    case INST_LICENSE:  title = "Terms and privacy"; detail = "Please read these and accept them to continue"; break;
+    case INST_LANGUAGE: title = "Language and keyboard"; detail = "The system language, and the layout printed on your keys"; break;
+    case INST_TIMEZONE: title = "Time zone"; detail = "The clock on this computer keeps the zone you pick"; break;
+    case INST_DISKS:    title = "Choose a drive"; detail = "Where Kryzen OS will live"; break;
+    case INST_LAYOUT:
+        title = "Installation type";
+        snprintf(detail_buf, sizeof(detail_buf), "How Kryzen OS uses %s", drive_name);
+        detail = detail_buf;
+        break;
+    case INST_REVIEW:   title = "Ready to install"; detail = "Check your choices. Nothing has been changed yet."; break;
+    case INST_PROGRESS: title = "Installing Kryzen OS"; detail = "This takes a few minutes"; break;
+    case INST_ERROR:    title = "The installation stopped"; detail = "The installer stopped safely at the step below"; break;
+    case INST_COMPLETE: title = "Kryzen OS is installed"; detail = "Restart to start using it"; break;
+    default: break;
+    }
+    fb_text(cx, y + 30, title, FS_WHITE, FONT_TITLE);
+    fs_text_fit(cx, y + 64, cw, detail, FS_DIM, FONT_UI);
+    fb_blend_rect(cx, y + 94, cw, 1, 0x00FFFFFF, 30);
     if (ins.page != INST_PROGRESS) fs_tray();
 
-    int bx = x + w - 28 - 180;
-    int by = y + h - 60;
     switch (ins.page) {
     case INST_WELCOME:
-        fb_text(x + 52, y + 118, "A complete Kryzen installation", FS_WHITE, FONT_SUBHEAD);
-        fs_paragraph(x + 54, y + 156, w - 108,
-                     "This installer prepares the boot partitions, installs the Kryzen kernel and boot menu, creates "
-                     "persistent storage, and then guides you through the first account setup.", FS_DIM, FONT_UI, 20);
-        fs_paragraph(x + 54, y + 208, w - 108,
-                     "The guided install erases the selected internal drive. To look around first without changing "
-                     "any disk, choose Try Kryzen.", FS_DIM, FONT_UI, 20);
-        fs_card(x + 50, y + 270, w - 100, 112, 0);
-        fb_text(x + 72, y + 286, "What will be installed", FS_WHITE, FONT_UI_BOLD);
-        fb_text(x + 72, y + 314, "Boot loaders for UEFI and legacy BIOS  \x80  Kryzen kernel  \x80  themed boot menu", FS_DIM, FONT_UI);
-        fb_text(x + 72, y + 338, "Kryzen data volume (KryzenFS)  \x80  first account  \x80  device preferences", FS_DIM, FONT_UI);
-        ins_button(x + w - 388, by, 150, 42, "Try Kryzen", 0, 1);
-        ins_button(bx, by, 180, 42, "Install", 1, 1);
+        ins_feature(cx, cy, cw, GLYPH_DISPLAY, "The Kryzen desktop",
+                    "Files, Terminal, Settings, and an AI controller that stays off until you set it up", FS_DIM);
+        ins_feature(cx, cy + 70, cw, GLYPH_GRID, "Built-in software, installed with the system",
+                    ins.has_software ? "Python, Java, Go, C/C++, Rust, LibreOffice, Tor Browser and more, all offline"
+                                     : "Missing from this installer media: rebuild it with make layers and make iso",
+                    ins.has_software ? FS_DIM : T(DANGER));
+        ins_feature(cx, cy + 140, cw, GLYPH_POWER, "Starts on any PC",
+                    "UEFI and legacy BIOS boot loaders, read back and verified after writing", FS_DIM);
+        ins_feature(cx, cy + 210, cw, GLYPH_PADLOCK, "Private by default",
+                    "No telemetry: nothing about you leaves this computer", FS_DIM);
+        fs_text_fit(cx, cy + 290, cw, "Nothing on your drives changes until you confirm on the Review step.", FS_FAINT, FONT_UI);
+        ins_buttons(0, "Install Kryzen OS", 1, 1);
         break;
 
     case INST_LICENSE:
-        fs_card(x + 42, y + 108, w - 84, 300, 0);
-        fb_text(x + 68, y + 126, "Kryzen OS terms", FS_WHITE, FONT_UI_BOLD);
-        fs_paragraph(x + 68, y + 154, w - 136,
-                     "Kryzen OS is provided as it is, with no warranty. The guided install erases the drive you "
-                     "choose, and you are responsible for having a copy of anything on it that matters.", FS_DIM, FONT_UI, 20);
-        fb_text(x + 68, y + 220, "Privacy", FS_WHITE, FONT_UI_BOLD);
-        fs_paragraph(x + 68, y + 248, w - 136,
+        fs_card(cx, cy, cw, 296, 0);
+        fb_text(cx + 22, cy + 18, "Kryzen OS terms", FS_WHITE, FONT_UI_BOLD);
+        fs_paragraph(cx + 22, cy + 44, cw - 44,
+                     "Kryzen OS is provided as it is, with no warranty. Installing erases the partitions you choose, "
+                     "and you are responsible for having a copy of anything on them that matters.", FS_DIM, FONT_UI, 20);
+        fb_text(cx + 22, cy + 120, "Privacy", FS_WHITE, FONT_UI_BOLD);
+        fs_paragraph(cx + 22, cy + 146, cw - 44,
                      "Kryzen OS collects no telemetry and sends nothing about you anywhere. It starts with no AI: "
                      "nothing listens to the microphone until you set one up yourself in Settings.", FS_DIM, FONT_UI, 20);
-        fs_paragraph(x + 68, y + 314, w - 136,
-                     "The Debian packages and the Tor Browser built into this media keep their own licences, which "
-                     "are installed alongside them.", FS_DIM, FONT_UI, 20);
-        fs_chip(x + 54, y + 426, 26, 26, "", ins.accepted);
-        if (ins.accepted) glyph_draw(GLYPH_CHECK, x + 58, y + 430, 18, T(OK), 0);
-        fb_text(x + 92, y + 430, "I accept these terms", ins.accepted ? FS_WHITE : FS_DIM, FONT_UI);
-        ins_button(x + 28, by, 110, 42, "Back", 0, 1);
-        ins_button(bx, by, 180, 42, "Continue", 1, ins.accepted);
+        fs_paragraph(cx + 22, cy + 222, cw - 44,
+                     "The Debian packages and Tor Browser built into this media keep their own licences, which are "
+                     "installed alongside them.", FS_DIM, FONT_UI, 20);
+        fs_chip(cx, cy + 312, 26, 26, "", ins.accepted);
+        if (ins.accepted) glyph_draw(GLYPH_CHECK, cx + 4, cy + 316, 18, 0x00FFFFFF, 0);
+        fb_text(cx + 38, cy + 316, "I accept these terms", ins.accepted ? FS_WHITE : FS_DIM, FONT_UI);
+        ins_buttons(1, "Continue", ins.accepted, 1);
         break;
 
     case INST_LANGUAGE: {
-        fb_text(x + 52, y + 110, "System language", FS_WHITE, FONT_UI_BOLD);
+        int half = (cw - 16) / 2, kx = cx + half + 16;
+        fb_text(cx, cy, "System language", FS_WHITE, FONT_UI_BOLD);
+        fb_text(kx, cy, "Keyboard layout", FS_WHITE, FONT_UI_BOLD);
         for (int i = 0; i < INSTALLER_LANG_COUNT; i++) {
-            int ry = y + 136 + i * 34;
-            fs_card(x + 42, ry, (w - 100) / 2, 30, i == ins.lang);
-            fs_t13(x + 60, ry + 7, installer_langs[i].name, i == ins.lang ? FS_WHITE : FS_DIM);
+            int ry = cy + 26 + i * 36;
+            fs_card(cx, ry, half, 32, i == ins.lang);
+            fs_text_fit(cx + 16, ry + 8, half - 24, installer_langs[i].name, i == ins.lang ? FS_WHITE : FS_DIM, FONT_UI);
         }
-        int kx = x + 42 + (w - 100) / 2 + 16;
-        fb_text(kx + 10, y + 110, "Keyboard layout", FS_WHITE, FONT_UI_BOLD);
-        for (int i = 0; i < kbd_layout_count(); i++) {
-            int ry = y + 136 + i * 34;
-            fs_card(kx, ry, (w - 100) / 2, 30, i == ins.kbd);
-            fs_t13(kx + 18, ry + 7, kbd_layout_name(i), i == ins.kbd ? FS_WHITE : FS_DIM);
+        for (int i = 0; i < kbd_layout_count() && i < 6; i++) {
+            int ry = cy + 26 + i * 36;
+            fs_card(kx, ry, half, 32, i == ins.kbd);
+            fs_text_fit(kx + 16, ry + 8, half - 24, kbd_layout_name(i), i == ins.kbd ? FS_WHITE : FS_DIM, FONT_UI);
         }
-        fs_card(x + 42, y + 330, w - 84, 76, 0);
-        fs_t13(x + 64, y + 346, "Type here to try the layout:", FS_DIM);
-        fs_field(x + 64, y + 368, w - 128, 30, ins.kbd_try, (int)strlen(ins.kbd_try), 0,
-                 "the keys you press appear here", 1, -1);
-        fs_fit13(x + 54, y + 424, w - 108,
-                 "Kryzen's own screens are in English. The language sets the locale the Linux layer and its "
-                 "programs run under.", FS_FAINT);
-        ins_button(x + 28, by, 110, 42, "Back", 0, 1);
-        ins_button(bx, by, 180, 42, "Time zone", 1, 1);
+        fs_card(cx, cy + 250, cw, 78, 0);
+        fb_text(cx + 18, cy + 262, "Try the layout", FS_DIM, FONT_UI);
+        fs_field(cx + 18, cy + 286, cw - 36, 30, ins.kbd_try, (int)strlen(ins.kbd_try), 0,
+                 "type here: the keys you press appear as this layout reads them", 1, -1);
+        fs_text_fit(cx, cy + 340, cw, "Kryzen's own screens are in English; the language sets the locale Linux programs use.", FS_FAINT, FONT_UI);
+        ins_buttons(1, "Continue", 1, 1);
         break;
     }
 
@@ -371,285 +643,239 @@ static void installer_draw(void)
         for (int r = 0; r < INSTALLER_LIST_ROWS; r++) {
             int i = ins.zone_top + r;
             if (i >= INSTALLER_ZONE_COUNT) break;
-            int ry = y + 110 + r * 34;
-            fs_card(x + 42, ry, w - 84, 30, i == ins.zone);
-            fs_t13(x + 64, ry + 7, installer_zones[i].name, i == ins.zone ? FS_WHITE : FS_DIM);
+            int ry = cy + r * 36;
+            fs_card(cx, ry, cw, 32, i == ins.zone);
+            fs_text_fit(cx + 16, ry + 8, cw - 32, installer_zones[i].name, i == ins.zone ? FS_WHITE : FS_DIM, FONT_UI);
         }
-        fs_chip(x + 42, y + 392, 110, 28, "Earlier", ins.zone_top > 0);
-        fs_chip(x + 162, y + 392, 110, 28, "Later",
-                ins.zone_top + INSTALLER_LIST_ROWS < INSTALLER_ZONE_COUNT);
+        int ly = cy + INSTALLER_LIST_ROWS * 36 + 4;
+        fs_chip(cx, ly, 100, 28, "Earlier", ins.zone_top > 0);
+        fs_chip(cx + 110, ly, 100, 28, "Later", ins.zone_top + INSTALLER_LIST_ROWS < INSTALLER_ZONE_COUNT);
         {
             char line[112];
             int32_t off = installer_zones[ins.zone].offset;
             int mins = (off < 0 ? -off : off) / 60;
-            snprintf(line, sizeof(line), "The clock will read UTC%c%02d:%02d.",
-                     off < 0 ? '-' : '+', mins / 60, mins % 60);
-            fs_t13(x + 54, y + 434, line, FS_DIM);
+            snprintf(line, sizeof(line), "The clock will read UTC%c%02d:%02d.", off < 0 ? '-' : '+', mins / 60, mins % 60);
+            fs_text_fit(cx + 226, ly + 6, cw - 226, line, FS_DIM, FONT_UI);
         }
-        ins_button(x + 28, by, 110, 42, "Back", 0, 1);
-        ins_button(bx, by, 180, 42, "Check system", 1, 1);
+        ins_buttons(1, "Continue", 1, 1);
         break;
     }
 
-    case INST_CHECKS: {
+    case INST_DISKS: {
         int kernel_ok, efi_ok, bios_ok;
-        int ready = installer_ready(&kernel_ok, &efi_ok, &bios_ok);
-        int disks_ok = ins.disk_count > 0;
-        fs_card(x + 42, y + 112, w - 84, 268, 0);
-        ins_check_row(x + 68, y + 132, kernel_ok, "Kryzen kernel image is on the installer media", "The Kryzen kernel image is missing from the installer media");
-        ins_check_row(x + 68, y + 166, efi_ok, "UEFI boot loader and boot menu are on the installer media", "The UEFI boot loader is missing from the installer media");
-        ins_check_row(x + 68, y + 200, bios_ok, "Legacy BIOS boot loader is on the installer media", "No legacy BIOS boot loader: the disk will start on UEFI only");
-        ins_check_row(x + 68, y + 234, disks_ok, "An internal disk was detected", "No supported internal disk was found");
-        char fw[96];
-        snprintf(fw, sizeof(fw), "This computer started the installer with %s firmware.", kernel_booted_uefi() ? "UEFI" : "legacy BIOS");
-        fb_text(x + 98, y + 276, fw, FS_DIM, FONT_UI);
-        fb_text(x + 98, y + 300, "A guided install needs about 1.3 GB: boot partitions plus at least 1 GB of storage.", FS_DIM, FONT_UI);
-        fb_text(x + 98, y + 324, "Network is optional. Large AI model files are not part of this compact installer.", FS_DIM, FONT_UI);
-        if (!ready)
-            fs_paragraph(x + 54, y + 396, w - 108, !disks_ok ? "Connect an internal disk, go back and try again." :
-                         "This installer media is incomplete. Rebuild it with make iso and start it again.", T(WARN), FONT_UI, 20);
-        ins_button(x + 28, by, 110, 42, "Back", 0, 1);
-        ins_button(bx, by, 180, 42, "Choose drive", 1, ready);
+        int media_ok = installer_media_ok(&kernel_ok, &efi_ok, &bios_ok);
+        int ly = cy;
+        if (!media_ok) {
+            fs_card(cx, ly, cw, 58, 0);
+            glyph_draw(GLYPH_WARNING, cx + 16, ly + 18, 22, T(DANGER), 0);
+            fs_text_fit(cx + 50, ly + 10, cw - 66, "This installer media is incomplete", T(DANGER), FONT_UI_BOLD);
+            fs_text_fit(cx + 50, ly + 32, cw - 66,
+                        !kernel_ok || !efi_ok ? "The kernel or the UEFI boot loader is missing. Rebuild it with make iso."
+                                              : "The built-in software is missing. Rebuild it with make layers and make iso.",
+                        FS_DIM, FONT_UI);
+            ly += 70;
+        }
+        char need[24], line[160];
+        installer_fmt_size(need, sizeof(need), installer_disk_min_mb());
+        if (!ins.disk_count) {
+            fb_text(cx, ly + 10, "No internal drive found", T(WARN), FONT_MEDIUM_BOLD);
+            snprintf(line, sizeof(line), "Connect a drive of %s or more and choose Rescan. The installer media itself is not listed.", need);
+            fs_paragraph(cx, ly + 40, cw, line, FS_DIM, FONT_UI, 20);
+        }
+        for (int i = 0; i < ins.disk_count && i < INSTALLER_DISK_ROWS; i++) {
+            installer_disk_row_t *r = &ins.disks[i];
+            int ry = ly + i * 72, fits = installer_disk_fits(r);
+            fs_card(cx, ry, cw, 64, i == ins.selected);
+            glyph_draw(GLYPH_DISK, cx + 18, ry + 18, 28, i == ins.selected ? UI_NEON_CYAN : FS_DIM, 0);
+            char size[24], sub[96];
+            installer_fmt_size(size, sizeof(size), r->info.sectors / 2048);
+            int sw = fb_text_width_font(size, FONT_MEDIUM_BOLD);
+            fs_text_fit(cx + 62, ry + 11, cw - 92 - sw, r->info.model[0] ? r->info.model : "Internal drive", FS_WHITE, FONT_MEDIUM_BOLD);
+            fb_text(cx + cw - 18 - sw, ry + 11, size, FS_WHITE, FONT_MEDIUM_BOLD);
+            if (r->disk.scheme == DM_GPT || r->disk.scheme == DM_MBR)
+                snprintf(sub, sizeof(sub), "%s  \x80  %s  \x80  %d partition%s", r->info.name, r->disk.scheme == DM_GPT ? "GPT" : "MBR",
+                         r->disk.nparts, r->disk.nparts == 1 ? "" : "s");
+            else snprintf(sub, sizeof(sub), "%s  \x80  empty", r->info.name);
+            const char *badge = fits ? "Big enough" : "Too small";
+            int bw = fb_text_width_font(badge, FONT_UI);
+            fs_text_fit(cx + 62, ry + 38, cw - 100 - bw, sub, FS_DIM, FONT_UI);
+            fb_text(cx + cw - 18 - bw, ry + 38, badge, fits ? T(OK) : T(DANGER), FONT_UI);
+        }
+        if (ins.disk_count) {
+            int ny = ly + (ins.disk_count < INSTALLER_DISK_ROWS ? ins.disk_count : INSTALLER_DISK_ROWS) * 72 + 4;
+            snprintf(line, sizeof(line), "Kryzen OS with its built-in software needs a drive of %s or more: "
+                     "a %d GB boot partition and at least %d GB for the system.", need, ins.efi_size_mb / 1024,
+                     installer_minimum_data_mb() / 1024);
+            fs_paragraph(cx, ny, cw, line, row && !installer_disk_fits(row) ? T(WARN) : FS_FAINT, FONT_UI, 19);
+        }
+        int bx, nx, by;
+        ins_footer(&bx, &nx, &by);
+        fs_secondary(bx + INS_BACK_W + 12, by, INS_BACK_W, INS_BTN_H, "Rescan", 1);
+        ins_buttons(1, "Continue", installer_ready() && row &&
+                    (installer_disk_fits(row) || installer_manual_available(row)), 1);
         break;
     }
-
-    case INST_DISKS:
-        if (!ins.disk_count) {
-            fb_text(x + 52, y + 132, "No supported internal drive found", T(WARN), FONT_SUBHEAD);
-            fs_fit13(x + 54, y + 184, w - 108,
-                        "Connect an internal disk of about 1.25 GB or larger and choose Rescan. Removable installer media is excluded from the erase list.", FS_DIM);
-        } else {
-            int row_h = 48;
-            for (int i = 0; i < ins.disk_count; i++) {
-                installer_disk_row_t *row = &ins.disks[i];
-                int ry = y + 110 + i * row_h;
-                uint64_t mb = row->info.sectors / 2048;
-                char size[64];
-                if (mb >= 1024) snprintf(size, sizeof(size), "%llu GB", (unsigned long long)(mb / 1024));
-                else snprintf(size, sizeof(size), "%llu MB", (unsigned long long)mb);
-                fs_card(x + 32, ry, w - 64, 40, i == ins.selected);
-                glyph_draw(GLYPH_DISK, x + 44, ry + 10, 20, i == ins.selected ? UI_NEON_CYAN : FS_DIM, 0);
-                fs_t13(x + 76, ry + 12, row->info.name, FS_WHITE);
-                fs_t13(x + 160, ry + 12, row->info.model[0] ? row->info.model : "Internal disk", FS_DIM);
-                int sw = fb_text_width(size);
-                fs_t13(x + w - 52 - sw, ry + 12, size, FS_WHITE);
-            }
-        }
-        ins_button(x + 28, by, 110, 42, "Back", 0, 1);
-        ins_button(x + 150, by, 110, 42, "Rescan", 0, 1);
-        ins_button(bx, by, 180, 42, "Partition layout", 1, ins.selected >= 0 );
-        break;
 
     case INST_LAYOUT: {
-        installer_disk_row_t *row = ins.selected >= 0 && ins.selected < ins.disk_count ? &ins.disks[ins.selected] : NULL;
-        int manual_available = row && row->disk.scheme == DM_GPT && ins.gap_count > 0;
-        (void)manual_available;
-        fs_chip(x + 54, y + 106, 180, 30, "Guided erase", !ins.manual);
-        fs_chip(x + 244, y + 106, 220, 30, "Manual free space", ins.manual);
-        int options[] = { 256, 512, 1024 };
-        const char *labels[] = { "256 MB", "512 MB", "1 GB" };
-        if (!ins.manual) {
-            fs_card(x + 42, y + 148, w - 84, 108, 0);
-            fs_t13(x + 64, y + 166, "EFI System Partition", FS_WHITE);
-            fs_t13(x + 64, y + 190, "FAT32  \x80  UEFI loader, kernel, and boot menu", FS_DIM);
-            for (int i = 0; i < 3; i++)
-                fs_chip(x + 64 + i * 128, y + 214, 112, 28, labels[i], ins.efi_size_mb == options[i]);
-            fs_card(x + 42, y + 266, w - 84, 86, 0);
-            fs_t13(x + 64, y + 284, "Kryzen Data Partition", FS_WHITE);
-            uint64_t data_mb = installer_guided_data_mb(row);
-            char data_line[112];
-            snprintf(data_line, sizeof(data_line), "KryzenFS  \x80  %llu GB usable%s",
-                     (unsigned long long)(data_mb / 1024),
-                     row && row->info.sectors / 2048 > (uint64_t)ins.efi_size_mb + 65538 ?
-                        "  \x80  extra space stays unallocated" : "");
-            fs_fit13(x + 64, y + 310, w - 128, data_line, FS_DIM);
-            fs_fit13(x + 52, y + 376, w - 104,
-                        "Guided install erases the selected drive and creates a new GPT partition table.", T(WARN));
-        } else {
-            fs_card(x + 42, y + 148, w - 84, 126, 0);
-            fs_t13(x + 64, y + 164, "Existing GPT partitions (preserved)", FS_WHITE);
-            if (row && row->disk.scheme == DM_GPT && row->disk.nparts) {
-                int shown = row->disk.nparts < 4 ? row->disk.nparts : 4;
-                for (int i = 0; i < shown; i++) {
-                    dm_part_t *part = &row->disk.parts[i];
-                    char line[112];
-                    const char *name = part->label[0] ? part->label : part->fs;
-                    snprintf(line, sizeof(line), "Partition %d  \x80  %s  \x80  %llu GB",
-                             part->num, name, (unsigned long long)(part->sectors / 2048 / 1024));
-                    fs_t13(x + 64, y + 186 + i * 19, line, FS_DIM);
-                }
-                if (row->disk.nparts > shown) {
-                    char more[64];
-                    snprintf(more, sizeof(more), "+ %d more existing partition(s)", row->disk.nparts - shown);
-                    fs_t13(x + 64, y + 186 + shown * 19, more, FS_DIM);
-                }
-            } else {
-                fs_t13(x + 64, y + 194, "Manual mode needs a GPT disk with free partition space.", T(WARN));
-            }
-            fs_card(x + 42, y + 282, w - 84, 132, 0);
-            fs_t13(x + 64, y + 298, "Unallocated region", FS_WHITE);
-            char gapline[112];
-            if (ins.gap_count && ins.gap_selected < ins.gap_count) {
-                installer_gap_t *gap = &ins.gaps[ins.gap_selected];
-                uint64_t region_mb = (gap->end - gap->start + 1) / 2048;
-                snprintf(gapline, sizeof(gapline), "Region %d of %d  \x80  about %llu GB free",
-                         ins.gap_selected + 1, ins.gap_count,
-                         (unsigned long long)(region_mb / 1024));
-            } else snprintf(gapline, sizeof(gapline), "No suitable free region found on this disk");
-            fs_t13(x + 64, y + 324, gapline, ins.gap_count ? FS_DIM : T(WARN));
-            fs_chip(x + 64, y + 350, 112, 28, "Previous", 0);
-            fs_chip(x + 184, y + 350, 112, 28, "Next", 0);
-            uint64_t max_data_mb = installer_manual_data_mb();
-            char sizing[96];
-            int display_gb = ins.data_size_gb ? ins.data_size_gb : (int)(max_data_mb / 1024);
-            snprintf(sizing, sizeof(sizing), "%d GB", display_gb);
-            fs_chip(x + 320, y + 350, 72, 28, "- 1 GB", 0);
-            fs_chip(x + 398, y + 350, 72, 28, "Max", ins.data_size_gb == 0);
-            fs_chip(x + 476, y + 350, 72, 28, "+ 1 GB", 0);
-            fs_t13(x + 562, y + 356, sizing, FS_DIM);
-            int efi_index = row ? installer_find_efi_partition(row, ins.existing_efi_part) : -1;
-            int first_efi = row ? installer_first_efi_partition(row) : 0;
-            (void)first_efi;
-            fs_chip(x + 54, y + 422, 178, 26, "Use existing EFI", ins.existing_efi_part > 0);
-            fs_chip(x + 242, y + 422, 144, 26, "Create new EFI", ins.existing_efi_part == 0);
-            if (ins.existing_efi_part > 0 && efi_index >= 0) {
-                fs_chip(x + 398, y + 422, 72, 26, "Prev EFI", 0);
-                fs_chip(x + 476, y + 422, 72, 26, "Next EFI", 0);
-                dm_part_t *efi = &row->disk.parts[efi_index];
-                char efi_line[72];
-                snprintf(efi_line, sizeof(efi_line), "Partition %d  \x80  %s  \x80  %llu MB",
-                         efi->num, efi->fs, (unsigned long long)(efi->sectors / 2048));
-                fs_fit13(x + 556, y + 427, w - 584, efi_line, FS_DIM);
-                fs_fit13(x + 52, y + 458, w - 104,
-                            "Kryzen uses EFI/Kryzen and preserves the existing EFI files.", T(OK));
-            } else {
-                for (int i = 0; i < 3; i++)
-                    fs_chip(x + 64 + i * 128, y + 456, 112, 26, labels[i], ins.efi_size_mb == options[i]);
-                fs_fit13(x + 52, y + 488, w - 104,
-                            "Kryzen files go only in free space. Other GPT partitions remain untouched.", T(WARN));
-            }
+        int manual_ok = installer_manual_available(row);
+        const char *opt_t[2] = { "Erase the drive and install Kryzen OS", "Install in free space" };
+        const char *opt_d[2] = {
+            "Deletes everything on this drive and gives it to Kryzen OS",
+            manual_ok ? "Keeps every existing partition; Kryzen OS uses unallocated space"
+                      : "Not available: this drive has no unallocated GPT space",
+        };
+        for (int i = 0; i < 2; i++) {
+            int ry = cy + i * 64, on = ins.manual == i, enabled = i == 0 || manual_ok;
+            fs_card(cx, ry, cw, 56, on);
+            ins_radio(cx + 24, ry + 28, on, enabled);
+            fb_text(cx + 46, ry + 9, opt_t[i], enabled ? FS_WHITE : FS_FAINT, FONT_MEDIUM_BOLD);
+            fs_text_fit(cx + 46, ry + 33, cw - 62, opt_d[i], enabled ? FS_DIM : FS_FAINT, FONT_UI);
         }
-        ins_button(x + 28, by, 110, 42, "Back", 0, 1);
-        uint64_t guided_mb = installer_guided_data_mb(row);
-        int layout_ok = ins.manual ? installer_manual_data_mb() >= 1024 : guided_mb >= 1024;
-        ins_button(bx, by, 180, 42, "Review changes", 1, layout_ok );
+        fb_text(cx, cy + 136, "Partitions", FS_WHITE, FONT_UI_BOLD);
+        ins_partition_plan(cx, cy + 160, cw, row);
+        int ty = cy + 266;
+        if (ins.manual) {
+            char line[96], a[24];
+            fb_text(cx, ty + 6, "Free space", FS_DIM, FONT_UI);
+            fs_chip(cx + 120, ty, 84, 28, "Previous", 0);
+            fs_chip(cx + 210, ty, 84, 28, "Next", 0);
+            if (ins.gap_count && ins.gap_selected < ins.gap_count) {
+                installer_fmt_size(a, sizeof(a), (ins.gaps[ins.gap_selected].end - ins.gaps[ins.gap_selected].start + 1) / 2048);
+                snprintf(line, sizeof(line), "region %d of %d  \x80  %s", ins.gap_selected + 1, ins.gap_count, a);
+            } else snprintf(line, sizeof(line), "no free region");
+            fs_text_fit(cx + 304, ty + 6, cw - 304, line, FS_DIM, FONT_UI);
+            fb_text(cx, ty + 42, "System size", FS_DIM, FONT_UI);
+            fs_chip(cx + 120, ty + 36, 64, 28, "- 1 GB", 0);
+            fs_chip(cx + 190, ty + 36, 64, 28, "+ 1 GB", 0);
+            fs_chip(cx + 260, ty + 36, 58, 28, "Max", ins.data_size_gb == 0);
+            installer_fmt_size(a, sizeof(a), installer_manual_data_mb() ? installer_manual_data_mb() : installer_manual_max_mb());
+            fs_text_fit(cx + 330, ty + 42, cw - 330, a, FS_WHITE, FONT_UI);
+            fb_text(cx, ty + 78, "Boot partition", FS_DIM, FONT_UI);
+            int have_efi = row && installer_first_efi_partition(row);
+            fs_chip(cx + 120, ty + 72, 104, 28, "Create new", ins.existing_efi_part == 0);
+            fs_chip(cx + 230, ty + 72, 110, 28, "Use existing", ins.existing_efi_part > 0);
+            if (ins.existing_efi_part) fs_chip(cx + 346, ty + 72, 84, 28, "Next one", 0);
+            else if (!have_efi) fs_text_fit(cx + 350, ty + 78, cw - 350, "none of 2 GB or more", FS_FAINT, FONT_UI);
+            ty += 110;
+        } else {
+            ty = fs_paragraph(cx, ty, cw,
+                              "UEFI firmware starts computers only from FAT32, so every PC's boot partition is FAT32; Kryzen's "
+                              "also holds the built-in software until the first start unpacks it. Kryzen OS itself runs from "
+                              "KryzenFS, the file system its kernel is built on.", FS_FAINT, FONT_UI, 19);
+        }
+        if (!installer_layout_ok(row)) {
+            char line[160], need[24];
+            installer_fmt_size(need, sizeof(need), (uint64_t)installer_minimum_data_mb());
+            snprintf(line, sizeof(line), "Not enough room: the system partition needs at least %s for Kryzen OS and its built-in software.", need);
+            fs_text_fit(cx, ty + 6, cw, line, T(DANGER), FONT_UI);
+        }
+        ins_buttons(1, "Continue", installer_layout_ok(row), 1);
         break;
     }
 
     case INST_REVIEW: {
-        installer_disk_row_t *row = ins.selected >= 0 && ins.selected < ins.disk_count ? &ins.disks[ins.selected] : NULL;
-        fs_card(x + 42, y + 116, w - 84, 310, 0);
-        fs_t13(x + 68, y + 140, row ? row->info.name : "No drive selected", FS_WHITE);
-        if (row) {
-            fs_t13(x + 68, y + 164, row->info.model, FS_DIM);
-            if (ins.manual) {
-                fs_t13(x + 68, y + 192, "Existing partitions that will be preserved:", FS_WHITE);
-                int shown = row->disk.nparts < 4 ? row->disk.nparts : 4;
-                for (int i = 0; i < shown; i++) {
-                    dm_part_t *part = &row->disk.parts[i];
-                    char line[112];
-                    snprintf(line, sizeof(line), "Partition %d  \x80  %s  \x80  %llu GB",
-                             part->num, part->label[0] ? part->label : part->fs,
-                             (unsigned long long)(part->sectors / 2048 / 1024));
-                    fs_t13(x + 84, y + 214 + i * 19, line, FS_DIM);
-                }
-                if (row->disk.nparts > shown) {
-                    char more[72];
-                    snprintf(more, sizeof(more), "+ %d additional partition(s) will be preserved",
-                             row->disk.nparts - shown);
-                    fs_t13(x + 84, y + 214 + shown * 19, more, FS_DIM);
-                }
-                if (ins.gap_count && ins.gap_selected < ins.gap_count) {
-                    char line[112];
-                    int efi_index = installer_find_efi_partition(row, ins.existing_efi_part);
-                    if (efi_index >= 0) {
-                        dm_part_t *efi = &row->disk.parts[efi_index];
-                        snprintf(line, sizeof(line), "Existing EFI System  \x80  Partition %d  \x80  %s  \x80  files preserved",
-                                 efi->num, efi->fs);
-                        fs_t13(x + 68, y + 310, line, FS_DIM);
-                        fs_t13(x + 68, y + 334, "Kryzen boot files will be added under EFI/Kryzen.", FS_DIM);
-                    } else {
-                        fs_t13(x + 68, y + 310, "New EFI System Partition:", FS_WHITE);
-                        snprintf(line, sizeof(line), "FAT32  \x80  %d MB  \x80  formatted", ins.efi_size_mb);
-                        fs_t13(x + 84, y + 334, line, FS_DIM);
-                    }
-                    snprintf(line, sizeof(line), "Kryzen Data  \x80  KryzenFS  \x80  %llu GB",
-                             (unsigned long long)(installer_manual_data_mb() / 1024));
-                    fs_t13(x + 84, y + 358, line, FS_DIM);
-                }
-                fs_t13(x + 68, y + 386,
-                             ins.existing_efi_part ? "Only the new Kryzen data partition will be formatted." :
-                                                    "Only the new EFI and Kryzen data partitions will be formatted.", T(OK));
-            } else {
-                fs_t13(x + 68, y + 194, "All existing partitions and files on this drive will be erased.", T(DANGER));
-                fs_t13(x + 68, y + 236, "New GPT partition table", FS_WHITE);
-                char part[112];
-                uint64_t total_mb = row->info.sectors / 2048;
-                uint64_t data_mb = installer_guided_data_mb(row);
-                snprintf(part, sizeof(part), "1. EFI System  \x80  FAT32  \x80  %d MB", ins.efi_size_mb);
-                fs_t13(x + 84, y + 264, part, FS_DIM);
-                snprintf(part, sizeof(part), "2. Kryzen Data  \x80  KryzenFS  \x80  %llu GB", (unsigned long long)(data_mb / 1024));
-                fs_t13(x + 84, y + 292, part, FS_DIM);
-                if (total_mb > (uint64_t)ins.efi_size_mb + 65538)
-                    fs_t13(x + 68, y + 326, "Drive space beyond 64 GB remains unallocated.", FS_DIM);
-            }
+        char line[160], a[24], b[24];
+        int ly = cy;
+        if (row) installer_fmt_size(a, sizeof(a), row->info.sectors / 2048);
+        if (!ins.manual) {
+            fb_blend_rounded_rect(cx, ly, cw, 48, 10, 0x00E0405A, 46);
+            glyph_draw(GLYPH_WARNING, cx + 16, ly + 13, 22, T(DANGER), 0);
+            snprintf(line, sizeof(line), "Everything on %s (%s) will be erased.", drive_name, row ? a : "?");
+            fs_text_fit(cx + 50, ly + 15, cw - 66, line, FS_WHITE, FONT_UI_BOLD);
+        } else {
+            fb_blend_rounded_rect(cx, ly, cw, 48, 10, 0x005CE6C8, 30);
+            glyph_draw(GLYPH_CHECK, cx + 16, ly + 13, 22, T(OK), 0);
+            fs_text_fit(cx + 50, ly + 15, cw - 66, "The existing partitions on this drive are kept.", FS_WHITE, FONT_UI_BOLD);
         }
-        {   /* everything chosen on the way here, in one place */
-            char line[160];
-            snprintf(line, sizeof(line), "Language: %s  \x80  Keyboard: %s  \x80  Time zone: %s",
-                     installer_langs[ins.lang].name, kbd_layout_name(ins.kbd),
-                     installer_zones[ins.zone].name);
-            fs_fit13(x + 52, y + 442, w - 104, line, FS_DIM);
-        }
-        fs_t13(x + 52, y + 466, "The installer reads back and verifies every installed boot file.", FS_DIM);
-        ins_button(x + 28, by, 110, 42, "Back", 0, 1);
-        ins_button(bx, by, 180, 42, ins.manual ? "Install in free space" : "Erase and install", 1, 1);
+        ly += 60;
+        fs_card(cx, ly, cw, 270, 0);
+        int ky = ly + 18, kx = cx + 20, kw = cw - 40;
+        snprintf(line, sizeof(line), "%s  \x80  %s  \x80  %s", drive_name, row ? row->info.name : "-", row ? a : "-");
+        ins_kv(kx, ky, kw, "Drive", line, FS_WHITE); ky += 30;
+        if (ins.manual) snprintf(line, sizeof(line), "In free space (region %d)", ins.gap_selected + 1);
+        else snprintf(line, sizeof(line), "Erase the drive");
+        ins_kv(kx, ky, kw, "Installation", line, FS_WHITE); ky += 30;
+        if (ins.manual && ins.existing_efi_part) snprintf(line, sizeof(line), "Existing partition %d  \x80  FAT32  \x80  files kept", ins.existing_efi_part);
+        else { installer_fmt_size(b, sizeof(b), (uint64_t)ins.efi_size_mb); snprintf(line, sizeof(line), "EFI System  \x80  FAT32  \x80  %s  \x80  new", b); }
+        ins_kv(kx, ky, kw, "Boot partition", line, FS_WHITE); ky += 30;
+        installer_fmt_size(b, sizeof(b), ins.manual ? installer_manual_data_mb() : installer_guided_data_mb(row));
+        snprintf(line, sizeof(line), "KryzenFS  \x80  %s  \x80  new", b);
+        ins_kv(kx, ky, kw, "System partition", line, FS_WHITE); ky += 30;
+        ins_kv(kx, ky, kw, "Built-in software", "Debian apps, developer tools, LibreOffice, Tor Browser", FS_WHITE); ky += 30;
+        ins_kv(kx, ky, kw, "Language", installer_langs[ins.lang].name, FS_WHITE); ky += 30;
+        ins_kv(kx, ky, kw, "Keyboard", kbd_layout_name(ins.kbd), FS_WHITE); ky += 30;
+        ins_kv(kx, ky, kw, "Time zone", installer_zones[ins.zone].name, FS_WHITE);
+        fs_text_fit(cx, ly + 284, cw, "Every boot file is read back and verified. The built-in software is set up on the first start.", FS_FAINT, FONT_UI);
+        ins_buttons(1, ins.manual ? "Install" : "Erase and install", 1, 0);
         break;
     }
 
     case INST_PROGRESS: {
         installer_status_t status;
         installer_get_status(&status);
-        fs_card(x + 42, y + 144, w - 84, 220, 0);
-        fs_t13(x + 68, y + 174, status.detail[0] ? status.detail : "Preparing installation", FS_WHITE);
-        fb_blend_rounded_rect(x + 68, y + 224, w - 136, 10, 5, 0x00B8C4E8, 50);
-        if (status.percent > 0) fb_fill_rounded_rect_grad(x + 68, y + 224, (w - 136) * status.percent / 100 > 10 ? (w - 136) * status.percent / 100 : 10, 10, 5, UI_NEON_CYAN, UI_NEON_VIOLET, 255);
-        char pct[32];
+        char pct[16];
         snprintf(pct, sizeof(pct), "%d%%", status.percent);
-        fs_t13(x + 68, y + 250, pct, FS_DIM);
-        fs_fit13(x + 68, y + 296, w - 136, "Keep the computer powered on until installation is complete.", FS_DIM);
+        fb_text(cx, cy, pct, FS_WHITE, FONT_LARGE);
+        fs_text_fit(cx, cy + 48, cw, status.detail[0] ? status.detail : "Preparing the installation", FS_WHITE, FONT_MEDIUM);
+        fb_blend_rounded_rect(cx, cy + 82, cw, 10, 5, 0x00B8C4E8, 50);
+        if (status.percent > 0) {
+            int pw = cw * status.percent / 100;
+            fb_fill_rounded_rect_grad(cx, cy + 82, pw > 10 ? pw : 10, 10, 5, UI_NEON_CYAN, UI_NEON_VIOLET, 255);
+        }
+        static const struct { const char *name; int at; } phases[] = {
+            { "Partitions", 3 }, { "System partition (KryzenFS)", 18 }, { "Boot loader", 30 }, { "Kernel", 40 },
+            { "Built-in software", 44 }, { "Boot menu", 60 }, { "Saving and verifying", 95 },
+        };
+        int np = (int)(sizeof(phases) / sizeof(phases[0]));
+        for (int i = 0; i < np; i++) {
+            int ry = cy + 116 + i * 30;
+            int next_at = i + 1 < np ? phases[i + 1].at : 101;
+            int done = status.percent >= next_at || status.complete, now = !done && status.percent >= phases[i].at;
+            if (done) glyph_draw(GLYPH_CHECK, cx, ry, 18, T(OK), 0);
+            else fb_fill_circle(cx + 9, ry + 9, now ? 5 : 3, now ? UI_NEON_CYAN : FS_FAINT);
+            fb_text(cx + 30, ry + 1, phases[i].name, done ? FS_DIM : now ? FS_WHITE : FS_FAINT, now ? FONT_UI_BOLD : FONT_UI);
+        }
+        fs_text_fit(cx, cy + 116 + np * 30 + 10, cw, "Keep the computer powered on until the installation is complete.", FS_FAINT, FONT_UI);
         break;
     }
 
     case INST_ERROR:
-        fs_card(x + 42, y + 142, w - 84, 164, 0);
-        fs_fit13(x + 66, y + 166, w - 132, ins.error, T(DANGER));
-        fs_fit13(x + 66, y + 210, w - 132,
-                    "Restart from the installer media to try again. Do not remove power while the disk activity light is on.", FS_DIM);
-        ins_button(bx, by, 180, 42, "Restart installer", 1, 1);
+        fs_card(cx, cy, cw, 176, 0);
+        glyph_draw(GLYPH_WARNING, cx + 20, cy + 20, 26, T(DANGER), 0);
+        fb_text(cx + 58, cy + 22, "Kryzen OS could not be installed", FS_WHITE, FONT_MEDIUM_BOLD);
+        fs_paragraph(cx + 58, cy + 52, cw - 78, ins.error, T(DANGER), FONT_UI, 20);
+        fs_paragraph(cx + 58, cy + 120, cw - 78,
+                     "Start the installer again from the installer media. Do not remove power while the drive is busy.",
+                     FS_DIM, FONT_UI, 20);
+        ins_buttons(0, "Restart the installer", 1, 0);
         break;
 
     case INST_COMPLETE:
-        fs_card(x + 42, y + 142, w - 84, 164, 0);
-        fb_text(x + 66, y + 160, "Installation complete", T(OK), FONT_SUBHEAD);
-        fs_t13(x + 66, y + 218, "Your account and first-run configuration are saved.", FS_DIM);
-        fs_t13(x + 66, y + 250, "Remove the installer media, then restart: the computer starts Kryzen from its own disk.", FS_DIM);
-        fs_t13(x + 66, y + 274, "On UEFI firmware, pick the disk (or EFI/Kryzen/BOOTX64.EFI) in the boot menu if it does not start by itself.", FS_DIM);
-        ins_button(bx, by, 180, 42, "Restart now", 1, 1);
+        fb_fill_circle(cx + 30, cy + 34, 28, T(OK));
+        glyph_draw(GLYPH_CHECK, cx + 16, cy + 20, 28, 0x00FFFFFF, T(OK));
+        fb_text(cx + 76, cy + 12, "Installation complete", FS_WHITE, FONT_MEDIUM_BOLD);
+        fs_text_fit(cx + 76, cy + 38, cw - 76, "Your account and choices are saved on the drive and verified.", FS_DIM, FONT_UI);
+        fs_card(cx, cy + 90, cw, 200, 0);
+        fb_text(cx + 20, cy + 106, "What happens next", FS_WHITE, FONT_UI_BOLD);
+        fs_paragraph(cx + 20, cy + 132, cw - 40,
+                     "From now on the computer starts from its own drive: the Kryzen boot menu shows for a few seconds, "
+                     "then Kryzen OS opens your sign-in screen. The installer does not run again.", FS_DIM, FONT_UI, 20);
+        fs_paragraph(cx + 20, cy + 204, cw - 40,
+                     "The first start unpacks the built-in software before the desktop opens. If the installer media is "
+                     "still plugged in, its menu starts the installed system for you; remove it when convenient.",
+                     FS_FAINT, FONT_UI, 20);
+        ins_buttons(0, "Restart now", 1, 0);
         break;
     }
 }
 
-/* Picking a language preselects the keyboard and zone that usually go with
- * it; both stay changeable on their own pages. */
+/* ---- Choices ---------------------------------------------------------------- */
 /* The zone this PC is really in, when the OS has measured it: at boot it
  * compares the hardware clock with internet time (kernel timesync ->
  * HKLM\System\Kryzen OS\Time ClockAheadOfUtc). A PC that ran Windows, and
  * QEMU with -rtc base=localtime, keeps local time in that clock, so the
  * difference IS the local offset -- far better than guessing from the
- * language: English (US) used to preselect UTC-04:00, and an installer in
- * Kampala then set the clock 7 hours wrong. -1 when nothing was measured
- * or no row matches. */
+ * language. -1 when nothing was measured or no row matches. */
 static int installer_zone_measured(void)
 {
     char v[16];
@@ -668,6 +894,8 @@ static void installer_zone_scroll(void)
     if (ins.zone_top < 0) ins.zone_top = 0;
 }
 
+/* Picking a language preselects the keyboard and zone that usually go with
+ * it; both stay changeable on their own pages. */
 static void installer_pick_language(int i)
 {
     if (i < 0 || i >= INSTALLER_LANG_COUNT) return;
@@ -705,7 +933,10 @@ static void installer_on_show(void)
     memset(&ins, 0, sizeof(ins));
     ins.page = INST_WELCOME;
     ins.selected = -1;
-    ins.efi_size_mb = 512;
+    ins.has_software = installer_media_has_offline_layers();
+    /* boot files + the 1.3 GB software archive; KryzenFS volumes reach 64 GB */
+    ins.efi_size_mb = 2048;
+    ins.required_data_mb = 8192;
     installer_pick_language(0);
     installer_scan_disks();
 }
@@ -719,21 +950,33 @@ static void installer_on_complete(void)
 static void installer_run_selected(void)
 {
     if (ins.selected < 0 || ins.selected >= ins.disk_count) return;
+    if (!installer_media_ok(NULL, NULL, NULL)) {
+        snprintf(ins.error, sizeof(ins.error), "This installer media is incomplete. Rebuild it with make layers and make iso.");
+        ins.page = INST_ERROR;
+        return;
+    }
     uint64_t gap_start = 0, gap_end = 0, data_size_mb = 0;
     if (ins.manual) {
         if (ins.gap_selected < 0 || ins.gap_selected >= ins.gap_count) {
-            snprintf(ins.error, sizeof(ins.error), "Choose a free GPT region before continuing.");
+            snprintf(ins.error, sizeof(ins.error), "Choose a free region of the drive before continuing.");
             ins.page = INST_ERROR;
             return;
         }
         gap_start = ins.gaps[ins.gap_selected].start;
         gap_end = ins.gaps[ins.gap_selected].end;
         data_size_mb = installer_manual_data_mb();
-        if (data_size_mb < 1024) {
-            snprintf(ins.error, sizeof(ins.error), "The selected free region must fit at least 1 GB of Kryzen storage.");
+        if (data_size_mb < (uint64_t)installer_minimum_data_mb()) {
+            snprintf(ins.error, sizeof(ins.error), "The free region must hold at least %d GB for the system partition.",
+                     installer_minimum_data_mb() / 1024);
             ins.page = INST_ERROR;
             return;
         }
+    } else if (!installer_layout_ok(&ins.disks[ins.selected])) {
+        char need[24];
+        installer_fmt_size(need, sizeof(need), installer_disk_min_mb());
+        snprintf(ins.error, sizeof(ins.error), "This drive is too small: Kryzen OS with its built-in software needs %s.", need);
+        ins.page = INST_ERROR;
+        return;
     }
     ins.page = INST_PROGRESS;
     ins.error[0] = 0;
@@ -751,19 +994,72 @@ static void installer_run_selected(void)
     ui_shell_draw_frame();
 }
 
+/* ---- Navigation ------------------------------------------------------------- */
+static void installer_next(void)
+{
+    installer_disk_row_t *row = installer_row();
+    switch (ins.page) {
+    case INST_WELCOME: ins.page = INST_LICENSE; break;
+    case INST_LICENSE: if (ins.accepted) ins.page = INST_LANGUAGE; break;
+    case INST_LANGUAGE: {
+        int measured = installer_zone_measured();
+        if (!ins.zone_chosen && measured >= 0) { ins.zone = measured; installer_zone_scroll(); }
+        ins.page = INST_TIMEZONE;
+        break;
+    }
+    case INST_TIMEZONE: installer_save_choices(); installer_scan_disks(); ins.page = INST_DISKS; break;
+    case INST_DISKS:
+        if (installer_ready() && row && (installer_disk_fits(row) || installer_manual_available(row))) {
+            if (!installer_disk_fits(row)) {             /* too small to erase: only its free space can work */
+                ins.manual = 1;
+                ins.gap_selected = 0;
+                ins.existing_efi_part = installer_first_efi_partition(row);
+            }
+            ins.page = INST_LAYOUT;
+        }
+        break;
+    case INST_LAYOUT: if (installer_layout_ok(row)) ins.page = INST_REVIEW; break;
+    case INST_REVIEW: installer_run_selected(); break;
+    case INST_COMPLETE: case INST_ERROR: desktop_system_restart(); break;
+    default: break;
+    }
+}
+
+static void installer_back(void)
+{
+    switch (ins.page) {
+    case INST_LICENSE:  ins.page = INST_WELCOME; break;
+    case INST_LANGUAGE: ins.page = INST_LICENSE; break;
+    case INST_TIMEZONE: ins.page = INST_LANGUAGE; break;
+    case INST_DISKS:    ins.page = INST_TIMEZONE; break;
+    case INST_LAYOUT:   ins.page = INST_DISKS; break;
+    case INST_REVIEW:   ins.page = INST_LAYOUT; break;
+    default: break;
+    }
+}
+
+static void installer_set_manual(int manual)
+{
+    installer_disk_row_t *row = installer_row();
+    if (manual && !installer_manual_available(row)) return;
+    ins.manual = manual;
+    ins.data_size_gb = 0;
+    if (manual) {
+        ins.gap_selected = 0;
+        ins.existing_efi_part = installer_first_efi_partition(row);
+    }
+}
+
 static void installer_input(uint32_t key, char ch)
 {
+    if (ins.page == INST_PROGRESS) return;
     if (ins.page == INST_LANGUAGE) {
         if (key == 0x102) { installer_pick_language(ins.lang > 0 ? ins.lang - 1 : 0); }
         else if (key == 0x103) { installer_pick_language(ins.lang + 1 < INSTALLER_LANG_COUNT ? ins.lang + 1 : ins.lang); }
         else if (key == 0x104) { installer_pick_keyboard(ins.kbd > 0 ? ins.kbd - 1 : 0); }
         else if (key == 0x105) { installer_pick_keyboard(ins.kbd + 1 < kbd_layout_count() ? ins.kbd + 1 : ins.kbd); }
-        else if (key == 10) {
-            int measured = installer_zone_measured();
-            if (!ins.zone_chosen && measured >= 0) { ins.zone = measured; installer_zone_scroll(); }
-            ins.page = INST_TIMEZONE;
-        }
-        else if (key == 0x101) ins.page = INST_LICENSE;
+        else if (key == 10) installer_next();
+        else if (key == 0x101) installer_back();
         else if (key == '\b') { size_t n = strlen(ins.kbd_try); if (n) ins.kbd_try[n - 1] = 0; }
         else if (ch >= ' ' && ch < 127) {       /* the try-the-layout box */
             size_t n = strlen(ins.kbd_try);
@@ -772,173 +1068,108 @@ static void installer_input(uint32_t key, char ch)
         ui_shell_draw_frame();
         return;
     }
-    if (ins.page == INST_TIMEZONE) {
+    if (ins.page == INST_TIMEZONE && (key == 0x102 || key == 0x103)) {
         if (key == 0x102 && ins.zone > 0) { ins.zone--; ins.zone_chosen = 1; }
         else if (key == 0x103 && ins.zone + 1 < INSTALLER_ZONE_COUNT) { ins.zone++; ins.zone_chosen = 1; }
-        else if (key == 10) { installer_save_choices(); ins.page = INST_CHECKS; }
-        else if (key == 0x101) ins.page = INST_LANGUAGE;
         if (ins.zone < ins.zone_top) ins.zone_top = ins.zone;
         if (ins.zone >= ins.zone_top + INSTALLER_LIST_ROWS) ins.zone_top = ins.zone - INSTALLER_LIST_ROWS + 1;
-        ui_shell_draw_frame();
-        return;
-    }
-    if (ins.page == INST_LICENSE) {
-        if (key == ' ') ins.accepted = !ins.accepted;
-        else if (key == 10 && ins.accepted) ins.page = INST_LANGUAGE;
-        else if (key == 0x101) ins.page = INST_WELCOME;
-        ui_shell_draw_frame();
-        return;
-    }
-    (void)ch;
-    if (ins.page == INST_DISKS) {
+    } else if (ins.page == INST_LICENSE && key == ' ') {
+        ins.accepted = !ins.accepted;
+    } else if (ins.page == INST_DISKS && (key == 0x102 || key == 0x103)) {
         if (key == 0x102 && ins.selected > 0) installer_select_disk(ins.selected - 1);
         else if (key == 0x103 && ins.selected + 1 < ins.disk_count) installer_select_disk(ins.selected + 1);
-        else if (key == 10 && ins.selected >= 0) ins.page = INST_LAYOUT;
-    } else if (ins.page == INST_LAYOUT && key == 0x102 && ins.manual && ins.gap_count > 1) {
-        ins.gap_selected = (ins.gap_selected + ins.gap_count - 1) % ins.gap_count;
-        ins.data_size_gb = 0;
-    } else if (ins.page == INST_LAYOUT && key == 0x103 && ins.manual && ins.gap_count > 1) {
-        ins.gap_selected = (ins.gap_selected + 1) % ins.gap_count;
-        ins.data_size_gb = 0;
-    } else if (key == 10) {
-        if (ins.page == INST_WELCOME) ins.page = INST_LICENSE;
-        else if (ins.page == INST_CHECKS) { if (installer_ready(NULL, NULL, NULL)) { installer_scan_disks(); ins.page = INST_DISKS; } }
-        else if (ins.page == INST_LAYOUT &&
-                 (ins.manual ? installer_manual_data_mb() >= 1024 :
-                               installer_guided_data_mb(ins.selected >= 0 ? &ins.disks[ins.selected] : NULL) >= 1024))
-            ins.page = INST_REVIEW;
-        else if (ins.page == INST_REVIEW) installer_run_selected();
-        else if (ins.page == INST_COMPLETE || ins.page == INST_ERROR) desktop_system_restart();
-    } else if (key == 0x101) {
-        if (ins.page == INST_CHECKS) ins.page = INST_TIMEZONE;
-        else if (ins.page == INST_DISKS) ins.page = INST_CHECKS;
-        else if (ins.page == INST_LAYOUT) ins.page = INST_DISKS;
-        else if (ins.page == INST_REVIEW) ins.page = INST_LAYOUT;
-    }
+    } else if (ins.page == INST_LAYOUT && (key == 0x102 || key == 0x103)) {
+        if (ins.manual && ins.gap_count > 1) {
+            ins.gap_selected = (ins.gap_selected + (key == 0x102 ? ins.gap_count - 1 : 1)) % ins.gap_count;
+            ins.data_size_gb = 0;
+        } else installer_set_manual(key == 0x103);
+    } else if (key == 10) installer_next();
+    else if (key == 0x101) installer_back();
     ui_shell_draw_frame();
 }
 
 static void installer_click(int mx, int my)
 {
-    int x, y, w, h;
-    installer_geometry(&x, &y, &w, &h);
-    int bx = x + w - 28 - 180, by = y + h - 60;
-    if (ins.page != INST_PROGRESS) {
-        if (fs_tray_click(mx, my)) { ui_shell_draw_frame(); return; }
-        if (fs_sidebar_hit(mx, my) == 1) { g_fs.status_hidden = !g_fs.status_hidden; ui_shell_draw_frame(); return; }
-    }
-    if (ins.page == INST_WELCOME) {
-        if (ui_hit(mx, my, x + w - 388, by, 150, 42)) { ui_shell_unlock_desktop(); return; }
-        if (ui_hit(mx, my, bx, by, 180, 42)) ins.page = INST_LICENSE;
-    } else if (ins.page == INST_CHECKS) {
-        if (ui_hit(mx, my, x + 28, by, 110, 42)) ins.page = INST_TIMEZONE;
-        else if (ui_hit(mx, my, bx, by, 180, 42) && installer_ready(NULL, NULL, NULL)) { installer_scan_disks(); ins.page = INST_DISKS; }
-    } else if (ins.page == INST_LICENSE) {
-        if (ui_hit(mx, my, x + 54, y + 426, 240, 26)) ins.accepted = !ins.accepted;
-        else if (ui_hit(mx, my, x + 28, by, 110, 42)) ins.page = INST_WELCOME;
-        else if (ui_hit(mx, my, bx, by, 180, 42) && ins.accepted) ins.page = INST_LANGUAGE;
-    } else if (ins.page == INST_LANGUAGE) {
-        int half = (w - 100) / 2, kx = x + 42 + half + 16;
-        int hit = 0;
+    int cx, cy, cw;
+    ins_content(&cx, &cy, &cw);
+    if (ins.page == INST_PROGRESS) return;
+    if (fs_tray_click(mx, my)) { ui_shell_draw_frame(); return; }
+    if (fs_sidebar_hit(mx, my) == 1) { g_fs.status_hidden = !g_fs.status_hidden; ui_shell_draw_frame(); return; }
+    installer_disk_row_t *row = installer_row();
+    int has_back = ins.page != INST_WELCOME && ins.page != INST_ERROR && ins.page != INST_COMPLETE;
+
+    if (has_back && ins_hit_back(mx, my)) { installer_back(); ui_shell_draw_frame(); return; }
+    if (ins_hit_next(mx, my)) { installer_next(); ui_shell_draw_frame(); return; }
+
+    switch (ins.page) {
+    case INST_LICENSE:
+        if (ui_hit(mx, my, cx, cy + 308, 260, 34)) ins.accepted = !ins.accepted;
+        break;
+    case INST_LANGUAGE: {
+        int half = (cw - 16) / 2, kx = cx + half + 16;
         for (int i = 0; i < INSTALLER_LANG_COUNT; i++)
-            if (ui_hit(mx, my, x + 42, y + 136 + i * 34, half, 30)) { installer_pick_language(i); hit = 1; }
-        for (int i = 0; !hit && i < kbd_layout_count(); i++)
-            if (ui_hit(mx, my, kx, y + 136 + i * 34, half, 30)) { installer_pick_keyboard(i); hit = 1; }
-        if (!hit && ui_hit(mx, my, x + 28, by, 110, 42)) ins.page = INST_LICENSE;
-        else if (!hit && ui_hit(mx, my, bx, by, 180, 42)) ins.page = INST_TIMEZONE;
-    } else if (ins.page == INST_TIMEZONE) {
-        int hit = 0;
+            if (ui_hit(mx, my, cx, cy + 26 + i * 36, half, 32)) installer_pick_language(i);
+        for (int i = 0; i < kbd_layout_count() && i < 6; i++)
+            if (ui_hit(mx, my, kx, cy + 26 + i * 36, half, 32)) installer_pick_keyboard(i);
+        break;
+    }
+    case INST_TIMEZONE: {
+        int ly = cy + INSTALLER_LIST_ROWS * 36 + 4;
         for (int r = 0; r < INSTALLER_LIST_ROWS; r++) {
             int i = ins.zone_top + r;
-            if (i < INSTALLER_ZONE_COUNT && ui_hit(mx, my, x + 42, y + 110 + r * 34, w - 84, 30)) {
-                ins.zone = i;
-                ins.zone_chosen = 1;
-                hit = 1;
-            }
+            if (i < INSTALLER_ZONE_COUNT && ui_hit(mx, my, cx, cy + r * 36, cw, 32)) { ins.zone = i; ins.zone_chosen = 1; }
         }
-        if (!hit && ui_hit(mx, my, x + 42, y + 392, 110, 28)) {
+        if (ui_hit(mx, my, cx, ly, 100, 28)) {
             ins.zone_top -= INSTALLER_LIST_ROWS;
             if (ins.zone_top < 0) ins.zone_top = 0;
-        } else if (!hit && ui_hit(mx, my, x + 162, y + 392, 110, 28)) {
-            if (ins.zone_top + INSTALLER_LIST_ROWS < INSTALLER_ZONE_COUNT)
-                ins.zone_top += INSTALLER_LIST_ROWS;
-            if (ins.zone_top > INSTALLER_ZONE_COUNT - INSTALLER_LIST_ROWS)
-                ins.zone_top = INSTALLER_ZONE_COUNT - INSTALLER_LIST_ROWS;
-        } else if (!hit && ui_hit(mx, my, x + 28, by, 110, 42)) ins.page = INST_LANGUAGE;
-        else if (!hit && ui_hit(mx, my, bx, by, 180, 42)) { installer_save_choices(); ins.page = INST_CHECKS; }
-    } else if (ins.page == INST_DISKS) {
-        if (ui_hit(mx, my, x + 28, by, 110, 42)) ins.page = INST_CHECKS;
-        else if (ui_hit(mx, my, x + 150, by, 110, 42)) installer_scan_disks();
-        else if (ui_hit(mx, my, bx, by, 180, 42) && ins.selected >= 0) ins.page = INST_LAYOUT;
-        else {
-            for (int i = 0; i < ins.disk_count; i++)
-                if (ui_hit(mx, my, x + 32, y + 110 + i * 48, w - 64, 40)) installer_select_disk(i);
+        } else if (ui_hit(mx, my, cx + 110, ly, 100, 28)) {
+            ins.zone_top += INSTALLER_LIST_ROWS;
+            if (ins.zone_top > INSTALLER_ZONE_COUNT - INSTALLER_LIST_ROWS) ins.zone_top = INSTALLER_ZONE_COUNT - INSTALLER_LIST_ROWS;
         }
-    } else if (ins.page == INST_LAYOUT) {
-        installer_disk_row_t *row = ins.selected >= 0 && ins.selected < ins.disk_count ? &ins.disks[ins.selected] : NULL;
-        int manual_available = row && row->disk.scheme == DM_GPT && ins.gap_count > 0;
-        if (ui_hit(mx, my, x + 54, y + 106, 180, 30)) { ins.manual = 0; ins.data_size_gb = 0; }
-        else if (ui_hit(mx, my, x + 244, y + 106, 220, 30) && manual_available) {
-            ins.manual = 1;
-            ins.gap_selected = 0;
-            ins.existing_efi_part = installer_first_efi_partition(row);
-            ins.data_size_gb = 0;
+        break;
+    }
+    case INST_DISKS: {
+        int bx, nx, by;
+        ins_footer(&bx, &nx, &by);
+        if (ui_hit(mx, my, bx + INS_BACK_W + 12, by, INS_BACK_W, INS_BTN_H)) { installer_scan_disks(); break; }
+        int ly = cy + (installer_media_ok(NULL, NULL, NULL) ? 0 : 70);
+        for (int i = 0; i < ins.disk_count && i < INSTALLER_DISK_ROWS; i++)
+            if (ui_hit(mx, my, cx, ly + i * 72, cw, 64)) installer_select_disk(i);
+        break;
+    }
+    case INST_LAYOUT: {
+        if (ui_hit(mx, my, cx, cy, cw, 56)) installer_set_manual(0);
+        else if (ui_hit(mx, my, cx, cy + 64, cw, 56)) installer_set_manual(1);
+        else if (ins.manual) {
+            int ty = cy + 266;
+            if (ui_hit(mx, my, cx + 120, ty, 84, 28) && ins.gap_count) {
+                ins.gap_selected = (ins.gap_selected + ins.gap_count - 1) % ins.gap_count;
+                ins.data_size_gb = 0;
+            } else if (ui_hit(mx, my, cx + 210, ty, 84, 28) && ins.gap_count) {
+                ins.gap_selected = (ins.gap_selected + 1) % ins.gap_count;
+                ins.data_size_gb = 0;
+            } else if (ui_hit(mx, my, cx + 120, ty + 36, 64, 28)) {
+                int max_gb = (int)(installer_manual_max_mb() / 1024), min_gb = installer_minimum_data_mb() / 1024;
+                int current = ins.data_size_gb ? ins.data_size_gb : max_gb;
+                ins.data_size_gb = current - 1 >= min_gb ? current - 1 : min_gb;
+            } else if (ui_hit(mx, my, cx + 190, ty + 36, 64, 28)) {
+                int max_gb = (int)(installer_manual_max_mb() / 1024);
+                int current = ins.data_size_gb ? ins.data_size_gb : max_gb;
+                ins.data_size_gb = current + 1 < max_gb ? current + 1 : 0;
+            } else if (ui_hit(mx, my, cx + 260, ty + 36, 58, 28)) ins.data_size_gb = 0;
+            else if (ui_hit(mx, my, cx + 120, ty + 72, 104, 28)) { ins.existing_efi_part = 0; ins.data_size_gb = 0; }
+            else if (ui_hit(mx, my, cx + 230, ty + 72, 110, 28) && row && installer_first_efi_partition(row)) {
+                if (!ins.existing_efi_part) ins.existing_efi_part = installer_first_efi_partition(row);
+                ins.data_size_gb = 0;
+            } else if (ins.existing_efi_part && ui_hit(mx, my, cx + 346, ty + 72, 84, 28)) {
+                installer_cycle_efi_partition(1);
+                ins.data_size_gb = 0;
+            }
         }
-        else if (ui_hit(mx, my, x + 28, by, 110, 42)) ins.page = INST_DISKS;
-        else if (ins.manual && ui_hit(mx, my, x + 64, y + 350, 112, 28)) {
-            if (ins.gap_count) ins.gap_selected = (ins.gap_selected + ins.gap_count - 1) % ins.gap_count;
-            ins.data_size_gb = 0;
-        }
-        else if (ins.manual && ui_hit(mx, my, x + 184, y + 350, 112, 28)) {
-            if (ins.gap_count) ins.gap_selected = (ins.gap_selected + 1) % ins.gap_count;
-            ins.data_size_gb = 0;
-        }
-        else if (ins.manual && ui_hit(mx, my, x + 320, y + 350, 72, 28)) {
-            uint64_t max_gb = installer_manual_data_mb() / 1024;
-            int current = ins.data_size_gb ? ins.data_size_gb : (int)max_gb;
-            ins.data_size_gb = current > 1 ? current - 1 : 1;
-        }
-        else if (ins.manual && ui_hit(mx, my, x + 398, y + 350, 72, 28)) ins.data_size_gb = 0;
-        else if (ins.manual && ui_hit(mx, my, x + 476, y + 350, 72, 28)) {
-            uint64_t max_gb = installer_manual_data_mb() / 1024;
-            int current = ins.data_size_gb ? ins.data_size_gb : (int)max_gb;
-            if ((uint64_t)current < max_gb) ins.data_size_gb = current + 1;
-        }
-        else if (!ins.manual && ui_hit(mx, my, x + 64, y + 214, 112, 28)) ins.efi_size_mb = 256;
-        else if (!ins.manual && ui_hit(mx, my, x + 192, y + 214, 112, 28)) ins.efi_size_mb = 512;
-        else if (!ins.manual && ui_hit(mx, my, x + 320, y + 214, 112, 28)) ins.efi_size_mb = 1024;
-        else if (ins.manual && ui_hit(mx, my, x + 54, y + 422, 178, 26) &&
-                 installer_first_efi_partition(row)) {
-            if (!ins.existing_efi_part) ins.existing_efi_part = installer_first_efi_partition(row);
-            ins.data_size_gb = 0;
-        }
-        else if (ins.manual && ui_hit(mx, my, x + 242, y + 422, 144, 26)) {
-            ins.existing_efi_part = 0;
-            ins.data_size_gb = 0;
-        }
-        else if (ins.manual && ins.existing_efi_part && ui_hit(mx, my, x + 398, y + 422, 72, 26)) {
-            installer_cycle_efi_partition(-1);
-            ins.data_size_gb = 0;
-        }
-        else if (ins.manual && ins.existing_efi_part && ui_hit(mx, my, x + 476, y + 422, 72, 26)) {
-            installer_cycle_efi_partition(1);
-            ins.data_size_gb = 0;
-        }
-        else if (ins.manual && !ins.existing_efi_part && ui_hit(mx, my, x + 64, y + 456, 112, 26)) { ins.efi_size_mb = 256; ins.data_size_gb = 0; }
-        else if (ins.manual && !ins.existing_efi_part && ui_hit(mx, my, x + 192, y + 456, 112, 26)) { ins.efi_size_mb = 512; ins.data_size_gb = 0; }
-        else if (ins.manual && !ins.existing_efi_part && ui_hit(mx, my, x + 320, y + 456, 112, 26)) { ins.efi_size_mb = 1024; ins.data_size_gb = 0; }
-        else if (ui_hit(mx, my, bx, by, 180, 42)) {
-            uint64_t guided_mb = installer_guided_data_mb(row);
-            int valid = ins.manual ? installer_manual_data_mb() >= 1024 : guided_mb >= 1024;
-            if (valid) ins.page = INST_REVIEW;
-        }
-    } else if (ins.page == INST_REVIEW) {
-        if (ui_hit(mx, my, x + 28, by, 110, 42)) ins.page = INST_LAYOUT;
-        else if (ui_hit(mx, my, bx, by, 180, 42)) installer_run_selected();
-    } else if (ins.page == INST_ERROR && ui_hit(mx, my, bx, by, 180, 42)) {
-        desktop_system_restart();
-    } else if (ins.page == INST_COMPLETE && ui_hit(mx, my, bx, by, 180, 42)) {
-        desktop_system_restart();
+        break;
+    }
+    default:
+        break;
     }
     ui_shell_draw_frame();
 }

@@ -24,6 +24,8 @@ NASMFLAGS := -f elf64
 LDFLAGS := -T kernel/linker.ld
 ISO_DIR := iso
 ISO_OUT := build/jarvis.iso
+RUN_ISO_DIR := build/run-iso
+RUN_ISO_OUT := build/jarvis-run.iso
 # Boot loaders of an installed system and the bundle the installer unpacks.
 INSTALLER_EFI := build/boot/BOOTX64.EFI
 BIOS_CORE     := build/boot/core.img
@@ -79,11 +81,15 @@ QEMU_AUDIO ?= -audiodev pa,id=snd0 -device AC97,audiodev=snd0
 # The machine's hard disk: a SATA drive on an AHCI controller, backed by
 # this image file. Your files in JARVIS OS live here, so it is kept outside
 # build/ and is NOT removed by `make clean`. Delete it to start with an empty
-# disk. DISK_MB only applies when the image is first created; to enlarge an
-# existing one, `truncate -s 5G storage/disk.img`: the volume grows to fill it
-# at the next boot. The image is sparse: it takes only the space written.
+# disk. Kryzen OS with its built-in software needs a drive of 10 GB or more
+# (a 2 GB boot partition and at least 8 GB for the system), so the disk is
+# 16 GB, and an existing smaller image is enlarged to that before the VM
+# starts. This adds unpartitioned space only; existing partitions are not
+# resized. Use the installer's free-space option to add a larger Kryzen data
+# volume while preserving the old partitions. The image is sparse: it takes
+# only the space written.
 DISK_IMG  := storage/disk.img
-DISK_MB   ?= 5120
+DISK_MB   ?= 16384
 QEMU_DISK := -device ahci,id=ahci \
              -drive id=hd0,file=$(DISK_IMG),if=none,format=raw \
              -device ide-hd,drive=hd0,bus=ahci.0
@@ -100,10 +106,12 @@ QEMU_NET  := -netdev user,id=net0 -device e1000,netdev=net0
 QEMU_USB  := -device qemu-xhci,id=xhci $(QEMU_USB_EXTRA)
 # Control socket used by tools/usb_stick.py to plug USB drives in and out.
 QEMU_MONITOR := -monitor unix:/tmp/jarvis-qemu-monitor-$(shell id -u).sock,server,nowait
-# Boot order: the ISO first; after a restart from inside the guest (for
-# example at the end of an installation) the hard disk, then the ISO again
-# if the disk has no boot loader.
-QEMU_BOOT ?= -boot order=cd,once=d
+# Boot order, as on a PC whose internal drive comes first: the hard disk,
+# then the installation disc. An empty disk has no boot loader, so the
+# installer starts; once Kryzen OS is installed, the disk's own boot menu
+# starts it and the installer is not seen again. To reinstall, press Esc at
+# the BIOS screen and pick the DVD (menu=on), or run `make run-installer`.
+QEMU_BOOT ?= -boot order=cd,menu=on
 # Hardware virtualisation when this machine allows it: the guest then costs
 # the host almost nothing while idle, leaving the CPU to speech recognition
 # and the language model (with software emulation all three fought for it).
@@ -112,7 +120,17 @@ QEMU_ACCEL ?= $(shell test -r /dev/kvm -a -w /dev/kvm && echo "-accel kvm -cpu h
 QEMU_COMMON := $(QEMU_ACCEL) -m $(QEMU_MEM) -serial stdio \
               -rtc base=localtime $(QEMU_AUDIO) $(QEMU_DISK) $(QEMU_NET) $(QEMU_USB) \
               $(QEMU_MONITOR)
-QEMU_FLAGS := -cdrom $(ISO_OUT) $(QEMU_BOOT) $(QEMU_COMMON)
+# The installation disc sits on the AHCI controller, like a SATA DVD drive in
+# a PC, so the kernel can read it: the installer streams the built-in
+# software (/boot/kryzen-layers.tar, over 1 GB) from it instead of GRUB
+# loading it into memory. QEMU's plain -cdrom is an old IDE drive, which the
+# kernel has no driver for. It comes after QEMU_COMMON: QEMU needs the AHCI
+# controller (QEMU_DISK) defined before a drive can sit on its bus.
+QEMU_CDROM := -drive id=cd0,file=$(ISO_OUT),if=none,media=cdrom,format=raw,readonly=on \
+              -device ide-cd,drive=cd0,bus=ahci.2
+QEMU_RUN_CDROM := -drive id=cd0,file=$(abspath $(RUN_ISO_OUT)),if=none,media=cdrom,format=raw,readonly=on \
+                  -device ide-cd,drive=cd0,bus=ahci.2
+QEMU_FLAGS := $(QEMU_BOOT) $(QEMU_COMMON) $(QEMU_CDROM)
 # UEFI firmware for the run-uefi targets (Debian/Kali package: ovmf).
 OVMF_CODE ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS_SRC ?= /usr/share/OVMF/OVMF_VARS_4M.fd
@@ -130,7 +148,7 @@ VOICE_SOCKET := /tmp/jarvis-voice.sock
 GRUB_MKRESCUE_FLAGS := --compress=xz --locales= --themes= --fonts=unicode
 GRUB_THEME_DIR := $(ISO_DIR)/boot/grub/themes/kryzen
 
-.PHONY: all clean check iso iso-models layers check-layers run qemu run-disk run-uefi run-disk-uefi run-headless run-voice art voice-install online-install voice-enroll voice-setup voice-render usb-list usb-attach usb-image usb-detach FORCE
+.PHONY: all clean check iso iso-models layers check-layers run run-image run-installer disk-size qemu run-disk run-uefi run-disk-uefi run-headless run-voice art voice-install online-install voice-enroll voice-setup voice-render usb-list usb-attach usb-image usb-detach FORCE
 
 all: kernel.elf
 
@@ -154,6 +172,14 @@ $(DRIVER_OBJS) $(DESKTOP_OBJS) $(WM_OBJS): kernel/kernel.h drivers/gpu.h \
 $(DISK_IMG):
 	mkdir -p $(dir $(DISK_IMG))
 	truncate -s $(DISK_MB)M $@
+
+# Enlarges a disk image made smaller than DISK_MB (older builds made 5 GB).
+# truncate only adds empty space at the end: nothing on the disk changes.
+disk-size: $(DISK_IMG)
+	@if [ $$(stat -c %s $(DISK_IMG)) -lt $$(( $(DISK_MB) * 1048576 )) ]; then \
+		echo "Enlarging $(DISK_IMG) to $(DISK_MB) MB (Kryzen OS needs a 10 GB drive; nothing on it changes)"; \
+		truncate -s $(DISK_MB)M $(DISK_IMG); \
+	fi
 
 # Boot loaders the native installer puts on the target disk. Both search for
 # EFI/Kryzen/kryzen.marker and read the boot menu next to it.
@@ -183,41 +209,66 @@ art:
 	$(PYTHON) scripts/gen_grub_theme.py
 	$(PYTHON) tools/gen_fonts.py
 
-# Build the ISO and boot it in a QEMU window; kernel log goes to this terminal.
-run: iso $(DISK_IMG)
-	$(QEMU) $(QEMU_FLAGS) $(QEMU_DISPLAY)
+# A private run ISO uses the new kernel while retaining the virtual hard disk
+# and its software/data. Its run-only GRUB menu does not use the installer
+# package layer, so rebuilding it never refreshes or downloads that archive.
+run-image: kernel.elf
+	rm -rf $(RUN_ISO_DIR)
+	mkdir -p $(RUN_ISO_DIR)/boot/grub/themes/kryzen
+	cp configs/grub-run.cfg $(RUN_ISO_DIR)/boot/grub/grub.cfg
+	cp kernel.elf $(RUN_ISO_DIR)/boot/kernel.elf
+	cp -r $(THEME_SRC)/. $(RUN_ISO_DIR)/boot/grub/themes/kryzen/
+	rm -f $(RUN_ISO_OUT)
+	grub-mkrescue $(GRUB_MKRESCUE_FLAGS) -o $(RUN_ISO_OUT) $(RUN_ISO_DIR)
+
+# Boot the new kernel with the existing persistent disk, using a run-only
+# GRUB menu so it cannot chain into the old installed kernel. COM2 connects
+# the guest to the host-side local GGUF brain; COM1 keeps the kernel log here.
+run: run-image disk-size
+	rm -f $(VOICE_SOCKET)
+	@echo "[RUN] Booting fresh run image: $(abspath $(RUN_ISO_OUT))"
+	@echo "[RUN] Boot order: current CD image first, persistent disk second"
+	$(PYTHON) tools/run_qemu_voice.py --socket $(VOICE_SOCKET) -- \
+		$(QEMU) -boot order=dc $(QEMU_COMMON) $(QEMU_RUN_CDROM) $(QEMU_DISPLAY) \
+		-serial unix:$(VOICE_SOCKET),server,nowait
+
+# Start the installation disc this once (to install again over an existing
+# system), like choosing the USB stick in a PC's boot menu.
+
+# Boot the already-built installation ISO without rebuilding its package
+# layers. This is useful for reinstalling offline from the cached ISO bundle.
+run-installer: disk-size
+	@test -s $(ISO_OUT) || { echo "No ISO at $(ISO_OUT); build one with make iso first." >&2; exit 1; }
+	$(QEMU) -boot order=cd,once=d $(QEMU_COMMON) $(QEMU_CDROM) $(QEMU_DISPLAY)
 
 qemu: run
 
-# Start the system installed on the hard disk image (no ISO attached).
-run-disk: $(DISK_IMG)
-	$(QEMU) -boot c $(QEMU_COMMON) $(QEMU_DISPLAY)
+# Start the system installed on the hard disk image (no ISO attached), with
+# the same host-side offline language model bridge as `make run`.
+run-disk: disk-size
+	rm -f $(VOICE_SOCKET)
+	$(PYTHON) tools/run_qemu_voice.py --socket $(VOICE_SOCKET) -- \
+		$(QEMU) -boot c $(QEMU_COMMON) $(QEMU_DISPLAY) -serial unix:$(VOICE_SOCKET),server,nowait
 
 # The same two, on UEFI firmware instead of the legacy BIOS.
-run-uefi: iso $(DISK_IMG) $(OVMF_VARS)
+run-uefi: iso disk-size $(OVMF_VARS)
 	$(QEMU) $(QEMU_UEFI) -cdrom $(ISO_OUT) $(QEMU_COMMON) $(QEMU_DISPLAY)
 
-run-disk-uefi: $(DISK_IMG) $(OVMF_VARS)
+run-disk-uefi: disk-size $(OVMF_VARS)
 	$(QEMU) $(QEMU_UEFI) $(QEMU_COMMON) $(QEMU_DISPLAY)
 
 # No window: serial log only (Ctrl-C to quit).
-run-headless: iso $(DISK_IMG)
+run-headless: iso disk-size
 	$(QEMU) $(QEMU_FLAGS) -display none
 
-# Desktop + voice: starts QEMU and the host microphone bridge together, so
-# what you say is transcribed and delivered to JARVIS.
-run-voice: iso $(DISK_IMG)
-	rm -f $(VOICE_SOCKET)
-	$(PYTHON) tools/run_qemu_voice.py --socket $(VOICE_SOCKET) -- \
-		$(QEMU) $(QEMU_FLAGS) $(QEMU_DISPLAY) -serial unix:$(VOICE_SOCKET),server,nowait
+# Kept as an alias for older scripts. `make run` now starts the brain bridge
+# too, so online failure can fall back to the downloaded local model.
+run-voice: run
 
-# Online models for the AI (Settings > Assistant > Online model): the
-# official Anthropic SDK for Claude, in its own small venv. OpenAI-compatible
-# services need nothing extra. API keys are entered in Settings and kept in
-# ~/.config/kryzen/online.json on this host.
+# Online AI uses Gemini's HTTPS API directly with Python's standard library.
+# No provider SDK, extra venv or host-side credential file is needed.
 online-install:
-	test -x tools/online-venv/bin/python || $(PYTHON) -m venv tools/online-venv
-	tools/online-venv/bin/pip install --upgrade anthropic
+	@echo "Gemini uses Python's standard library; no separate provider install is needed."
 
 # Install the host-side speech software (about 4 GB, CPU-only PyTorch):
 #   tools/voice-venv   Chatterbox, which clones your voice (Python 3.14)
@@ -320,10 +371,10 @@ iso: kernel.elf $(BOOT_BUNDLE) check-layers
 		exit 1; \
 	fi
 
-# Collect the software that ships inside the OS: the Debian command line,
-# compilers and languages, the X server, Wine and the Tor Browser release.
-# Needs this machine's internet connection and about 1 GB of disk. `make iso`
-# also invokes this rule automatically. Smaller: make layers LAYERS_FLAGS=--no-wine
+# Rebuild the software layer explicitly: Debian packages, compilers, X11,
+# Wine and Tor Browser. Needs internet and about 1 GB of disk. `make iso` and
+# `make run` reuse the cached layer, rebuilding it only when it is missing.
+# Smaller: make layers LAYERS_FLAGS=--no-wine
 layers:
 	$(PYTHON) tools/build_layers.py -o $(LAYERS_TAR) $(LAYERS_FLAGS)
 
@@ -331,7 +382,9 @@ $(LAYERS_TAR): tools/build_layers.py
 	@mkdir -p $(dir $@)
 	$(PYTHON) tools/build_layers.py -o $@ $(LAYERS_FLAGS)
 
-check-layers: $(LAYERS_TAR)
+# Order-only: a newer layer-building script must not redownload packages on
+# every normal ISO rebuild. `make layers` is the explicit refresh operation.
+check-layers: | $(LAYERS_TAR)
 	$(PYTHON) tools/verify_layers.py $(LAYERS_TAR)
 
 iso-models: kernel.elf $(BOOT_BUNDLE) check-layers

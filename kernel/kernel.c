@@ -38,8 +38,9 @@ static void kernel_service_ipc(void);
 static void kernel_service_console(void);
 static void kernel_service_voice_serial(void);
 static void kernel_handle_command(const char *cmd);
-static int kernel_try_voice_command(const char *text);
 static void kernel_show_devices(void);
+static int kernel_owner_control(const char *text);
+static void kernel_controller_unavailable(void);
 static void kernel_verify_models(void);
 
 /* ---- Boot options ----------------------------------------------------------
@@ -48,6 +49,7 @@ static void kernel_verify_models(void);
  * before the memory manager starts.
  *
  *   kryzen.mode=installer   live installer
+ *   kryzen.mode=live        non-persistent live desktop
  *   kryzen.mode=safe        safe mode and recovery (default display mode, no
  *                           startup apps, no network, no AI services)
  *   kryzen.mode=tty         full-screen console instead of the desktop
@@ -100,12 +102,14 @@ static void boot_params_capture(void)
         if (!strcmp(mode, "installer")) g_boot_mode = KBOOT_INSTALLER;
         else if (!strcmp(mode, "safe")) g_boot_mode = KBOOT_SAFE;
         else if (!strcmp(mode, "tty"))  g_boot_mode = KBOOT_TTY;
+        else if (!strcmp(mode, "live")) g_boot_mode = KBOOT_LIVE;
     }
 }
 
 const char *kernel_cmdline(void)     { boot_params_capture(); return g_boot_cmdline; }
 int kernel_boot_mode(void)           { boot_params_capture(); return g_boot_mode; }
 int kernel_installer_boot_mode(void) { return kernel_boot_mode() == KBOOT_INSTALLER; }
+static int kernel_live_boot_mode(void) { return kernel_boot_mode() == KBOOT_LIVE; }
 int kernel_safe_mode(void)           { return kernel_boot_mode() == KBOOT_SAFE; }
 int kernel_tty_mode(void)            { return kernel_boot_mode() == KBOOT_TTY; }
 int kernel_booted_uefi(void)         { boot_params_capture(); return g_boot_uefi; }
@@ -183,6 +187,7 @@ void jarvis_kernel_main(void)
      */
     terminal_init();
     terminal_puts("[JARVIS] Kernel entry\n");
+    terminal_puts("[BUILD] Bluetooth scan + native Camera + direct voice v6 (CD-first)\n");
     boot_params_capture();
     terminal_printf("[BOOT] Firmware: %s, command line: \"%s\"\n",
                     g_boot_uefi ? "UEFI" : "BIOS", g_boot_cmdline);
@@ -190,11 +195,16 @@ void jarvis_kernel_main(void)
     load_e820_from_bootloader();   /* must run before memory_init() */
     memory_init();        /* physical frame allocator + virtual memory map   */
     interrupt_init();     /* IDT, PIC remapping, timer IRQ0 wired to AI tick */
+    ui_shell_set_boot_progress(3, "Mapping the display");
+    gpu_framebuffer_init();        /* draw visible, measured startup progress from here */
+    ui_shell_set_boot_progress(7, "Display ready; detecting hardware");
     device_init();        /* PCI scan, AHCI, USB, NIC, audio, GPU framebuf   */
+    ui_shell_set_boot_progress(68, "Hardware ready; starting system services");
     vfs_init();           /* ramfs, model slots, user data folders */
+    ui_shell_set_boot_progress(72, "Preparing storage and system files");
     devmgr_init();                 /* table of every device and its driver */
     net_init();                    /* network process: DHCP, then ready for use */
-    if (!kernel_installer_boot_mode())
+    if (!kernel_installer_boot_mode() && !kernel_live_boot_mode())
         diskfs_mount();            /* installer media must not claim the target disk */
     fatfs_mount_all();             /* USB flash drives -> /kryzen/usb0, ... */
     usb_start_hotplug();           /* notice drives plugged in / removed later */
@@ -205,12 +215,32 @@ void jarvis_kernel_main(void)
      * in RAM and the 150 MB Tor Browser archive does not fit. The installer
      * puts the archive on the EFI System Partition, and the installed system
      * unpacks it at its first boot, with the screen to itself. */
-    if (!kernel_installer_boot_mode())
+    if (!kernel_installer_boot_mode() && !kernel_live_boot_mode())
         layers_boot();
+    ui_shell_set_boot_progress(80, "System services ready; checking the network");
     pkg_place_samples();           /* sample .jpk packages -> Downloads */
     accounts_init();               /* the owner's account and settings (from disk) */
     desktop_apply_settings();      /* theme, clock, mouse, network ... */
+    if (!kernel_installer_boot_mode())
+        ai_online_bootstrap_start(); /* DHCP and Gemini model discovery run while the desktop loads */
     ui_shell_show_loading_desktop();
+
+    /* The installer needs the display as soon as device setup completes. Do
+     * not make someone wait through model and speech service startup before
+     * they can see and use the disk picker. */
+    if (kernel_installer_boot_mode()) {
+        ui_shell_set_boot_progress(100, "Installer ready");
+        g_kstate.mode = KMODE_RUNNING;
+        first_boot_setup();
+        terminal_puts("[INSTALL] Installer UI ready; AI services are not needed here\n");
+        for (;;) {
+            kernel_service_console();
+            input_poll();
+            input_process_queue();
+            desktop_system_render();
+            kthread_sleep(1);
+        }
+    }
 
     /*
      * AI subsystems. Each init function:
@@ -223,6 +253,7 @@ void jarvis_kernel_main(void)
     security_daemon_init();   /* Anomaly detection, auth, disk encryption       */
 
     g_kstate.mode = KMODE_RUNNING;
+    ui_shell_set_boot_progress(100, "Desktop ready");
 
     first_boot_setup();
 
@@ -238,11 +269,9 @@ void jarvis_kernel_main(void)
 /* ==========================================================================
  * MEMORY MANAGER
  * Physical frame allocator using a bitmap. Reserves 0–1 MB for legacy,
- * 1 MB–(kernel_end) for kernel, then a large MODEL_POOL for AI weights.
+ * 1 MB–(kernel_end) for kernel; every other usable frame is free.
  * ========================================================================== */
 #define PAGE_SIZE         4096UL
-#define MODEL_POOL_MB     256UL   /* boot-time stub pool for model staging     */
-#define MODEL_POOL_PAGES  (MODEL_POOL_MB * 1024UL * 1024UL / PAGE_SIZE)
 
 /*
  * NOTE: there used to be a *second*, entirely separate `phys_bitmap[262144]`
@@ -254,8 +283,6 @@ void jarvis_kernel_main(void)
  * at link time (internal linkage), so this wasn't a build error — just
  * 256 KB of .bss doing nothing. Removed.
  */
-static uint64_t model_pool_base;      /* physical address of AI model pool */
-
 static void memory_init(void)
 {
     terminal_puts("[MEM] Initializing physical frame allocator\n");
@@ -282,7 +309,7 @@ static void memory_init(void)
      * Reserve the kernel image. _kernel_start/_kernel_end are *virtual*
      * (higher-half) addresses, but the frame allocator works on physical
      * ones: reserving the virtual range reserved nothing, and the 256 MB
-     * model pool below was handed out at 0x100000 — directly on top of the
+     * model pool (since removed) was handed out at 0x100000 — on top of the
      * boot page tables, kernel code and .bss. Reserve the physical range
      * from 1 MB (boot stub + page tables) to the end of .bss instead.
      */
@@ -304,26 +331,17 @@ static void memory_init(void)
     }
 
     /*
-     * Carve out MODEL_POOL — contiguous physical pages for LLM weight tensors.
-     * The AI core mmap()s this region to get zero-copy access.
-     * [MODEL_SLOT:PHYSICAL_POOL] — user loads weights here via jarvis-model-load tool
+     * No memory is set aside for AI models any more. A 256 MB "model pool"
+     * used to be carved out here at every boot and was never used by
+     * anything: the assistant's model runs online or in Ollama, outside
+     * this kernel. On a 2 GB machine it was an eighth of the memory, held
+     * idle while Tor Browser and Python ran out.
      */
-    model_pool_base = pmm_alloc_contiguous(MODEL_POOL_PAGES);
-    g_kstate.model_pool_base = model_pool_base;
-    if (model_pool_base == 0) {
-        g_kstate.model_pool_size = 0;
-        terminal_printf("[MEM] Model pool unavailable (%lu MB requested)\n",
-            MODEL_POOL_MB);
-    } else {
-        g_kstate.model_pool_size = MODEL_POOL_PAGES * PAGE_SIZE;
-        terminal_printf("[MEM] Model pool: 0x%llx – 0x%llx (%lu MB)\n",
-            model_pool_base,
-            model_pool_base + g_kstate.model_pool_size,
-            MODEL_POOL_MB);
-    }
+    g_kstate.model_pool_base = 0;
+    g_kstate.model_pool_size = 0;
 
     /* Set up 4-level page tables for kernel virtual address space */
-    vmm_init(model_pool_base);
+    vmm_init(0);
 
     terminal_puts("[MEM] Memory manager ready\n");
 }
@@ -416,20 +434,21 @@ static void ipc_dispatch(ipc_message_t *msg)
         }
         ui_shell_set_status("THINKING");
         ui_shell_add_transcript((const char *)msg->payload);
-        /* Simple commands ("open terminal") stay instant and work offline.
-         * Anything else goes to the language model when it is running;
-         * without it, the built-in replies answer. */
-        {
-            int r = kernel_try_voice_command((const char *)msg->payload);
-            if (r == 2) { ui_shell_set_status("READY"); break; }   /* done, and already answered */
-            /* The online model, when it is on and reachable, runs the PC;
-             * otherwise the built-in model on the host, or the built-in replies. */
-            if (!r && ai_online_ask((const char *)msg->payload) == 0) break;
-            if (r || !ai_host_online())
-                ai_core_infer((const char *)msg->payload, msg->payload_len);
-            else
-                ai_host_ask((const char *)msg->payload);
-        }
+        /* The AI controller is the language model, and every request goes
+         * to it, spoken or typed: it works out what is wanted, plans, uses
+         * its tools (every installed app among them) and checks the result.
+         * No list of phrases stands in front of it and no canned replies
+         * behind it; without a model it says so, and how to get one. Only
+         * the owner's answer to an approval, and "stop", are taken here. */
+        if (kernel_owner_control((const char *)msg->payload)) { ui_shell_set_status("READY"); break; }
+        if (ai_online_ask((const char *)msg->payload) == 0) break;       /* an online service or the local model */
+        if (ai_host_online() || ai_host_loading()) {
+            if (ai_host_loading()) ui_shell_display("The local language model is loading. This request is queued.");
+            ai_host_ask((const char *)msg->payload);
+            break;
+        }   /* the development host's model */
+        kernel_controller_unavailable();
+        ui_shell_set_status("READY");
         break;
 
     case IPC_AI_RESPONSE:
@@ -470,16 +489,23 @@ static void ipc_dispatch(ipc_message_t *msg)
  * ========================================================================== */
 static void device_init(void)
 {
+    ui_shell_set_boot_progress(10, "Detecting connected devices");
     terminal_puts("[DEV] PCI enumeration...\n");
     pci_enumerate();          /* fills g_kstate.pci_devices[]        */
 
+    ui_shell_set_boot_progress(28, "Starting storage controllers");
     ahci_init();              /* SATA disks                            */
     nvme_init();              /* NVMe SSDs (most PCs since ~2018)      */
+
+    ui_shell_set_boot_progress(45, "Starting USB, keyboard, and mouse");
     usb_init();               /* USB HID (keyboard, mouse)            */
     input_init();             /* PS/2 mouse cursor path for QEMU       */
+
+    ui_shell_set_boot_progress(58, "Starting network and audio");
     nic_init();               /* network stack (TCP/IP)               */
     audio_init();             /* audio in (mic) / out (speakers)      */
-    gpu_framebuffer_init();   /* map GPU framebuffer for UI shell      */
+
+    ui_shell_set_boot_progress(66, "Opening the desktop");
     desktop_system_init();    /* initialize Windows 11-style desktop   */
 
     terminal_puts("[DEV] All devices online\n");
@@ -559,315 +585,93 @@ static const char *skip_spaces(const char *s)
     return s;
 }
 
-static char kernel_lower_ascii(char c)
+/* The owner's own answers. These never go to the model:
+ *  - a spoken or typed "yes" / "no" while the controller waits for approval
+ *    of an action (the model must never be able to approve its own action,
+ *    and with no hands on the keyboard the owner has to be able to answer);
+ *  - "stop" while it works (a request sent then would only join the queue
+ *    behind the task it is meant to end).
+ * Only a whole short answer counts ("yes", "no thanks", "stop it"); a
+ * sentence is a request and goes to the model. */
+static void kernel_plain_words(const char *src, char *dst, size_t max)
 {
-    if (c >= 'A' && c <= 'Z')
-        return (char)(c - 'A' + 'a');
-    return c;
-}
-
-static void kernel_normalize_voice_text(const char *src, char *dst, size_t max)
-{
-    size_t n = 0;
-    int last_space = 1;
-
-    if (!dst || max == 0)
-        return;
-    if (!src)
-        src = "";
-
-    while (*src && n + 1 < max) {
-        char c = kernel_lower_ascii(*src++);
-        int keep = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-
-        if (keep) {
-            dst[n++] = c;
-            last_space = 0;
-        } else if (!last_space) {
-            dst[n++] = ' ';
-            last_space = 1;
-        }
+    size_t o = 0;
+    int space = 1;
+    for (; *src && o + 1 < max; src++) {
+        char c = *src;
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { dst[o++] = c; space = 0; }
+        else if (c == '\'') continue;                       /* "don't" -> "dont" */
+        else if (!space) { dst[o++] = ' '; space = 1; }
     }
-
-    if (n > 0 && dst[n - 1] == ' ')
-        n--;
-    dst[n] = '\0';
+    while (o && dst[o - 1] == ' ') o--;
+    dst[o] = 0;
 }
 
-static int kernel_voice_has(const char *text, const char *needle)
+static int kernel_answer_is(const char *said, const char *const *list, size_t count)
 {
-    return strstr(text, needle) != NULL;
+    for (size_t i = 0; i < count; i++)
+        if (!strcmp(said, list[i])) return 1;
+    return 0;
 }
 
-/* Strips one leading word from the list; 1 if it did. */
-static int kernel_strip_word(char **p, const char *const *words, size_t count)
+/* Returns 1 when the text was the owner's answer and has been acted on. */
+static int kernel_owner_control(const char *text)
 {
-    for (size_t i = 0; i < count; i++) {
-        size_t l = strlen(words[i]);
-        if (!strncmp(*p, words[i], l) && ((*p)[l] == ' ' || (*p)[l] == 0)) {
-            *p += l;
-            while (**p == ' ') (*p)++;
+    static const char *const yes[] = {
+        "yes", "yeah", "yep", "sure", "ok", "okay", "allow", "allow it", "approve", "approved", "confirm",
+        "do it", "go ahead", "yes please", "yes do it", "yes go ahead", "yes allow", "yes allow it", "yes you can"
+    };
+    static const char *const no[] = {
+        "no", "nope", "deny", "deny it", "dont", "do not", "dont do it", "do not do it", "cancel", "stop",
+        "never mind", "no thanks", "no thank you", "no dont"
+    };
+    static const char *const stop[] = {
+        "stop", "stop it", "stop that", "stop now", "stop working", "cancel", "cancel it", "cancel that",
+        "abort", "halt", "never mind", "forget it"
+    };
+    char said[96], name[48];
+    kernel_plain_words(text, said, sizeof(said));
+    kernel_plain_words(assistant_name(), name, sizeof(name));
+    {   /* "Friday, stop": the assistant's name is how it is addressed */
+        size_t nl = strlen(name);
+        if (nl && !strncmp(said, name, nl) && (said[nl] == ' ' || said[nl] == 0))
+            memmove(said, said + nl + (said[nl] == ' '), strlen(said + nl + (said[nl] == ' ')) + 1);
+    }
+    if (!said[0]) return 0;
+
+    char ask[200];
+    if (ai_tools_pending(ask, sizeof(ask))) {
+        int allow = kernel_answer_is(said, yes, sizeof(yes) / sizeof(yes[0]));
+        int deny = !allow && kernel_answer_is(said, no, sizeof(no) / sizeof(no[0]));
+        if (allow || deny) {
+            terminal_printf("[AI] Owner %s: %s\n", allow ? "allowed" : "denied", ask);
+            ui_shell_display(allow ? "Allowed." : "Denied.");
+            ai_tools_confirm(allow);
             return 1;
         }
-    }
-    return 0;
-}
-
-/* "open notepad", "Jarvis, please close the browser": a request that is
- * nothing but opening or closing one app runs at once, without waiting for
- * the language model (and with it offline). Returns 2 when handled. */
-static int kernel_try_app_command(const char *cmd_in)
-{
-    static const char *const polite[] = { "jarvis", "hey", "ok", "okay", "please", "can", "could", "would", "you", "now", "just" };
-    static const char *const open_w[] = { "open", "launch", "start", "run", "show" };
-    static const char *const close_w[] = { "close", "exit", "quit" };
-    static const char *const filler[] = { "the", "my", "a", "up", "app", "application", "program", "window" };
-    char buf[192];
-    snprintf(buf, sizeof(buf), "%s", cmd_in);
-    char *p = buf;
-    while (kernel_strip_word(&p, polite, sizeof(polite) / sizeof(polite[0]))) { }
-    int open = kernel_strip_word(&p, open_w, sizeof(open_w) / sizeof(open_w[0]));
-    int close = !open && kernel_strip_word(&p, close_w, sizeof(close_w) / sizeof(close_w[0]));
-    if (!open && !close) return 0;
-    while (kernel_strip_word(&p, filler, sizeof(filler) / sizeof(filler[0]))) { }
-    size_t l = strlen(p);
-    static const char *const tail[] = { " please", " for me", " app", " application", " window", " now" };
-    for (int again = 1; again;) {
-        again = 0;
-        for (size_t i = 0; i < sizeof(tail) / sizeof(tail[0]); i++) {
-            size_t tl = strlen(tail[i]);
-            if (l > tl && !strcmp(p + l - tl, tail[i])) { l -= tl; p[l] = 0; again = 1; }
-        }
-    }
-    if (!*p || strlen(p) > 24) return 0;                 /* more than an app name: ask the model */
-    int i = desktop_app_find(p);
-    if (i < 0) return 0;
-    desktop_app_t *app = desktop_app_get(i);
-    char said[96];
-    if (open) {
-        int was = app->window != NULL;
-        desktop_app_launch(i);
-        if (app->window) wm_set_focused(app->window);
-        snprintf(said, sizeof(said), app->window ? (was ? "%s is in front." : "Opened %s.") : "%s could not be opened.", app->name);
-    } else if (!app->window) {
-        snprintf(said, sizeof(said), "%s is not open.", app->name);
-    } else {
-        wm_request_close(app->window);
-        snprintf(said, sizeof(said), app->window ? "%s is asking about unsaved changes." : "Closed %s.", app->name);
-    }
-    terminal_printf("[VOICE] Instant command: %s\n", said);
-    ui_shell_display(said);
-    tts_speak(said, strlen(said));
-    return 2;
-}
-
-/* A whole word (or words) of the normalised command: "no" in "no thanks",
- * not in "notepad". */
-static int kernel_voice_word(const char *text, const char *w)
-{
-    size_t l = strlen(w);
-    for (const char *p = strstr(text, w); p; p = strstr(p + 1, w))
-        if ((p == text || p[-1] == ' ') && (p[l] == ' ' || p[l] == 0)) return 1;
-    return 0;
-}
-
-static void kernel_say(const char *said)
-{
-    terminal_printf("[VOICE] Instant command: %s\n", said);
-    ui_shell_display(said);
-    tts_speak(said, strlen(said));
-}
-
-/* "Shut down", "restart", "lock". Shutting down and restarting ask first and
- * need a "yes" within 20 seconds, so a misheard phrase (or a line from a TV)
- * cannot turn the computer off. Open apps are closed as their X button would:
- * one with unsaved work stops it and asks Save / Don't save. Returns 2 when
- * handled (and answered). */
-static int kernel_try_power_command(const char *cmd)
-{
-    static int pending;                     /* 1 = shut down, 2 = restart */
-    static uint64_t pending_until;
-
-    if (pending) {
-        int what = pending;
-        int live = g_kstate.uptime_ticks < pending_until;
-        pending = 0;
-        if (live && (kernel_voice_word(cmd, "yes") || kernel_voice_word(cmd, "yeah") || kernel_voice_word(cmd, "yep") ||
-                     kernel_voice_word(cmd, "confirm") || kernel_voice_word(cmd, "do it") || kernel_voice_word(cmd, "go ahead") ||
-                     kernel_voice_word(cmd, "sure"))) {
-            if (!desktop_close_windows_for_power(what == 1 ? "shut down" : "restart")) return 2;
-            kernel_say(what == 1 ? "Shutting down. Goodbye." : "Restarting.");
-            for (int i = 0; i < 150; i++) kthread_sleep(1);   /* let the words reach the speaker */
-            if (what == 1) desktop_system_shutdown(); else desktop_system_restart();
-            return 2;
-        }
-        if (live && (kernel_voice_word(cmd, "no") || kernel_voice_word(cmd, "cancel") || kernel_voice_word(cmd, "don t") ||
-                     kernel_voice_word(cmd, "stop") || kernel_voice_word(cmd, "never mind"))) {
-            kernel_say(what == 1 ? "Okay, I will not shut down." : "Okay, I will not restart.");
-            return 2;
-        }
-        /* anything else: the question is dropped and this is a new request */
-    }
-
-    int off = kernel_voice_has(cmd, "shut down") || kernel_voice_word(cmd, "shutdown") ||
-              kernel_voice_has(cmd, "power off") || kernel_voice_has(cmd, "turn off the computer") ||
-              kernel_voice_has(cmd, "turn off computer") || kernel_voice_has(cmd, "switch off the computer");
-    int again = !strcmp(cmd, "restart") || !strcmp(cmd, "reboot") || !strcmp(cmd, "jarvis restart") ||
-                kernel_voice_has(cmd, "restart the computer") || kernel_voice_has(cmd, "restart computer") ||
-                kernel_voice_has(cmd, "reboot the computer") || kernel_voice_has(cmd, "restart the system");
-    if (off || again) {
-        pending = off ? 1 : 2;
-        pending_until = g_kstate.uptime_ticks + 2000;      /* 20 s */
-        kernel_say(off ? "Shut down the computer? Say yes to confirm." : "Restart the computer? Say yes to confirm.");
-        return 2;
-    }
-    if (!strcmp(cmd, "lock") || !strcmp(cmd, "jarvis lock") || kernel_voice_has(cmd, "lock the screen") ||
-        kernel_voice_has(cmd, "lock screen") || kernel_voice_has(cmd, "lock the computer") || kernel_voice_has(cmd, "lock computer")) {
-        kernel_say("Locked.");
-        desktop_lock();
-        return 2;
-    }
-    return 0;
-}
-
-static int kernel_try_voice_command(const char *text)
-{
-    char cmd[192];
-
-    kernel_normalize_voice_text(text, cmd, sizeof(cmd));
-    {   /* "Friday, open notepad": the assistant's own name is not part of the command */
-        char name[48];
-        kernel_normalize_voice_text(assistant_name(), name, sizeof(name));
-        size_t nl = strlen(name);
-        if (nl && !strncmp(cmd, name, nl) && (cmd[nl] == ' ' || cmd[nl] == 0))
-            memmove(cmd, cmd + nl + (cmd[nl] == ' '), strlen(cmd + nl + (cmd[nl] == ' ')) + 1);
-    }
-    if (cmd[0] == '\0')
         return 0;
-    {
-        int r = kernel_try_power_command(cmd);
-        if (r) return r;
     }
-    {
-        int r = kernel_try_app_command(cmd);
-        if (r) return r;
-    }
-
-    if (strcmp(cmd, "status") == 0 ||
-        kernel_voice_has(cmd, "system status") ||
-        kernel_voice_has(cmd, "how are you")) {
-        kernel_handle_command("status");
+    if (ai_online_busy() && kernel_answer_is(said, stop, sizeof(stop) / sizeof(stop[0]))) {
+        ai_online_cancel();
         return 1;
     }
-
-    if (strcmp(cmd, "apps") == 0 ||
-        strcmp(cmd, "desktop") == 0 ||
-        kernel_voice_has(cmd, "show desktop") ||
-        kernel_voice_has(cmd, "open desktop")) {
-        kernel_handle_command("apps");
-        return 1;
-    }
-
-    if (strcmp(cmd, "files") == 0 ||
-        kernel_voice_has(cmd, "open files") ||
-        kernel_voice_has(cmd, "file manager") ||
-        kernel_voice_has(cmd, "list files")) {
-        kernel_handle_command("files");
-        return 1;
-    }
-
-    if (strcmp(cmd, "terminal") == 0 ||
-        strcmp(cmd, "console") == 0 ||
-        kernel_voice_has(cmd, "open terminal")) {
-        kernel_handle_command("terminal");
-        return 1;
-    }
-
-    if (strcmp(cmd, "settings") == 0 ||
-        kernel_voice_has(cmd, "open settings")) {
-        kernel_handle_command("settings");
-        return 1;
-    }
-
-    if (strcmp(cmd, "security") == 0 ||
-        strcmp(cmd, "guard") == 0 ||
-        kernel_voice_has(cmd, "open security") ||
-        kernel_voice_has(cmd, "security center")) {
-        kernel_handle_command("security");
-        return 1;
-    }
-
-    if (strcmp(cmd, "models") == 0 ||
-        kernel_voice_has(cmd, "verify models") ||
-        kernel_voice_has(cmd, "model status")) {
-        kernel_handle_command("models");
-        return 1;
-    }
-
-    if (strcmp(cmd, "voice") == 0 ||
-        kernel_voice_has(cmd, "voice settings") ||
-        kernel_voice_has(cmd, "microphone")) {
-        kernel_handle_command("voice");
-        return 1;
-    }
-
-    if (strcmp(cmd, "network") == 0 ||
-        strcmp(cmd, "internet") == 0 ||
-        kernel_voice_has(cmd, "open network")) {
-        kernel_handle_command("network");
-        return 1;
-    }
-
-    if (strcmp(cmd, "camera") == 0 ||
-        kernel_voice_has(cmd, "open camera")) {
-        kernel_handle_command("camera");
-        return 1;
-    }
-
-    if (strcmp(cmd, "web") == 0 ||
-        strcmp(cmd, "browser") == 0 ||
-        kernel_voice_has(cmd, "open browser")) {
-        kernel_handle_command("web");
-        return 1;
-    }
-
-    if (strcmp(cmd, "cursor up") == 0 ||
-        kernel_voice_has(cmd, "move cursor up")) {
-        kernel_handle_command("cursor up");
-        return 1;
-    }
-
-    if (strcmp(cmd, "cursor down") == 0 ||
-        kernel_voice_has(cmd, "move cursor down")) {
-        kernel_handle_command("cursor down");
-        return 1;
-    }
-
-    if (strcmp(cmd, "cursor left") == 0 ||
-        kernel_voice_has(cmd, "move cursor left")) {
-        kernel_handle_command("cursor left");
-        return 1;
-    }
-
-    if (strcmp(cmd, "cursor right") == 0 ||
-        kernel_voice_has(cmd, "move cursor right")) {
-        kernel_handle_command("cursor right");
-        return 1;
-    }
-
-    if (strcmp(cmd, "click") == 0 ||
-        kernel_voice_has(cmd, "mouse click")) {
-        kernel_handle_command("click");
-        return 1;
-    }
-
-    if (strcmp(cmd, "help") == 0 ||
-        kernel_voice_has(cmd, "what can you do")) {
-        kernel_handle_command("help");
-        return 1;
-    }
-
     return 0;
+}
+
+/* A request arrived and no language model can take it: say why, plainly,
+ * and what would fix it. The desktop itself keeps working by hand. */
+static void kernel_controller_unavailable(void)
+{
+    char msg[360];
+    const char *why = ai_host_failure();
+    if (!why || !why[0]) why = ai_online_status();
+    snprintf(msg, sizeof(msg), "%s cannot act on requests right now: no language model is available (%s). "
+             "Connect to the internet with an AI service set up, or set up a local model, in Settings > AI.",
+             assistant_name(), why && why[0] ? why : "none is set up");
+    terminal_printf("[AI] No model for a request: %s\n", why ? why : "");
+    ui_shell_display(msg);
+    tts_speak(msg, strlen(msg));
 }
 
 static void kernel_show_devices(void)
@@ -883,17 +687,17 @@ static void kernel_show_devices(void)
 static void kernel_verify_models(void)
 {
     int brain = vfs_stat("/kryzen/models/brain/model.gguf") == 0;
-    int stt = vfs_stat("/kryzen/models/stt/ggml-medium.en.bin") == 0;
+    int stt = vfs_stat("/kryzen/models/stt/ggml-base.en.bin") == 0 ||
+              vfs_stat("/kryzen/models/stt/ggml-medium.en.bin") == 0;
     int tts = vfs_stat("/kryzen/models/tts/kokoro-v1.0.onnx") == 0 ||
               vfs_stat("/kryzen/models/tts/kokoro-v1_0.pth") == 0;
-    int wake = vfs_stat("/kryzen/models/wake/wake_word.onnx") == 0;
 
     ui_shell_display(brain ? "Brain model: visible to kernel VFS." : "Brain model: not visible to kernel VFS.");
     ui_shell_display(stt ? "STT model: visible to kernel VFS." : "STT model: not visible to kernel VFS.");
     ui_shell_display(tts ? "TTS model: visible to kernel VFS." : "TTS model: not visible to kernel VFS.");
-    ui_shell_display(wake ? "Wake word model: visible to kernel VFS." : "Wake word model: not visible to kernel VFS.");
+    ui_shell_display("Voice activation: direct speech detection; no wake-word model required.");
 
-    if (!brain || !stt || !tts || !wake)
+    if (!brain || !stt || !tts)
         ui_shell_display("Model verifier: ISO/disk file loading is not wired into kernel VFS yet.");
 }
 
@@ -1082,7 +886,7 @@ static void kernel_handle_command(const char *cmd)
     } else if (strcmp(cmd, "camera") == 0) {
         ui_shell_display(g_kstate.camera_ready ? "Camera app: camera ready." : "Camera app: UVC camera driver is not implemented yet.");
     } else if (strcmp(cmd, "voice") == 0) {
-        ui_shell_display("Voice app: host bridge, wake word, microphone level, and TTS controls.");
+        ui_shell_display("Voice app: host bridge, direct speech capture, microphone level, and TTS controls.");
     } else if (strcmp(cmd, "web") == 0 || strcmp(cmd, "browser") == 0) {
         desktop_system_open_app("Tor Browser");
     } else if (strcmp(cmd, "settings") == 0) {
@@ -1129,8 +933,8 @@ static void kernel_deliver_voice_text(const char *text)
 }
 
 /* Tells the voice bridge whether the sign-in screen is up: there, speech is
- * a passphrase (no wake word, nothing dropped as unsure); on the desktop,
- * the bridge waits for "Jarvis" so other talk in the room is left alone. */
+ * a passphrase; on the desktop, direct conversation does not require the
+ * configured AI name as an acoustic wake word. */
 static int g_sent_locked = -1;
 
 static void kernel_sync_lock_state(void)
@@ -1148,6 +952,9 @@ static void kernel_handle_voice_serial_line(const char *line)
     const char *text;
     const char *trimmed = skip_spaces(line);
 
+    if (peripherals_host_line(trimmed))
+        return;
+
     if (ai_host_line(trimmed))          /* language model: replies and tool calls */
         return;
 
@@ -1160,6 +967,7 @@ static void kernel_handle_voice_serial_line(const char *line)
         host_voice_bridge_active = 1;
         g_sent_locked = -1;
         terminal_puts("[VOICE] Host voice bridge connected; COM2 transcripts enabled\n");
+        peripherals_host_probe();
         ui_shell_display("Host voice bridge connected.");
         ui_shell_voice_prompt();            /* signed out: ask for the passphrase now */
         desktop_send_host_prefs();          /* web search permission, voice volume */
@@ -1182,7 +990,7 @@ static void kernel_handle_voice_serial_line(const char *line)
 
 static void kernel_service_voice_serial(void)
 {
-    static char line_buf[8192];   /* TOOL lines carry text to type or save */
+    static char line_buf[131072]; /* tool and source-patch payloads use the host bridge */
     static size_t line_len = 0;
     char c;
 
@@ -1204,7 +1012,7 @@ static void kernel_service_voice_serial(void)
             continue;
         }
 
-        if ((uint8_t)c < 0x20 || (uint8_t)c > 0x7E)
+        if ((uint8_t)c < 0x20)
             continue;
 
         if (line_len + 1 < sizeof(line_buf)) {
@@ -1263,6 +1071,7 @@ static void kernel_desktop_loop(void)
         kernel_service_ipc();
         speech_service_tts_once();
         ai_online_poll();                   /* online model: replies, tool calls, voice */
+        linux_memory_check();               /* memory short: file caches give some back */
 
         /* Draws only when something changed (see desktop_system_render). */
         ui_shell_first_setup_poll();        /* first boot: the setup screen ticks */
@@ -1292,12 +1101,9 @@ static void ai_core_init(void)
     terminal_puts("[AI] Initialising LLM brain...\n");
 
     /* Map model pool into kernel virtual space */
-    void *model_vaddr = vmm_map_range(
-        g_kstate.model_pool_base,
-        g_kstate.model_pool_size,
-        VMM_PROT_RW | VMM_PROT_NOCACHE
-    );
-    g_kstate.model_vaddr = model_vaddr;
+    g_kstate.model_vaddr = g_kstate.model_pool_size
+        ? vmm_map_range(g_kstate.model_pool_base, g_kstate.model_pool_size, VMM_PROT_RW | VMM_PROT_NOCACHE)
+        : NULL;
 
     /* Spawn AI inference thread (runs on CPU core 1, pinned) */
     proc_spawn("ai_brain", ai_brain_thread, PRIO_AI, PROC_FLAG_SERVICE);
@@ -1316,10 +1122,9 @@ static void ai_core_init(void)
  * SPEECH DAEMON INIT
  * [MODEL_SLOT:SPEECH_STT] — Whisper or similar (openai/whisper, systran/faster-whisper)
  * [MODEL_SLOT:SPEECH_TTS] — Kokoro, Coqui XTTS, or Bark
- * [MODEL_SLOT:WAKE_WORD]  — openWakeWord or picovoice Porcupine
  *
  * Audio pipeline:
- *   Mic → ALSA ring buffer → wake-word detector → Whisper STT → IPC(VOICE_INPUT)
+ *   Mic → ALSA ring buffer → voice activity detection → Whisper STT → IPC(VOICE_INPUT)
  *   IPC(TTS_REQUEST) → TTS model → ALSA playback
  * ========================================================================== */
 static void speech_daemon_init(void)

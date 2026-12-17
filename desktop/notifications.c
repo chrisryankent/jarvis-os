@@ -65,10 +65,14 @@ uint32_t notification_show(const char *title, const char *body,
     n->id = g_notif_next_id++;
     n->priority = priority;
     n->created_tick = g_kstate.uptime_ticks;
-    n->toast_until_tick = n->created_tick + (timeout_ms ? timeout_ms : 4000) / 10;
+    {   /* Settings > Accessibility > Visual effects: keep pop-ups up at least this long */
+        uint32_t keep = (uint32_t)setting_get_int("notify_seconds", 0) * 1000, t = timeout_ms ? timeout_ms : 4000;
+        n->toast_until_tick = n->created_tick + (keep > t ? keep : t) / 10;
+    }
     /* Do not disturb: kept in the notification centre, no pop-up (critical
      * ones still show). */
-    if (setting_get_int("dnd", 0) && priority != NOTIF_CRITICAL) n->toast_until_tick = 0;
+    if ((setting_get_int("dnd", 0) || setting_get_int("presentation", 0)) && priority != NOTIF_CRITICAL)
+        n->toast_until_tick = 0;                /* presentation mode (Control Panel > Mobility Center) too */
     /* Accessibility: JARVIS reads notifications aloud. */
     if (setting_get_int("narrator", 0)) {
         char spoken[220];
@@ -83,10 +87,48 @@ uint32_t notification_show(const char *title, const char *body,
     return n->id;
 }
 
+/* From a background process (an app launcher, an installer): the message
+ * waits here and the desktop shows it at its next tick, since the list
+ * above belongs to the desktop and is drawn while it changes. */
+#define NOTIF_LATER 8
+static struct { char title[64], body[200]; int priority; uint32_t timeout_ms; } g_later[NOTIF_LATER];
+static volatile int g_later_count;
+
+void notification_post(const char *title, const char *body, notification_priority_t priority, uint32_t timeout_ms)
+{
+    uint64_t f;
+    __asm__ volatile ("pushfq; pop %0; cli" : "=r"(f) :: "memory");
+    if (g_later_count < NOTIF_LATER) {
+        int i = g_later_count;
+        snprintf(g_later[i].title, sizeof(g_later[i].title), "%s", title ? title : "");
+        snprintf(g_later[i].body, sizeof(g_later[i].body), "%s", body ? body : "");
+        g_later[i].priority = (int)priority;
+        g_later[i].timeout_ms = timeout_ms;
+        g_later_count = i + 1;
+    }
+    if (f & 0x200) __asm__ volatile ("sti");
+}
+
 /* Expire toasts. Returns 1 if anything changed on screen. */
 int notifications_tick(void)
 {
     int changed = 0;
+    while (g_later_count) {
+        static char title[64], body[200];
+        int priority;
+        uint32_t timeout_ms;
+        uint64_t f;
+        __asm__ volatile ("pushfq; pop %0; cli" : "=r"(f) :: "memory");
+        snprintf(title, sizeof(title), "%s", g_later[0].title);
+        snprintf(body, sizeof(body), "%s", g_later[0].body);
+        priority = g_later[0].priority;
+        timeout_ms = g_later[0].timeout_ms;
+        memmove(&g_later[0], &g_later[1], sizeof(g_later[0]) * (size_t)(g_later_count - 1));
+        g_later_count--;
+        if (f & 0x200) __asm__ volatile ("sti");
+        notification_show(title, body, (notification_priority_t)priority, timeout_ms);
+        changed = 1;
+    }
     for (int i = 0; i < g_notif_count; i++) {
         if (g_notifs[i].toast_until_tick &&
             g_kstate.uptime_ticks >= g_notifs[i].toast_until_tick) {

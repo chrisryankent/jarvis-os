@@ -44,6 +44,7 @@ typedef enum {
 } theme_color_t;
 
 void         theme_init(void);
+void         desktop_invalidate(void);
 void         theme_set_mode(theme_mode_t mode);
 theme_mode_t theme_get_mode(void);
 const char  *theme_get_name(void);
@@ -80,6 +81,8 @@ typedef enum {
     ICON_NEURAL,        /* Neural Studio / AI engine */
     ICON_COPILOT,       /* AI Copilot sparkle assistant */
     ICON_CODE,          /* VS Code / Hybrid IDE */
+    ICON_CONTROL,       /* Control Panel */
+    ICON_CAMERA,        /* Camera */
 } icon_id_t;
 
 typedef enum {
@@ -142,6 +145,7 @@ void ui_progress(int x, int y, int w, int h, int percent,
                  uint32_t track, uint32_t fill);
 /* Draws at most max_w pixels of text, ending in ".." when truncated. */
 void ui_text_fit(int x, int y, int max_w, const char *text, uint32_t fg);
+int  ui_text_label2(int x, int y, int w, const char *text, uint32_t fg);   /* icon name: two lines, then ... */
 void ui_text_center(int x, int y, int w, const char *text, uint32_t fg);
 void ui_switch(int x, int y, int on, uint32_t accent_color);
 void ui_slider(int x, int y, int w, int h, int val, int min, int max, uint32_t track_col, uint32_t fill_col);
@@ -166,6 +170,8 @@ void sys_format_date(char *buf, size_t n);          /* "Thu 12 Nov 2026"     */
 void sys_format_date_long(char *buf, size_t n);     /* "Monday, November 16, 2026" */
 void sys_format_uptime(char *buf, size_t n);        /* "1h 04m 09s"          */
 void sys_poweroff(void);
+void sys_set_local_time(const sys_time_t *t);       /* Date and Time, set by hand */
+int  ui_double_click_ticks(void);                   /* Mouse: double-click speed, 10 ms ticks */
 void sys_reboot(void);
 
 /* ---- App registry (desktop/desktop_init.c) ------------------------------- */
@@ -178,14 +184,50 @@ typedef struct {
 
 int            desktop_app_count(void);          /* built-in + installed apps */
 int            desktop_app_builtin_count(void);  /* the taskbar shows these */
+int            desktop_app_linux_index(int index); /* Linux catalog index, or -1 */
 desktop_app_t *desktop_app_get(int index);
-void           desktop_app_launch(int index);      /* open, or focus if open  */
-void           desktop_app_launch_new(int index);  /* request a separate app window where supported */
+void           desktop_app_launch(int index);      /* focus an existing window, or open one if closed */
+struct wm_window *desktop_app_launch_new(int index); /* open a new window/run for an app launch */
 void           desktop_app_activate(int index);    /* taskbar click behaviour */
 struct wm_window *desktop_app_active_window(int index);
 struct wm_window *desktop_app_window_at(int index, int ordinal);
 int            desktop_app_window_count(int index);
+int            desktop_window_is_open(struct wm_window *window);
+void           desktop_search_query(const char *query);
+int            desktop_search_file_count(void);
+int            desktop_search_is_running(void);
+int            desktop_search_directories_visited(void);
+int            desktop_search_was_truncated(void);
+int            desktop_search_file_at(int index, char *name, size_t name_size,
+                                      char *path, size_t path_size, int *is_dir);
+void           file_explorer_open_new_window(const char *path);
+void           shell_open_path(const char *path);
+void           file_explorer_open_location(const char *path);
+void           file_explorer_show_properties(const char *path);
+void           shell_open_path_with(const char *path, const char *app_name);
+int            lxapps_find(const char *name);
+int            lxapps_launch(int index, const char *file);
+int            lxapps_compatible_count(const char *path);
+int            lxapps_compatible_at(const char *path, int ordinal, char *name, size_t n);
+int            lxapps_default_for_file(const char *path);
+int            shell_open_with_count(const char *path);
+int            shell_open_with_at(const char *path, int ordinal, char *name, size_t n);
+int            lxapps_can_run_as_admin(int index);
+int            lxapps_launch_as_admin(int index, const char *file);
+int            lxapps_launcher_can_run_as_admin(const char *path);
+int            lxapps_launcher_run_as_admin(const char *path);
+int            windows_app_window_start(const char *path, const char *title);
+int            lxapps_open_location(int index);
+int            lxapps_launcher_open_location(const char *path);
+#define DESKTOP_APP_BUILTIN 0
+#define DESKTOP_APP_PACKAGE 1
+#define DESKTOP_APP_LINUX   2
+int            desktop_app_kind(int index, char *about, size_t n);
+int            desktop_app_start(int index);       /* an installed app: 0 started, -1 not */
+int            desktop_app_make_shortcut(int index, const char *dir, char *made, size_t n);   /* 0 made, 1 already there */
 int            desktop_app_find(const char *name); /* -1 if unknown           */
+int            desktop_app_matches(int index, const char *query);   /* search: name, other names, keywords */
+void           app_icon_draw(const desktop_app_t *app, int x, int y, int size);   /* its own picture or built-in icon */
 const char    *desktop_app_key(int index);         /* stable settings key (pins, startup) */
 void           desktop_assistant_changed(int announce); /* Settings > Assistant changed */
 void           settings_show_assistant(void);      /* open Settings > Assistant */
@@ -209,6 +251,8 @@ typedef enum {
 void     notifications_init(void);
 uint32_t notification_show(const char *title, const char *body,
                            notification_priority_t priority, uint32_t timeout_ms);
+void     notification_post(const char *title, const char *body,      /* from a background process */
+                          notification_priority_t priority, uint32_t timeout_ms);
 void     notifications_draw(void);
 int      notifications_tick(void);              /* 1 if a toast expired      */
 void     notifications_toggle_center(void);
@@ -263,9 +307,10 @@ const char *desktop_get_icon_target(int index);
 void desktop_wallpaper_invalidate(void);
 void wallpaper_paint_backdrop(int dim);           /* desktop/wallpaper.c */
 /* Frosted glass cut from the blurred picture behind (wallpaper or backdrop). */
-#define UI_NEON_CYAN    0x005CE6FF
-#define UI_NEON_VIOLET  0x009B7BFF
-#define UI_TEXT_SOFT    0x00A9B4D0
+#define UI_NEON_CYAN    0x00E6E6E6
+#define UI_NEON_VIOLET  0x00A8A8A8
+#define UI_TEXT_SOFT    0x00A9A9A9
+uint32_t ui_monochrome_color(uint32_t color);
 void ui_glass(int x, int y, int w, int h, int r);
 void ui_glass_tinted(int x, int y, int w, int h, int r, uint32_t tint, int tint_alpha);
 void ui_neon_frame(int x, int y, int w, int h, int r, int thickness, int glow);

@@ -1449,27 +1449,123 @@ static int c_open(int argc, char **argv)
     if (argc < 2) { sh_err("usage: open <file, folder or app>\n"); return 1; }
     char p[256];
     sh_path(argv[1], p, sizeof(p));
-    if (sh_isdir(p)) { desktop_app_launch(desktop_app_find("Files")); file_explorer_navigate_to(p); return 0; }
+    if (sh_isdir(p)) { file_explorer_open_new_window(p); return 0; }
     if (vfs_exists(p)) { shell_open_path(p); return 0; }
     int idx = desktop_app_find(argv[1]);
-    if (idx >= 0) { desktop_app_launch(idx); return 0; }
+    if (idx >= 0) { desktop_app_launch_new(idx); return 0; }
     sh_err("open: %s is not a file, folder or app\n", argv[1]);
     return 1;
+}
+
+static int sh_office_kind(const char *dot)
+{
+    if (!dot) return 0;
+    if (!strcasecmp_s(dot, ".doc") || !strcasecmp_s(dot, ".docx") ||
+        !strcasecmp_s(dot, ".odt") || !strcasecmp_s(dot, ".rtf") || !strcasecmp_s(dot, ".ott")) return 1;
+    if (!strcasecmp_s(dot, ".xls") || !strcasecmp_s(dot, ".xlsx") || !strcasecmp_s(dot, ".ods")) return 2;
+    if (!strcasecmp_s(dot, ".ppt") || !strcasecmp_s(dot, ".pptx") || !strcasecmp_s(dot, ".odp")) return 3;
+    return 0;
+}
+
+static int sh_contains_ci(const char *text, const char *needle)
+{
+    if (!text || !needle || !needle[0]) return 0;
+    for (const char *p = text; *p; p++) {
+        const char *a = p, *b = needle;
+        while (*a && *b) {
+            char x = *a++, y = *b++;
+            if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+            if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+            if (x != y) break;
+        }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+
+/* Windows installs register Office programs as Start-menu shortcuts. Let
+ * Wine's own file association table open a document when the corresponding
+ * Windows app is actually installed. */
+static int sh_windows_office_open(const char *path, int kind)
+{
+    if (!windows_installed()) return -1;
+    static char programs[16384];
+    windows_programs(programs, sizeof(programs));
+    const char *needle = kind == 1 ? "word" : kind == 2 ? "excel" : "powerpoint";
+    const char *title = kind == 1 ? "Microsoft Word" : kind == 2 ? "Microsoft Excel" : "Microsoft PowerPoint";
+    for (char *line = programs; *line;) {
+        char *end = strchr(line, '\n');
+        if (end) *end = 0;
+        char *tab = strchr(line, '\t');
+        if (tab) {
+            *tab = 0;
+            int match = sh_contains_ci(line, needle) &&
+                        !(kind == 1 && sh_contains_ci(line, "wordpad"));
+            *tab = '\t';
+            if (match) return windows_app_window_start(path, title);
+        }
+        if (!end) break;
+        line = end + 1;
+    }
+    return -1;
+}
+
+static void sh_open_office_file(const char *path, int kind, const char *preferred)
+{
+    static const char *const writer[] = { "Microsoft Word", "Word", "LibreOffice Writer", "libreoffice-writer" };
+    static const char *const calc[] = { "Microsoft Excel", "Excel", "LibreOffice Calc", "libreoffice-calc" };
+    static const char *const impress[] = { "Microsoft PowerPoint", "PowerPoint", "LibreOffice Impress", "libreoffice-impress" };
+    const char *const *names = kind == 1 ? writer : kind == 2 ? calc : impress;
+    size_t count = kind == 1 ? sizeof(writer) / sizeof(writer[0]) :
+                   kind == 2 ? sizeof(calc) / sizeof(calc[0]) : sizeof(impress) / sizeof(impress[0]);
+    const char *windows_default = kind == 1 ? "Microsoft Word" : kind == 2 ? "Microsoft Excel" : "Microsoft PowerPoint";
+    if ((!preferred || !strcasecmp_s(preferred, windows_default)) && sh_windows_office_open(path, kind) == 0) return;
+    if (preferred && preferred[0]) {
+        int index = lxapps_find(preferred);
+        if (index >= 0) {
+            if (lxapps_launch(index, path) != 0)
+                notification_show("Open document", "The selected document app could not be started.", NOTIF_WARNING, 5000);
+            return;
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        int index = lxapps_find(names[i]);
+        if (index < 0) continue;
+        if (lxapps_launch(index, path) != 0)
+            notification_show("Open document", "The document app could not be started.", NOTIF_WARNING, 5000);
+        return;
+    }
+    notification_show("Open document", "No compatible Office app is installed. Install LibreOffice or set an available app in Default Programs.",
+                      NOTIF_WARNING, 7000);
 }
 
 /* Opens a file with the app registered for its extension in
  * HKEY_CLASSES_ROOT (e.g. HKCR\.png = Photos); programs run; anything
  * unknown opens in Notepad. */
+static int sh_open_default_compatible(const char *path);
+
 void shell_open_path(const char *p)
 {
     const char *dot = strrchr(p, '.'), *slash = strrchr(p, '/');
     char app[48] = "", key[48];
+    if (dot && !strcmp(dot, ".desktop")) {          /* a launcher (desktop shortcut): start its app */
+        int r = lxapps_launcher_open(p);
+        if (r == 0) return;
+        if (r == -2) {
+            notification_show(sh_basename(p), "This launcher is not from an installed app. If you trust it, right-click it "
+                              "and choose Allow launching.", NOTIF_WARNING, 7000);
+            return;
+        }
+        /* not an application launcher: shown as the text it is */
+    }
     if (dot && (!slash || dot > slash) && strlen(dot) < 20) {
         snprintf(key, sizeof(key), "HKCR\\%s", dot);
         for (char *c = key + 5; *c; c++) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c + 32);
         reg_get_text(key, "", app, sizeof(app));
     }
-    if (user_is_program(p)) { desktop_app_launch(desktop_app_find("Terminal")); user_exec(p); }
+    int office_kind = dot && (!slash || dot > slash) ? sh_office_kind(dot) : 0;
+    if (!app[0] && office_kind) { sh_open_office_file(p, office_kind, NULL); return; }
+    if (user_is_program(p)) { desktop_app_launch_new(desktop_app_find("Terminal")); user_exec(p); }
     else if (!strcasecmp_s(app, "Photos")) photos_open_file(p);
     else if (!strcasecmp_s(app, "Apps")) apps_store_show_install(p);
     else if (!strcasecmp_s(app, "Tor Browser") || !strcasecmp_s(app, "Browser")) torbrowser_open_file(p);   /* "Browser": older registries */
@@ -1485,13 +1581,103 @@ void shell_open_path(const char *p)
             desktop_apply_settings();
         } else notification_show("Registry Editor", n < 0 ? "The file could not be read." : err, NOTIF_WARNING, 6000);
     }
-    else if (app[0] && desktop_app_find(app) >= 0 && strcasecmp_s(app, "Notepad")) desktop_app_launch(desktop_app_find(app));
+    else if (app[0] && strcasecmp_s(app, "Notepad") && lxapps_find(app) >= 0) {   /* a Linux app (Default Programs) */
+        if (lxapps_launch(lxapps_find(app), p) != 0) notification_show(app, "The app could not be started.", NOTIF_WARNING, 5000);
+    }
+    else if (!strcasecmp_s(app, "LibreOffice Writer") || !strcasecmp_s(app, "Microsoft Word") ||
+             !strcasecmp_s(app, "Word")) {
+        if (office_kind) sh_open_office_file(p, office_kind, app);
+        else shell_open_path_with(p, app);
+    }
+    else if (app[0] && desktop_app_find(app) >= 0 && strcasecmp_s(app, "Notepad")) desktop_app_launch_new(desktop_app_find(app));
+    else if (!strcasecmp_s(app, "Notepad")) notepad_open_file(p);
+    else if (office_kind) sh_open_office_file(p, office_kind, app);
+    else if (sh_open_default_compatible(p)) { }
     else notepad_open_file(p);
+}
+
+static int sh_open_with_builtin_compatible(const char *path, const char *app)
+{
+    const char *dot = strrchr(path, '.');
+    const char *slash = strrchr(path, '/');
+    if (!dot || (slash && dot < slash)) return 0;
+    if (!strcasecmp_s(app, "Notepad")) {
+        static const char *const text_exts[] = { "txt", "log", "md", "csv", "json", "xml", "html", "htm", "css", "js", "c", "h", "cpp", "py", "sh", "ini", "conf", "yaml", "yml" };
+        for (unsigned i = 0; i < sizeof(text_exts) / sizeof(text_exts[0]); i++)
+            if (!strcasecmp_s(dot + 1, text_exts[i])) return 1;
+    }
+    if (!strcasecmp_s(app, "Photos")) {
+        static const char *const image_exts[] = { "png", "jpg", "jpeg", "gif", "bmp", "webp", "svg" };
+        for (unsigned i = 0; i < sizeof(image_exts) / sizeof(image_exts[0]); i++)
+            if (!strcasecmp_s(dot + 1, image_exts[i])) return 1;
+    }
+    return 0;
+}
+
+static int sh_open_with_builtin(const char *path, const char *app)
+{
+    if (!sh_open_with_builtin_compatible(path, app)) return 0;
+    if (!strcasecmp_s(app, "Notepad")) notepad_open_file(path);
+    else if (!strcasecmp_s(app, "Photos")) photos_open_file(path);
+    else return 0;
+    return 1;
+}
+
+static int sh_open_default_compatible(const char *path)
+{
+    /* Native apps are the first choice for formats they own. If none applies,
+     * honour freedesktop's MIME default, then the installed MIME handler. */
+    if (sh_open_with_builtin(path, "Notepad") || sh_open_with_builtin(path, "Photos")) return 1;
+    int index = lxapps_default_for_file(path);
+    if (index < 0) return 0;
+    if (lxapps_launch(index, path) == 0) return 1;
+    notification_show("Open file", "The installed default application could not be started.", NOTIF_WARNING, 5000);
+    return 1;
+}
+
+int shell_open_with_count(const char *path)
+{
+    if (!path || !vfs_exists(path)) return 0;
+    int count = lxapps_compatible_count(path);
+    if (sh_open_with_builtin_compatible(path, "Notepad") && count < 32) count++;
+    if (sh_open_with_builtin_compatible(path, "Photos") && count < 32) count++;
+    return count;
+}
+
+int shell_open_with_at(const char *path, int ordinal, char *name, size_t n)
+{
+    if (!path || !name || !n || ordinal < 0) return -1;
+    int linux_count = lxapps_compatible_count(path);
+    if (ordinal < linux_count) return lxapps_compatible_at(path, ordinal, name, n);
+    ordinal -= linux_count;
+    const char *builtins[] = { "Notepad", "Photos" };
+    for (int i = 0; i < 2; i++) {
+        int compatible = sh_open_with_builtin_compatible(path, builtins[i]);
+        if (!compatible) continue;
+        if (!ordinal--) { snprintf(name, n, "%s", builtins[i]); return 0x4000 + i; }
+    }
+    return -1;
+}
+
+void shell_open_path_with(const char *path, const char *app_name)
+{
+    if (!path || !app_name || !app_name[0] || !vfs_exists(path)) return;
+    int index = lxapps_find(app_name);
+    if (index < 0 && sh_open_with_builtin(path, app_name)) return;
+    if (index < 0 && (!strcasecmp_s(app_name, "Word") || !strcasecmp_s(app_name, "Microsoft Word") ||
+                      !strcasecmp_s(app_name, "LibreOffice Writer") || !strcasecmp_s(app_name, "LibreOffice Calc") ||
+                      !strcasecmp_s(app_name, "LibreOffice Impress"))) {
+        int kind = sh_office_kind(strrchr(path, '.') ? strrchr(path, '.') : "");
+        if (kind) { sh_open_office_file(path, kind, app_name); return; }
+    }
+    if (index < 0) { notification_show("Open with", "That application is not installed or cannot handle this file type.", NOTIF_WARNING, 5000); return; }
+    if (lxapps_launch(index, path) != 0)
+        notification_show(app_name, "The application could not open this file.", NOTIF_WARNING, 5000);
 }
 
 static int c_edit(int argc, char **argv)
 {
-    if (argc < 2) { desktop_app_launch(desktop_app_find("Notepad")); return 0; }
+    if (argc < 2) { desktop_app_launch_new(desktop_app_find("Notepad")); return 0; }
     char p[256];
     sh_path(argv[1], p, sizeof(p));
     if (!vfs_exists(p) && vfs_create_file(p) != 0) { sh_err("edit: cannot create %s\n", argv[1]); return 1; }
@@ -1810,7 +1996,7 @@ static int c_windows(int argc, char **argv)
         if (!windows_installed()) { sh_err("windows: the Windows layer is not installed (windows install)\n"); return 1; }
         if (windows_program_bits(p) == 0) { sh_err("windows: %s is a 32-bit Windows program; this layer is 64-bit\n", argv[2]); return 1; }
         winapps_open_file(p);
-        sh_printf("Starting %s. Its window opens in Linux display.\n", sh_basename(p));
+        sh_printf("Opening %s in its own Kryzen app window.\n", sh_basename(p));
         return 0;
     }
     sh_err("usage: windows install | list | run <file.exe|file.msi> | status\n");
@@ -2307,20 +2493,32 @@ static int c_print(int argc, char **argv)
 
 static int c_bluetooth(int argc, char **argv)
 {
-    char st[96], name[64], addr[24];
+    char st[112], name[64], addr[24];
     const char *kind;
-    int rssi, r = bt_status(st, sizeof(st));
+    int rssi, host = host_bt_status(st, sizeof(st));
+    int r = host == 1 ? 1 : bt_status(st, sizeof(st));
     sh_printf("Bluetooth: %s\n", st);
     if (r < 0) return 1;
     if (argc > 1 && !strcmp(argv[1], "scan")) {
-        if (bt_scan() != 0) { sh_err("The adapter is not ready yet.\n"); return 1; }
-        sh_printf("Scanning for about 12 seconds; run 'bluetooth' afterwards to see what was found.\n");
+        if (host == 1) {
+            if (host_bt_scan() != 0) { sh_err("The host Bluetooth bridge is not ready.\n"); return 1; }
+            sh_printf("Scanning with the host adapter. Run 'bluetooth' afterwards to see the results.\n");
+        } else {
+            if (bt_scan() != 0) { sh_err("The adapter is not ready yet.\n"); return 1; }
+            sh_printf("Scanning for about 12 seconds; run 'bluetooth' afterwards to see what was found.\n");
+        }
         return 0;
     }
     int n = 0;
-    for (int i = 0; bt_device(i, name, sizeof(name), addr, sizeof(addr), &kind, &rssi) == 0; i++, n++)
-        sh_printf("  %-28s %s  %-14s %d dBm\n", name, addr, kind, rssi);
-    if (!n) sh_printf("No devices found yet. Run 'bluetooth scan'. (Pairing is not supported yet.)\n");
+    if (host == 1) {
+        for (int i = 0; i < 24 && host_bt_device(i, name, sizeof(name), addr, sizeof(addr)) == 0; i++, n++)
+            sh_printf("  %-28s %s\n", name, addr);
+        if (!n) sh_printf("%s\n", host_bt_scanning() ? "The scan is still running." : "No host scan results yet. Run 'bluetooth scan'.");
+    } else {
+        for (int i = 0; bt_device(i, name, sizeof(name), addr, sizeof(addr), &kind, &rssi) == 0; i++, n++)
+            sh_printf("  %-28s %s  %-14s %d dBm\n", name, addr, kind, rssi);
+        if (!n) sh_printf("No devices found yet. Run 'bluetooth scan'.\n");
+    }
     return 0;
 }
 
@@ -2899,6 +3097,102 @@ static int c_jarvis(int argc, char **argv)
     return 0;
 }
 
+/* ---- Control Panel and key mapping (apps/control_panel.c, kernel/platform.c) ---- */
+int         control_panel_show(const char *what);
+const char *control_panel_item_name(int i);
+const char *control_panel_item_desc(int i);
+
+static int c_control(int argc, char **argv)
+{
+    char what[96] = "";
+    for (int i = 1; i < argc; i++)
+        snprintf(what + strlen(what), sizeof(what) - strlen(what), "%s%s", i > 1 ? " " : "", argv[i]);
+    if (!strcmp(what, "list") || !strcmp(what, "/list") || !strcmp(what, "-l") || !strcmp(what, "--list")) {
+        for (int i = 0; control_panel_item_name(i); i++)
+            sh_printf("  %-28s %s\n", control_panel_item_name(i), control_panel_item_desc(i));
+        sh_printf("\nAlso the Windows names: control ncpa.cpl, appwiz.cpl, mmsys.cpl, timedate.cpl, firewall.cpl ...\n");
+        return 0;
+    }
+    if (control_panel_show(what) != 0) {
+        sh_err("control: no Control Panel item called \"%s\" (see: control list)\n", what);
+        return 1;
+    }
+    return 0;
+}
+
+static int keymap_code(const char *name, int allow_off)
+{
+    int c = kbd_key_find(name);
+    if (c < 0 || (c == 0 && !allow_off)) {
+        sh_err("keymap: there is no key called \"%s\" (see: keymap keys)\n", name);
+        return -1;
+    }
+    return c;
+}
+
+static int c_keymap(int argc, char **argv)
+{
+    const char *op = argc > 1 ? argv[1] : "list";
+    if (!strcmp(op, "list") || !strcmp(op, "show")) {
+        int n = kbd_remap_count();
+        if (!n) { sh_printf("No keys are remapped. Example: keymap add capslock lctrl\n"); return 0; }
+        for (int i = 0; i < n; i++) {
+            int from, to;
+            if (kbd_remap_get(i, &from, &to)) continue;
+            sh_printf("  %-20s -> %s\n", kbd_code_name(from), to ? kbd_code_name(to) : "(off)");
+        }
+        return 0;
+    }
+    if (!strcmp(op, "keys")) {
+        int n = kbd_key_count(), col = 0;
+        for (int i = 0; i < n; i++) {
+            sh_printf("%-19s", kbd_key_name(i));
+            if (++col == 4) { sh_printf("\n"); col = 0; }
+        }
+        if (col) sh_printf("\n");
+        sh_printf("Short names work too: capslock, lctrl, rctrl, lalt, ralt, lwin, esc, ins, del, pgup ...\n"
+                  "So do scan codes in hex: 3a, e0 5b.\n");
+        return 0;
+    }
+    if (!strcmp(op, "add") || !strcmp(op, "map") || !strcmp(op, "swap")) {
+        if (argc < 4) { sh_err("usage: keymap %s <key> <%s>\n", op, strcmp(op, "swap") ? "becomes" : "other key"); return 1; }
+        int from = keymap_code(argv[2], 0), to = keymap_code(argv[3], strcmp(op, "swap") != 0);
+        if (from < 0 || to < 0) return 1;
+        if (kbd_remap_set(from, to) != 0 || (!strcmp(op, "swap") && kbd_remap_set(to, from) != 0)) {
+            sh_err("keymap: no room for more mappings (keymap remove <key> first)\n");
+            return 1;
+        }
+        if (!strcmp(op, "swap")) sh_printf("%s and %s are swapped.\n", kbd_code_name(from), kbd_code_name(to));
+        else if (from == to) sh_printf("%s works as printed again.\n", kbd_code_name(from));
+        else sh_printf("%s now works as %s.\n", kbd_code_name(from), to ? kbd_code_name(to) : "nothing (off)");
+        return 0;
+    }
+    if (!strcmp(op, "off") || !strcmp(op, "disable")) {
+        if (argc < 3) { sh_err("usage: keymap off <key>\n"); return 1; }
+        int from = keymap_code(argv[2], 0);
+        if (from < 0) return 1;
+        if (kbd_remap_set(from, 0) != 0) { sh_err("keymap: no room for more mappings\n"); return 1; }
+        sh_printf("%s is switched off.\n", kbd_code_name(from));
+        return 0;
+    }
+    if (!strcmp(op, "remove") || !strcmp(op, "rm") || !strcmp(op, "reset") || !strcmp(op, "on") || !strcmp(op, "enable")) {
+        if (argc < 3) { sh_err("usage: keymap remove <key>\n"); return 1; }
+        int from = keymap_code(argv[2], 0);
+        if (from < 0) return 1;
+        kbd_remap_set(from, from);
+        sh_printf("%s works as printed again.\n", kbd_code_name(from));
+        return 0;
+    }
+    if (!strcmp(op, "clear")) {
+        kbd_remap_clear();
+        sh_printf("Every key works as printed again.\n");
+        return 0;
+    }
+    sh_err("usage: keymap [list | keys | add <key> <becomes> | off <key> | swap <a> <b> | remove <key> | clear]\n"
+           "The same as Control Panel > Keyboard > Key mapping. Mappings work in every app and are kept after a restart.\n");
+    return 1;
+}
+
 static int c_help(int argc, char **argv);
 static int c_man(int argc, char **argv);
 int c_timer(int argc, char **argv);                 /* apps/clock.c */
@@ -3015,6 +3309,8 @@ static const sh_cmd_t g_cmds[] = {
     { ".",         c_source,    ". <file>...", "Source a Linux shell profile into the current Terminal", "Shell" },
     { "set",       c_set,       "set <setting> <value> | set NAME=value", "Change a system setting (see: settings)", "Settings" },
     { "settings",  c_settings,  "settings [name [value]]", "All system settings and their values", "Settings" },
+    { "control",   c_control,   "control [item | list]", "Open Control Panel or one of its items (control firewall, control ncpa.cpl)", "Settings" },
+    { "keymap",    c_keymap,    "keymap [list | keys | add <key> <to> | off <key> | swap <a> <b> | remove <key> | clear]", "Remap keys or switch them off", "Settings" },
     { "brightness", c_pref_shortcut, "brightness <10-100|up|down>", "Screen brightness", "Settings" },
     { "volume",    c_pref_shortcut, "volume <0-100|up|down>", "Sound volume", "Settings" },
     { "mute",      c_pref_shortcut, "mute on|off", "Mute sound", "Settings" },
@@ -3444,7 +3740,7 @@ static int sh_run_simple(char **argv, int *quoted, int argc)
     if (pkg_run(argv[0])) return 0;
     /* a Linux program on the Linux PATH (installed with apt or dpkg) */
     if (sh_linux_find(argv[0], p, sizeof(p))) return sh_run_with(p, argc, argv);
-    if (desktop_app_find(argv[0]) >= 0) { desktop_app_launch(desktop_app_find(argv[0])); return 0; }
+    if (desktop_app_find(argv[0]) >= 0) { desktop_app_launch_new(desktop_app_find(argv[0])); return 0; }
     sh_err("%s: command not found. Type 'help'.\n", argv[0]);
     return 127;
 }
@@ -3533,6 +3829,85 @@ static int sh_run_pipeline(char **v, int *q, int n)
  * The line is cut at those operators first (outside quotes); each part is
  * expanded ($VAR, wildcards) only when it runs, so "export A=1; echo $A"
  * works as in other shells. */
+/* A pipe or redirection with a Debian program in it goes to Debian's bash:
+ * the Kryzen pipeline passes text only between its own commands, so
+ * "gcc --version | head -1" or "python3 x.py > out.txt" printed straight to
+ * the screen. Lines made only of Kryzen commands keep the Kryzen pipeline,
+ * and so does any line with a command Debian does not have. */
+/* Every command of the words is one Debian can run: 1 if so and at least
+ * one is not a Kryzen command as well (then bash should run the line), 0 if
+ * Kryzen has all of them too, -1 if one is not Debian's.
+ * paths_ok: a ./ or / path that is no Kryzen program counts as Debian's, for
+ * a file an earlier command of the line makes ("cc x.c -o /tmp/x && /tmp/x"). */
+static int sh_cmds_debian(char **v, int *q, int n, int paths_ok)
+{
+    int debian = 0, at_cmd = 1;
+    char p[256];
+    for (int i = 0; i < n; i++) {
+        if (q[i] == -1) {
+            at_cmd = !strcmp(v[i], "|");
+            if (!strcmp(v[i], ">") || !strcmp(v[i], ">>") || !strcmp(v[i], "<") || !strcmp(v[i], "2>")) i++;   /* its file */
+            continue;
+        }
+        if (!at_cmd) continue;
+        if (!q[i] && strchr(v[i], '=') && v[i][0] != '=') continue;          /* NAME=value cmd */
+        at_cmd = 0;
+        int linux_has = sh_linux_find(v[i], p, sizeof(p)) || (v[i][0] == '/' && linux_find_command(v[i], p, sizeof(p)));
+        if (!linux_has && paths_ok && strchr(v[i], '/') && !q[i]) {
+            sh_path(v[i], p, sizeof(p));
+            linux_has = !user_is_program(p) && !sh_isdir(p);
+        }
+        if (!linux_has) return -1;
+        if (!sh_find(v[i])) debian = 1;
+    }
+    return debian;
+}
+
+static int sh_wants_bash(char **v, int *q, int n)
+{
+    int ops = 0;
+    for (int i = 0; i < n; i++) if (q[i] == -1 && strcmp(v[i], "&")) ops = 1;
+    return ops && sh_cmds_debian(v, q, n, 0) == 1;
+}
+
+/* A line of Debian commands joined by && || or ; goes to bash whole: Linux
+ * programs run alongside the Terminal (it must not freeze while gcc works),
+ * so the Kryzen shell cannot wait for one before deciding on the next. */
+static int sh_line_wants_bash(const char *line)
+{
+    static char buf[1024];
+    static sh_words_t w;
+    snprintf(buf, sizeof(buf), "%s", line);
+    int joins = 0, debian = 0;
+    char *seg = buf, qc = 0;
+    for (char *c = buf;; c++) {
+        if (*c && qc) { if (*c == qc) qc = 0; continue; }
+        if (*c == '"' || *c == '\'') { qc = *c; continue; }
+        int op = 0;
+        if (!*c) op = 4;
+        else if (*c == ';') op = 1;
+        else if (c[0] == '&' && c[1] == '&') op = 2;
+        else if (c[0] == '|' && c[1] == '|') op = 3;
+        if (!op) continue;
+        if (op != 4) joins = 1;
+        char saved = *c;
+        *c = 0;
+        if (sh_split(seg, &w) < 0) return 0;
+        if (w.n) {
+            char *v[SH_MAX_ARGS];
+            int q[SH_MAX_ARGS];
+            for (int i = 0; i < w.n && i < SH_MAX_ARGS; i++) { v[i] = w.v[i]; q[i] = w.quoted[i]; }
+            int d = sh_cmds_debian(v, q, w.n < SH_MAX_ARGS ? w.n : SH_MAX_ARGS, 1);
+            if (d < 0) return 0;                        /* a Kryzen-only command: the Kryzen shell runs the line */
+            debian |= d;
+        }
+        if (!saved) break;
+        c += op >= 2 && op <= 3 ? 1 : 0;
+        seg = c + 1;
+    }
+    return joins && debian;
+}
+
 static int sh_run_segment(const char *seg)
 {
     static sh_words_t ws[4];
@@ -3552,6 +3927,13 @@ static int sh_run_segment(const char *seg)
         o += l + 1;
     }
     if (!n) return sh.status;
+    if (sh_wants_bash(v, q, n)) {
+        char bash[256];
+        if (sh_linux_find("bash", bash, sizeof(bash))) {
+            char *a[] = { (char *)"bash", (char *)"-c", (char *)seg, NULL };
+            return sh_run_with(bash, 3, a);
+        }
+    }
     sh.depth++;
     int rc = sh_run_pipeline(v, q, n);
     sh.depth--;
@@ -3577,6 +3959,15 @@ static int sh_exec_line(const char *line)
     while (l && copy[l - 1] == ' ') copy[--l] = 0;
     sh_background = l && copy[l - 1] == '&' && (l < 2 || copy[l - 2] != '&');
     if (sh_background) copy[--l] = 0;
+
+    if (sh_line_wants_bash(copy)) {
+        char bash[256];
+        if (sh_linux_find("bash", bash, sizeof(bash))) {
+            char *a[] = { (char *)"bash", (char *)"-c", copy, NULL };
+            sh.status = sh_run_with(bash, 3, a);
+            return sh.status;
+        }
+    }
 
     int rc = sh.status, skip = 0;
     char *seg = copy, qc = 0;

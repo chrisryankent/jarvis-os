@@ -38,7 +38,7 @@ typedef struct {
 
 enum { DKD_NONE, DKD_NEW, DKD_FORMAT, DKD_LABEL, DKD_EXTEND, DKD_SHRINK, DKD_DELETE, DKD_INIT };
 
-static struct {
+typedef struct {
     wm_window_t *win;
     dm_disk_t    disks[DK_MAX_DISKS];
     block_info_t info[DK_MAX_DISKS];
@@ -54,7 +54,24 @@ static struct {
     int          dlg_fs;        /* 0 auto, 1 fat32, 2 fat16 */
     int          dlg_table;     /* initialize as MBR or GPT */
     uint64_t     dlg_min_mb, dlg_max_mb;
-} dk;
+} disk_ui_state_t;
+
+#define DISKS_WINDOW_MAX 8
+static disk_ui_state_t dk_slots[DISKS_WINDOW_MAX];
+static disk_ui_state_t *dk_current = &dk_slots[0];
+#define dk (*dk_current)
+
+static disk_ui_state_t *dk_state_alloc(void)
+{
+    for (int i = 0; i < DISKS_WINDOW_MAX; i++)
+        if (!dk_slots[i].win || !desktop_window_is_open(dk_slots[i].win)) return &dk_slots[i];
+    return NULL;
+}
+
+static void dk_bind_window(wm_window_t *win)
+{
+    if (win && win->user_data) dk_current = (disk_ui_state_t *)win->user_data;
+}
 
 static void dk_size(uint64_t bytes, char *out, size_t n)
 {
@@ -416,6 +433,7 @@ static void dk_draw_dialog(int x, int y, int w, int h)
 void disks_draw_callback(wm_window_t *win, uint32_t *framebuffer)
 {
     (void)framebuffer;
+    dk_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     if (dk.gen != g_storage_generation) dk_refresh();
@@ -528,7 +546,7 @@ static void dk_action(int id)
     dm_part_t *p = dk_sel_part();
     dk.msg[0] = 0;
     switch (id) {
-    case DKA_OPEN: if (p && p->mount[0]) { desktop_app_launch(desktop_app_find("Files")); file_explorer_navigate_to(p->mount); } break;
+    case DKA_OPEN: if (p && p->mount[0]) file_explorer_open_new_window(p->mount); break;
     case DKA_NEW: dk_open_dialog(DKD_NEW); break;
     case DKA_FORMAT: dk_open_dialog(DKD_FORMAT); break;
     case DKA_LABEL: dk_open_dialog(DKD_LABEL); break;
@@ -583,6 +601,7 @@ static void dk_dialog_event(wm_input_event_t *event, int w, int h)
 
 void disks_event_callback(wm_window_t *win, wm_input_event_t *event)
 {
+    dk_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     if (dk.dlg) { dk_dialog_event(event, w, h); return; }
@@ -632,7 +651,10 @@ void disks_event_callback(wm_window_t *win, wm_input_event_t *event)
 
 wm_window_t *disks_app_open(int x, int y, int w, int h)
 {
-    memset(&dk, 0, sizeof(dk));
+    disk_ui_state_t *state = dk_state_alloc();
+    if (!state) return NULL;
+    memset(state, 0, sizeof(*state));
+    dk_current = state;
     dk_refresh();
     wm_window_t *win = wm_create_window("Disks", x, y, w, h, WS_DEFAULT,
                                         disks_draw_callback, disks_event_callback);
@@ -640,7 +662,8 @@ wm_window_t *disks_app_open(int x, int y, int w, int h)
     win->icon = ICON_DISKS;
     win->min_w = 820;
     win->min_h = 520;
-    dk.win = win;
+    state->win = win;
+    win->user_data = state;
     return win;
 }
 

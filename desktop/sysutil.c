@@ -212,8 +212,16 @@ void sys_format_date(char *buf, size_t n)
           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
     sys_time_t t;
     sys_get_time(&t);
-    snprintf(buf, n, "%s %d %s %d", days[t.weekday], t.day,
-             months[t.month - 1], t.year);
+    switch (setting_get_int("date_format", 0)) {              /* Control Panel > Region */
+    case 1:  snprintf(buf, n, "%s %s %d, %d", days[t.weekday], months[t.month - 1], t.day, t.year); break;
+    case 2:  { char *p = buf; if (n < 11) { buf[0] = 0; break; }
+               p += snprintf(p, n, "%d-", t.year); p = put2(p, t.month); *p++ = '-'; p = put2(p, t.day); *p = 0; break; }
+    case 3:  { char *p = buf; if (n < 11) { buf[0] = 0; break; }
+               p = put2(p, t.day); *p++ = '/'; p = put2(p, t.month); p += snprintf(p, n - 6, "/%d", t.year); break; }
+    case 4:  { char *p = buf; if (n < 11) { buf[0] = 0; break; }
+               p = put2(p, t.month); *p++ = '/'; p = put2(p, t.day); p += snprintf(p, n - 6, "/%d", t.year); break; }
+    default: snprintf(buf, n, "%s %d %s %d", days[t.weekday], t.day, months[t.month - 1], t.year); break;
+    }
 }
 
 void sys_format_uptime(char *buf, size_t n)
@@ -289,6 +297,9 @@ int32_t sys_utc_offset(void)
     return g_utc_off;
 }
 
+/* The offset if it has been read already, else 0 (never reads the registry). */
+int32_t sys_utc_offset_cached(void) { return g_utc_known ? g_utc_off : 0; }
+
 void sys_set_utc_offset(int32_t secs)
 {
     char v[16];
@@ -331,4 +342,27 @@ void sys_set_tz_offset(int32_t secs)
     g_tz_off = secs;
     g_tz_set = 1;
     g_tz_known = 1;
+}
+
+/* Control Panel > Date and Time, with automatic time off: the time this PC
+ * shows from now on. The hardware clock is left as it is; what changes is
+ * how far it is taken to be from UTC (as internet time measures it), so the
+ * taskbar, file times and Linux programs all follow the new time. */
+void sys_set_local_time(const sys_time_t *t)
+{
+    if (!sys_tz_is_set()) sys_set_tz_offset(sys_utc_offset());   /* the zone that shows today's time */
+    sys_time_t c = *t;
+    int64_t local = sys_time_to_unix(&c);
+    sys_set_utc_offset((int32_t)(sys_unix_time() - (local - (int64_t)sys_tz_offset())));
+    reg_flush_checked();
+}
+
+/* Two clicks closer together than this are a double-click (Control Panel >
+ * Mouse). In 10 ms ticks; the setting is in milliseconds. */
+int ui_double_click_ticks(void)
+{
+    int ms = setting_get_int("double_click_ms", 500);
+    if (ms < 200) ms = 200;
+    if (ms > 900) ms = 900;
+    return ms / 10;
 }

@@ -23,7 +23,7 @@ uint32_t desktop_frame_count(void);     /* desktop/desktop_init.c */
 #define MON_FOOTER_H  84
 #define MON_MAX_PROCS 64
 
-static struct {
+typedef struct {
     wm_window_t *window;
     int tab;                            /* 0 = processes, 1 = overview */
     uint64_t sample_tick;
@@ -41,7 +41,25 @@ static struct {
     uint32_t cpu_pct[MON_MAX_PROCS];    /* parallel to procs[] */
     uint64_t last_idle;
     uint32_t idle_pct;
-} g_sysmon;
+} sysmon_state_t;
+
+#define SYSMON_WINDOW_MAX 8
+static sysmon_state_t g_sysmon_slots[SYSMON_WINDOW_MAX];
+static sysmon_state_t *g_sysmon_current = &g_sysmon_slots[0];
+#define g_sysmon (*g_sysmon_current)
+
+static sysmon_state_t *sysmon_state_alloc(void)
+{
+    for (int i = 0; i < SYSMON_WINDOW_MAX; i++)
+        if (!g_sysmon_slots[i].window || !desktop_window_is_open(g_sysmon_slots[i].window))
+            return &g_sysmon_slots[i];
+    return NULL;
+}
+
+static void sysmon_bind_window(wm_window_t *win)
+{
+    if (win && win->user_data) g_sysmon_current = (sysmon_state_t *)win->user_data;
+}
 
 /* ---- Test workloads ------------------------------------------------------
  * Real kernel processes used to exercise the scheduler from the UI. They
@@ -262,8 +280,12 @@ static void draw_overview(int x, int y, int w)
 
     snprintf(buf, sizeof(buf), "%u%% busy", 100 - g_sysmon.idle_pct);
     mon_stat(x + 16, y + 78, cw, "CPU", buf);
-    snprintf(buf, sizeof(buf), "%u MB", (unsigned)(g_kstate.model_pool_size >> 20));
-    mon_stat(x + 16 + cw + gap, y + 78, cw, "AI model pool", buf);
+    {
+        uint64_t mt = 0, mf = 0;
+        pmm_get_stats(&mt, &mf);
+        snprintf(buf, sizeof(buf), "%u MB", (unsigned)(mf >> 8));
+    }
+    mon_stat(x + 16 + cw + gap, y + 78, cw, "Free memory", buf);
     snprintf(buf, sizeof(buf), "%d found", g_kstate.pci_count);
     mon_stat(x + 16 + 2 * (cw + gap), y + 78, cw, "PCI devices", buf);
 
@@ -426,6 +448,7 @@ static void draw_processes(int x, int y, int w, int h)
 void sysmon_draw_callback(wm_window_t *win, uint32_t *framebuffer)
 {
     (void)framebuffer;
+    sysmon_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
 
@@ -454,6 +477,7 @@ void sysmon_draw_callback(wm_window_t *win, uint32_t *framebuffer)
 
 void sysmon_event_callback(wm_window_t *win, wm_input_event_t *event)
 {
+    sysmon_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
 
@@ -535,7 +559,10 @@ void sysmon_event_callback(wm_window_t *win, wm_input_event_t *event)
 
 wm_window_t *sysmon_app_open(int x, int y, int w, int h)
 {
-    memset(&g_sysmon, 0, sizeof(g_sysmon));
+    sysmon_state_t *state = sysmon_state_alloc();
+    if (!state) return NULL;
+    memset(state, 0, sizeof(*state));
+    g_sysmon_current = state;
     g_sysmon.sample_tick = g_kstate.uptime_ticks;
     g_sysmon.sample_frames = desktop_frame_count();
     scheduler_stats(&g_sysmon.last_idle, NULL);
@@ -548,6 +575,7 @@ wm_window_t *sysmon_app_open(int x, int y, int w, int h)
     win->icon = ICON_CHART;
     win->min_w = 560;
     win->min_h = 360;
-    g_sysmon.window = win;
+    state->window = win;
+    win->user_data = state;
     return win;
 }

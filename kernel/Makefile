@@ -18,7 +18,7 @@ CFLAGS  := -std=c17 -ffreestanding -fno-stack-protector -fno-pic \
 ASFLAGS := --64
 
 C_SRCS  := kernel.c ipc_sched_pmm.c libc_stub.c model_manifest.c \
-           platform.c syscall.c vfs.c font8x16.c vmm.c governor.c usermode.c block.c diskfs.c devmgr.c net.c fatfs.c pkg.c ai_tools.c accounts.c image.c diskmgmt.c installer.c registry.c crypto.c x509.c tls.c rootcerts.c http.c linux.c xz.c dpkg.c secrets.c ai_online.c print.c tor.c windows.c layers.c reset.c ai_memory.c ai_history.c
+           platform.c syscall.c vfs.c font8x16.c vmm.c governor.c usermode.c block.c diskfs.c devmgr.c net.c fatfs.c iso9660.c pkg.c ai_tools.c accounts.c image.c peripherals.c diskmgmt.c installer.c registry.c crypto.c x509.c tls.c rootcerts.c http.c linux.c xz.c dpkg.c secrets.c ai_online.c print.c tor.c windows.c layers.c reset.c ai_memory.c ai_history.c
 S_SRCS  := context_switch.S interrupts.S
 
 C_OBJS  := $(C_SRCS:.c=.o)

@@ -257,13 +257,29 @@ static fb_clip_t g_clip;
 static inline void copy32(uint32_t *dst, const uint32_t *src, size_t n);
 static uint8_t g_lut[3][256];
 static int g_filter_on = 0;
+/* Accessibility colour filter (Settings > Accessibility > Colour filters):
+ * a 3x3 colour matrix, then optional inversion, before the LUT above.
+ * g_cm[out][in][v] = matrix[out][in] * v * 1024. */
+static int g_cmode = 0, g_cinvert = 0, g_cmatrix = 0;
+static int32_t g_cm[3][3][256];
+static int g_lut_on = 0, g_lut_set = 0;
+
+static inline uint8_t clamp255(int32_t v) { return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v; }
 
 static void copy_filtered(uint32_t *dst, const uint32_t *src, size_t n)
 {
     if (!g_filter_on) { copy32(dst, src, n); return; }
     for (size_t i = 0; i < n; i++) {
         uint32_t p = src[i];
-        dst[i] = ((uint32_t)g_lut[0][(p >> 16) & 255] << 16) | ((uint32_t)g_lut[1][(p >> 8) & 255] << 8) | g_lut[2][p & 255];
+        int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
+        if (g_cmatrix) {
+            int nr = clamp255((g_cm[0][0][r] + g_cm[0][1][g] + g_cm[0][2][b]) >> 10);
+            int ng = clamp255((g_cm[1][0][r] + g_cm[1][1][g] + g_cm[1][2][b]) >> 10);
+            int nb = clamp255((g_cm[2][0][r] + g_cm[2][1][g] + g_cm[2][2][b]) >> 10);
+            r = nr; g = ng; b = nb;
+        }
+        if (g_cinvert) { r = 255 - r; g = 255 - g; b = 255 - b; }
+        dst[i] = ((uint32_t)g_lut[0][r] << 16) | ((uint32_t)g_lut[1][g] << 8) | g_lut[2][b];
     }
 }
 
@@ -862,8 +878,40 @@ void fb_set_color_filter(int brightness, int warmth)
     for (int c = 0; c < 3; c++)
         for (int v = 0; v < 256; v++)
             g_lut[c][v] = (uint8_t)(v * gain[c] / 100 * brightness / 100);
-    g_filter_on = brightness < 100 || warmth > 0;
+    g_lut_on = brightness < 100 || warmth > 0;
+    g_lut_set = 1;
+    g_filter_on = g_lut_on || g_cmode;
 }
+
+/* Colour filters for people who see colour differently, or need less of it:
+ * 0 off, 1 greyscale, 2 inverted, 3 greyscale inverted, 4 red-green (green
+ * weak, deuteranopia), 5 red-green (red weak, protanopia), 6 blue-yellow
+ * (tritanopia). 4-6 move the colour differences a person cannot see into
+ * ones they can (daltonisation: Machado 2009 simulation, error shifted to
+ * the channels still seen). */
+void fb_set_color_mode(int mode)
+{
+    static const int16_t mx[7][3][3] = {
+        { { 1024, 0, 0 }, { 0, 1024, 0 }, { 0, 0, 1024 } },
+        { { 306, 601, 117 }, { 306, 601, 117 }, { 306, 601, 117 } },
+        { { 1024, 0, 0 }, { 0, 1024, 0 }, { 0, 0, 1024 } },
+        { { 306, 601, 117 }, { 306, 601, 117 }, { 306, 601, 117 } },
+        { { 1024, 0, 0 }, { 167, 742, 115 }, { 466, -661, 1219 } },
+        { { 1024, 0, 0 }, { 491, 488, 45 }, { 612, -705, 1117 } },
+        { { 759, -417, 682 }, { 77, 599, 348 }, { 0, 0, 1024 } },
+    };
+    if (mode < 0 || mode > 6) mode = 0;
+    if (!g_lut_set) fb_set_color_filter(100, 0);       /* the LUT starts as no change */
+    g_cmode = mode;
+    g_cinvert = mode == 2 || mode == 3;
+    g_cmatrix = mode == 1 || mode >= 3;
+    for (int o = 0; o < 3; o++)
+        for (int c = 0; c < 3; c++)
+            for (int v = 0; v < 256; v++) g_cm[o][c][v] = (int32_t)mx[mode][o][c] * v;
+    g_filter_on = g_lut_on || g_cmode;
+}
+
+int fb_color_mode(void) { return g_cmode; }
 
 /* Resolutions the Bochs/QEMU display adapter can switch to. Hardware that
  * only has the firmware (GOP) framebuffer keeps the mode it booted with. */

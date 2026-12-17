@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Writes kernel/builtin_keys.h from .env: the online-model API keys that ship
-inside JARVIS OS, so the AI works out of the box without each owner pasting
-a key. An account's own key (Settings) still wins over a built-in one.
+Writes kernel/builtin_keys.h from .env: the Gemini key that ships inside
+Kryzen OS for its online controller. Other provider keys are never bundled.
+An account's own Gemini key (Settings) still wins over the built-in one.
 
-.env names: OPENAI_API_KEY, GOOGLE_API_KEY (or GEMINI_API_KEY), GROQ_API_KEY.
-Without .env the header has no keys and owners enter their own.
+.env name: GOOGLE_API_KEY or GEMINI_API_KEY. Without .env the header has no
+key and owners enter their own.
 
 The keys are masked (XOR with random bytes) so they are not plain text in the
 kernel image. That only hides them from a casual look: anyone with the image
@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-NAMES = [("openai", ["OPENAI_API_KEY"]), ("google", ["GOOGLE_API_KEY", "GEMINI_API_KEY"]), ("groq", ["GROQ_API_KEY"])]
+NAMES = [("google", ["GOOGLE_API_KEY", "GEMINI_API_KEY"])]
 
 
 def read_env(path: Path) -> dict:
@@ -39,6 +39,8 @@ def decode(header: str) -> dict | None:
     """The keys inside an existing header, to skip rewriting it (and rebuilding)."""
     try:
         lines = header.splitlines()
+        if any("BUILTIN_KEY_OPENAI[]" in line or "BUILTIN_KEY_GROQ[]" in line for line in lines):
+            return None
         mask = [int(x) for x in next(l for l in lines if "BUILTIN_MASK" in l).split("{")[1].split("}")[0].split(",")]
         keys = {}
         for p, _ in NAMES:

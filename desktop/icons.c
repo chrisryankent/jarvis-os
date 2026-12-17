@@ -12,6 +12,13 @@
 #include "ui.h"
 #include <string.h>
 
+uint32_t ui_monochrome_color(uint32_t color)
+{
+    /* Keep each app's real icon colours. Accessibility filters are applied
+     * once to the framebuffer by prefs_apply_display(), not to every icon. */
+    return color;
+}
+
 /* ---- Grid helpers -------------------------------------------------------- */
 typedef struct { int x, y, size; } ic_t;
 
@@ -28,23 +35,27 @@ static int ic_len(const ic_t *c, int v)
 
 static void ic_rect(const ic_t *c, int gx, int gy, int gw, int gh, uint32_t col)
 {
+    col = ui_monochrome_color(col);
     fb_fill_rect(c->x + ic_s(c, gx), c->y + ic_s(c, gy),
                  ic_len(c, gw), ic_len(c, gh), col);
 }
 
 static void ic_rr(const ic_t *c, int gx, int gy, int gw, int gh, int gr, uint32_t col)
 {
+    col = ui_monochrome_color(col);
     fb_fill_rounded_rect(c->x + ic_s(c, gx), c->y + ic_s(c, gy),
                          ic_len(c, gw), ic_len(c, gh), ic_s(c, gr), col);
 }
 
 static void ic_circle(const ic_t *c, int gx, int gy, int gr, uint32_t col)
 {
+    col = ui_monochrome_color(col);
     fb_fill_circle(c->x + ic_s(c, gx), c->y + ic_s(c, gy), ic_len(c, gr), col);
 }
 
 static void ic_ring(const ic_t *c, int gx, int gy, int gro, int gri, uint32_t col)
 {
+    col = ui_monochrome_color(col);
     int ro = ic_len(c, gro), ri = ic_s(c, gri);
     if (ri >= ro) ri = ro - 1;
     fb_fill_ring(c->x + ic_s(c, gx), c->y + ic_s(c, gy), ro, ri, col);
@@ -52,6 +63,7 @@ static void ic_ring(const ic_t *c, int gx, int gy, int gro, int gri, uint32_t co
 
 static void ic_line(const ic_t *c, int gx0, int gy0, int gx1, int gy1, uint32_t col)
 {
+    col = ui_monochrome_color(col);
     int x0 = c->x + ic_s(c, gx0), y0 = c->y + ic_s(c, gy0);
     int x1 = c->x + ic_s(c, gx1), y1 = c->y + ic_s(c, gy1);
     int thick = c->size >= 32 ? 3 : (c->size >= 20 ? 2 : 1);
@@ -72,7 +84,7 @@ void icon_kryzen_logo(int x, int y, int size)
         { 95, 94 }, { 68, 94 }, { 40, 62 }, { 34, 69 }, { 34, 94 }, { 12, 94 },
     };
     int w16 = size >= 64 ? size * 16 / 22 : size >= 28 ? 32 : 24;
-    uint32_t top = UI_NEON_CYAN, bot = UI_NEON_VIOLET;
+    uint32_t top = ui_monochrome_color(UI_NEON_CYAN), bot = ui_monochrome_color(UI_NEON_VIOLET);
     if (theme_get_mode() == THEME_HIGH_CONTRAST) top = bot = 0x00FFFF00;
     for (int pass = 0; pass < 2; pass++) {
         /* pass 0: the outline; pass 1: the inner echo line (large sizes) */
@@ -97,15 +109,15 @@ void ui_orb(int cx, int cy, int r, int level)
 {
     if (r < 4) r = 4;
     int glow = r / 3 + level * r / 260;
-    fb_glow_circle(cx, cy, r, glow, UI_NEON_CYAN, 70);
-    fb_fill_circle(cx, cy, r, 0x00081A2E);
-    fb_draw_arc(cx, cy, r, r >= 20 ? 3 : 2, 0, 360, UI_NEON_CYAN, 255);
+    fb_glow_circle(cx, cy, r, glow, 0x00D8D8D8, 35);
+    fb_fill_circle(cx, cy, r, 0x00191919);
+    fb_draw_arc(cx, cy, r, r >= 20 ? 3 : 2, 0, 360, 0x00E8E8E8, 255);
     if (r >= 14) {
-        fb_draw_arc(cx, cy, r * 76 / 100, r >= 24 ? 2 : 1, 200, 250, 0x0049C8F0, 220);
-        fb_draw_arc(cx, cy, r * 76 / 100, r >= 24 ? 2 : 1, 100, 80, UI_NEON_VIOLET, 220);
+        fb_draw_arc(cx, cy, r * 76 / 100, r >= 24 ? 2 : 1, 200, 250, 0x00B8B8B8, 220);
+        fb_draw_arc(cx, cy, r * 76 / 100, r >= 24 ? 2 : 1, 100, 80, 0x008C8C8C, 220);
     }
-    fb_glow_circle(cx, cy, r * 30 / 100, r * 30 / 100, 0x0040D8FF, 235);
-    fb_fill_circle(cx, cy, r * 16 / 100 > 1 ? r * 16 / 100 : 2, 0x00E8FCFF);
+    fb_glow_circle(cx, cy, r * 30 / 100, r * 30 / 100, 0x00E0E0E0, 80);
+    fb_fill_circle(cx, cy, r * 16 / 100 > 1 ? r * 16 / 100 : 2, 0x00F8F8F8);
 }
 
 void icon_draw(icon_id_t icon, int x, int y, int size)
@@ -248,6 +260,15 @@ void icon_draw(icon_id_t icon, int x, int y, int size)
         ic_rect(&c, 4, 16, 16, 2, 0x002E8B57);
         break;
 
+    case ICON_CAMERA:
+        ic_rr(&c, 2, 6, 20, 14, 3, 0x003F5668);
+        ic_rr(&c, 7, 3, 8, 4, 2, 0x006C8496);
+        ic_circle(&c, 12, 13, 6, 0x00DCE8F0);
+        ic_circle(&c, 12, 13, 4, 0x002F6FD0);
+        ic_circle(&c, 12, 13, 2, 0x00131D2C);
+        ic_circle(&c, 18, 9, 1, 0x00F2C94C);
+        break;
+
     case ICON_REGEDIT:                                  /* blue cubes, like regedit */
         ic_rr(&c, 3, 11, 9, 9, 1, 0x002F6FD0);
         ic_rr(&c, 12, 11, 9, 9, 1, 0x003A8EE8);
@@ -264,6 +285,16 @@ void icon_draw(icon_id_t icon, int x, int y, int size)
         ic_rect(&c, 4, 11, 16, 1, 0x00D0E8FF);
         ic_rect(&c, 11, 4, 2, 16, 0x00D0E8FF);
         ic_ring(&c, 12, 12, 5, 4, 0x00D0E8FF);
+        break;
+
+    case ICON_CONTROL:                                  /* a panel of sliders */
+        ic_rr(&c, 2, 3, 20, 18, 3, 0x00174A9E);
+        ic_rr(&c, 3, 4, 18, 16, 2, 0x002B6CD9);
+        for (int k = 0; k < 3; k++) {
+            int kx = k == 0 ? 15 : k == 1 ? 8 : 12;
+            ic_rect(&c, 6, 7 + k * 5, 12, 2, 0x00A8C8F0);
+            ic_circle(&c, kx, 8 + k * 5, 2, 0x00FFFFFF);
+        }
         break;
 
     case ICON_CLOCK:
@@ -355,6 +386,8 @@ static void gl_arc(const ic_t *c, int gx2, int gy2, int gr2, int start, int swee
 
 void glyph_draw(glyph_id_t glyph, int x, int y, int size, uint32_t fg, uint32_t bg)
 {
+    fg = ui_monochrome_color(fg);
+    bg = ui_monochrome_color(bg);
     ic_t c = { x, y, size };
 
     switch (glyph) {
@@ -612,6 +645,37 @@ void ui_text_fit(int x, int y, int max_w, const char *text, uint32_t fg)
     while (n > 0 && fb_text_width_n(text, n) + ell > max_w) n--;
     int end = fb_text_n(x, y, text, n, fg, FONT_UI);
     fb_draw_text(end, y, SYM_ELLIPSIS, fg);
+}
+
+/* An icon's name under it: centred in `w`, on up to two lines broken at a
+ * space ("LibreOffice" / "Writer"), the last line cut with an ellipsis when
+ * it still does not fit. Returns the number of lines drawn. */
+int ui_text_label2(int x, int y, int w, const char *text, uint32_t fg)
+{
+    if (!text || !*text || w <= 8) return 0;
+    if (fb_text_width(text) <= w) { ui_text_center(x, y, w, text, fg); return 1; }
+    int len = (int)strlen(text), cut = -1;
+    for (int i = 1; i < len; i++)                       /* the last space that keeps line one inside w */
+        if (text[i] == ' ' && fb_text_width_n(text, i) <= w) cut = i;
+    if (cut < 0) {                                      /* one long word */
+        int ell = fb_text_width(SYM_ELLIPSIS), n = len;
+        while (n > 1 && fb_text_width_n(text, n) + ell > w) n--;
+        int tw = fb_text_width_n(text, n) + ell;
+        int end = fb_text_n(x + (w - tw) / 2, y, text, n, fg, FONT_UI);
+        fb_draw_text(end, y, SYM_ELLIPSIS, fg);
+        return 1;
+    }
+    int lw = fb_text_width_n(text, cut);
+    fb_text_n(x + (w - lw) / 2, y, text, cut, fg, FONT_UI);
+    const char *rest = text + cut;
+    while (*rest == ' ') rest++;
+    if (fb_text_width(rest) <= w) { ui_text_center(x, y + 16, w, rest, fg); return 2; }
+    int ell = fb_text_width(SYM_ELLIPSIS), n = (int)strlen(rest);
+    while (n > 1 && fb_text_width_n(rest, n) + ell > w) n--;
+    int tw = fb_text_width_n(rest, n) + ell;
+    int end = fb_text_n(x + (w - tw) / 2, y + 16, rest, n, fg, FONT_UI);
+    fb_draw_text(end, y + 16, SYM_ELLIPSIS, fg);
+    return 2;
 }
 
 void ui_button(int x, int y, int w, int h, const char *label,

@@ -12,6 +12,8 @@
 #include "../kernel/kernel.h"
 #include <string.h>
 
+void wayland_focus_window(wm_window_t *win);
+
 wm_context_t g_wm_ctx = {};
 
 #define WM_MIN_W 260
@@ -104,6 +106,7 @@ wm_window_t *wm_create_window(const char *title, int x, int y, int w, int h,
 
     wm_link_front(win);
     g_wm_ctx.focused = win;
+    wayland_focus_window(win);
     desktop_invalidate();
     return win;
 }
@@ -120,7 +123,10 @@ void wm_destroy_window(wm_window_t *win)
     }
     if (g_wm_ctx.capture == win)      g_wm_ctx.capture = NULL;
     if (g_wm_ctx.hover_window == win) g_wm_ctx.hover_window = NULL;
-    if (g_wm_ctx.focused == win)      g_wm_ctx.focused = wm_top_visible(NULL);
+    if (g_wm_ctx.focused == win) {
+        g_wm_ctx.focused = wm_top_visible(NULL);
+        wayland_focus_window(g_wm_ctx.focused);
+    }
 
     kfree(win);
     desktop_invalidate();
@@ -163,6 +169,7 @@ void wm_set_focused(wm_window_t *win)
         wm_raise_window(win);
     }
     g_wm_ctx.focused = win;
+    wayland_focus_window(win);
     desktop_invalidate();
 }
 
@@ -177,6 +184,7 @@ void wm_set_minimized(wm_window_t *win, int minimized)
     win->minimized = 1;
     if (g_wm_ctx.focused == win)
         g_wm_ctx.focused = wm_top_visible(win);
+    if (g_wm_ctx.focused != win) wayland_focus_window(g_wm_ctx.focused);
     if (g_wm_ctx.capture == win)
         g_wm_ctx.capture = NULL;
     desktop_invalidate();
@@ -187,6 +195,7 @@ void wm_minimize_all(void)
     for (wm_window_t *win = g_wm_ctx.windows_head; win; win = win->next)
         win->minimized = 1;
     g_wm_ctx.focused = NULL;
+    wayland_focus_window(NULL);
     g_wm_ctx.capture = NULL;
     desktop_invalidate();
 }
@@ -338,6 +347,7 @@ static int wm_hit_test_edge(wm_window_t *win, int x, int y)
 /* ---- Snapping ------------------------------------------------------------ */
 static wm_window_state_t wm_snap_zone(int x, int y)
 {
+    if (!setting_get_int("snap_windows", 1)) return WIN_STATE_NORMAL;     /* Settings > System > Multitasking */
     if (y <= g_wm_ctx.work_y + 1)                       return WIN_STATE_MAXIMIZED;
     if (x <= g_wm_ctx.work_x + 1)                       return WIN_STATE_SNAPPED_HALF_LEFT;
     if (x >= g_wm_ctx.work_x + g_wm_ctx.work_w - 2)     return WIN_STATE_SNAPPED_HALF_RIGHT;
@@ -488,7 +498,8 @@ int wm_handle_mouse_move(int x, int y)
     return 0;
 }
 
-#define WM_DOUBLE_CLICK_TICKS 50    /* 500 ms at 100 Hz */
+int ui_double_click_ticks(void);    /* desktop/sysutil.c: Control Panel > Mouse */
+#define WM_DOUBLE_CLICK_TICKS ((uint32_t)ui_double_click_ticks())
 #define WM_DOUBLE_CLICK_DIST  6
 
 int wm_handle_mouse_click(int x, int y, int button)
@@ -500,6 +511,7 @@ int wm_handle_mouse_click(int x, int y, int button)
     if (!win) {
         if (g_wm_ctx.focused) {
             g_wm_ctx.focused = NULL;
+            wayland_focus_window(NULL);
             desktop_invalidate();
         }
         return 0;

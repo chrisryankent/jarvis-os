@@ -684,7 +684,7 @@ int dm_create_gpt_layout(int dev, uint64_t efi_size_mb,
         snprintf(err, n, "the selected disk is too small for a Kryzen installation");
         return -1;
     }
-    if (efi_size_mb < 256 || efi_size_mb > 2048) efi_size_mb = 512;
+    if (efi_size_mb < 256 || efi_size_mb > 8192) efi_size_mb = 2048;
     /* 1 MiB BIOS boot partition first, so the same disk starts on legacy
      * BIOS firmware as well as on UEFI. */
     uint64_t bs = 2048, bn = 2048;
@@ -808,7 +808,7 @@ int dm_create_gpt_layout_in_gap(int dev, uint64_t gap_start, uint64_t gap_end,
         snprintf(err, n, "the selected disk is too small for a Kryzen installation");
         return -1;
     }
-    if (efi_size_mb < 256 || efi_size_mb > 2048) efi_size_mb = 512;
+    if (efi_size_mb < 256 || efi_size_mb > 8192) efi_size_mb = 2048;
     if (data_size_mb < 1024 || data_size_mb > 65536) {
         snprintf(err, n, "Kryzen data volumes must be between 1 GB and 64 GB");
         return -1;

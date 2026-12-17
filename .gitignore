@@ -106,3 +106,6 @@ user/*.elf
 storage/
 tools/kokoro-venv/
 tools/online-venv/
+
+# What tools/ollama/setup.sh last created in Ollama (absolute paths of this machine)
+/tools/ollama/Modelfile.last

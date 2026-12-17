@@ -770,7 +770,7 @@ static void fx_open_entry(fx_file_entry_t *e)
         apps_store_show_install(e->path);
         break;
     case KIND_PROGRAM:
-        desktop_app_launch(desktop_app_find("Terminal"));
+        desktop_app_launch_new(desktop_app_find("Terminal"));
         if (!user_exec(e->path)) fx_toast("Run", "The program could not be started.");
         break;
     case KIND_AUDIO: case KIND_MODEL:
@@ -1212,10 +1212,35 @@ enum {
     C_VIEW_MENU, C_VIEW_DETAILS, C_VIEW_LIST, C_VIEW_TILES, C_VIEW_CONTENT,
     C_ICON_SMALL, C_ICON_MEDIUM, C_ICON_LARGE, C_ICON_XLARGE,
     C_TOGGLE_PREVIEW, C_TOGGLE_INFO, C_TOGGLE_CHECKBOXES, C_TOGGLE_COMPACT, C_UNDO, C_REDO,
-    C_FOLDER_OPTIONS,
+    C_FOLDER_OPTIONS, C_RUN_ADMIN, C_OPEN_WITH_MENU, C_OPEN_WITH_APP_BASE = 6000,
 };
 
 static void fx_do_command(int id, void *ctx);
+static char fx_open_with_path[FX_PATH_LEN];
+static char fx_open_with_names[24][64];
+static int fx_open_with_count;
+static int fx_open_with_x, fx_open_with_y;
+
+static void fx_open_with_menu(void)
+{
+    ui_menu_item_t items[24];
+    int total = shell_open_with_count(fx_open_with_path);
+    if (total > 23) total = 23;
+    fx_open_with_count = 0;
+    for (int i = 0; i < total; i++) {
+        char name[64];
+        if (shell_open_with_at(fx_open_with_path, i, name, sizeof(name)) < 0) continue;
+        snprintf(fx_open_with_names[fx_open_with_count], sizeof(fx_open_with_names[0]), "%s", name);
+        items[fx_open_with_count] = (ui_menu_item_t){ fx_open_with_names[fx_open_with_count], C_OPEN_WITH_APP_BASE + fx_open_with_count, 0, 0 };
+        fx_open_with_count++;
+    }
+    if (!fx_open_with_count) {
+        items[0] = (ui_menu_item_t){ "No installed compatible apps", C_OPEN_WITH_APP_BASE, 1, 0 };
+        ui_menu_open(fx_open_with_x, fx_open_with_y, items, 1, fx_do_command, NULL);
+        return;
+    }
+    ui_menu_open(fx_open_with_x, fx_open_with_y, items, fx_open_with_count, fx_do_command, NULL);
+}
 
 static int fx_linux_start(char **argv, int argc, const char *tool)
 {
@@ -1399,6 +1424,11 @@ static void fx_do_command(int id, void *ctx)
     case C_EMPTY:      file_explorer_empty_trash(); break;
     case C_REFRESH:    fx_reload(NULL); break;
     case C_OPEN: case C_INSTALL: case C_RUN: fx_open_entry(e); break;
+    case C_OPEN_WITH_MENU: fx_open_with_menu(); break;
+    case C_RUN_ADMIN:
+        if (e && lxapps_launcher_run_as_admin(e->path) != 0)
+            fx_toast("Run as administrator", "This installed Linux app could not be started as root.");
+        break;
     case C_PROPS:
         if (fx_at_thispc()) break;
         snprintf(FX.props_path, sizeof(FX.props_path), "%s", e ? e->path : FX.path);
@@ -1429,7 +1459,7 @@ static void fx_do_command(int id, void *ctx)
     case C_REDO: fx_history_redo(); break;
     case C_OPEN_TERMINAL:
         shell_change_directory(e && e->is_dir ? e->path : FX.path);
-        desktop_app_launch(desktop_app_find("Terminal"));
+        desktop_app_launch_new(desktop_app_find("Terminal"));
         break;
     case C_NEW_MENU: case C_SORT_MENU: case C_MORE_MENU: fx_open_dropdown(id); break;
     case C_BOOKMARK:
@@ -1461,6 +1491,10 @@ static void fx_do_command(int id, void *ctx)
         for (int i = FX.shown_count - 1; i >= 0; i--) if (FX.selected_items[i]) { FX.selected = i; break; }
         break;
     case C_ICON_SIZE: FX.icon_size = (FX.icon_size + 1) % 4; FX.scroll = 0; fx_settings_save(); break;
+    }
+    if (id >= C_OPEN_WITH_APP_BASE && id < C_OPEN_WITH_APP_BASE + fx_open_with_count) {
+        int i = id - C_OPEN_WITH_APP_BASE;
+        shell_open_path_with(fx_open_with_path, fx_open_with_names[i]);
     }
     desktop_invalidate();
 }
@@ -1508,14 +1542,21 @@ static void fx_context_menu(int sx, int sy)
         items[n++] = (ui_menu_item_t){ "Delete permanently", C_DELETE, 0, 0 };
         items[n++] = (ui_menu_item_t){ "Properties", C_PROPS, 0, 1 };
     } else if (e) {
+        snprintf(fx_open_with_path, sizeof(fx_open_with_path), "%s", e->path);
+        fx_open_with_x = sx + 22;
+        fx_open_with_y = sy + 26;
         items[n++] = (ui_menu_item_t){ e->kind == KIND_PACKAGE ? "Install" : e->kind == KIND_PROGRAM ? "Run" : "Open",
                                        C_OPEN, 0, 0 };
+        if (!e->is_dir && user_is_admin() && lxapps_launcher_can_run_as_admin(e->path))
+            items[n++] = (ui_menu_item_t){ "Run as administrator", C_RUN_ADMIN, 0, 1 };
         items[n++] = (ui_menu_item_t){ "Cut", C_CUT, ro, 1 };
         items[n++] = (ui_menu_item_t){ "Copy", C_COPY, 0, 0 };
         items[n++] = (ui_menu_item_t){ "Paste", C_PASTE, noclip || ro, 0 };
         items[n++] = (ui_menu_item_t){ fx_selection_count() > 1 ? "Batch rename" : "Rename", C_RENAME, ro, 1 };
         items[n++] = (ui_menu_item_t){ "Delete", C_DELETE, ro, 0 };
         items[n++] = (ui_menu_item_t){ "Properties", C_PROPS, 0, 1 };
+        if (!e->is_dir)
+            items[n++] = (ui_menu_item_t){ "Open with...", C_OPEN_WITH_MENU, shell_open_with_count(e->path) == 0, 1 };
         if (!e->is_dir && (fx_ext_is(e->name, "zip") || fx_ext_is(e->name, "tar") || fx_ext_is(e->name, "tgz") || fx_ext_is(e->name, "gz")))
             items[n++] = (ui_menu_item_t){ "Extract here", C_EXTRACT, 0, 1 };
         if (e->is_dir) items[n++] = (ui_menu_item_t){ fx_bookmark_find(e->path) >= 0 ? "Unpin folder" : "Pin folder", C_BOOKMARK, 0, 1 };
@@ -2472,7 +2513,7 @@ void explorer_event_callback(wm_window_t *win, wm_input_event_t *event)
             return;
         }
         if (button != 1) return;
-        int dbl = idx >= 0 && idx == FX.last_click_idx && event->timestamp - FX.last_click_tick <= 50;
+        int dbl = idx >= 0 && idx == FX.last_click_idx && event->timestamp - FX.last_click_tick <= (uint32_t)ui_double_click_ticks();
         FX.last_click_idx = dbl ? -1 : idx;
         FX.last_click_tick = event->timestamp;
         int checkbox = 0;
@@ -2696,6 +2737,43 @@ void file_explorer_open_new_window(const char *path)
     fx_new_window_at(target);
 }
 
+void file_explorer_open_location(const char *path)
+{
+    if (!path || !path[0]) return;
+    char file[FX_PATH_LEN], dir[FX_PATH_LEN];
+    snprintf(file, sizeof(file), "%s", path);
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (!slash) return;
+    if (slash == dir) slash[1] = 0;
+    else *slash = 0;
+    if (!vfs_is_dir(dir)) return;
+    fx_new_window_at(dir);
+    int app = desktop_app_find("Files");
+    fx_state_t *state = fx_find_state(desktop_app_active_window(app));
+    if (!state) return;
+    fx_context = state;
+    const char *base = strrchr(file, '/');
+    base = base ? base + 1 : file;
+    for (int i = 0; i < FX.shown_count; i++)
+        if (!strcmp(FX.all[FX.shown[i]].name, base)) { fx_selection_only(i); break; }
+    desktop_invalidate();
+}
+
+void file_explorer_show_properties(const char *path)
+{
+    if (!path || !vfs_exists(path)) return;
+    file_explorer_open_location(path);
+    int app = desktop_app_find("Files");
+    fx_state_t *state = fx_find_state(desktop_app_active_window(app));
+    if (!state) return;
+    fx_context = state;
+    snprintf(FX.props_path, sizeof(FX.props_path), "%s", path);
+    FX.props_open = 1;
+    wm_set_focused(FX.window);
+    desktop_invalidate();
+}
+
 int file_explorer_operation(const char *operation, const char *path, const char *to,
                             const char *name, const char *format, char *out, size_t n)
 {
@@ -2781,7 +2859,7 @@ int file_explorer_operation(const char *operation, const char *path, const char 
     }
     if (!strcmp(operation, "open")) {
         if (!path || (!vfs_exists(path) && !vfs_is_dir(path))) goto failed;
-        if (vfs_is_dir(path)) { desktop_app_launch(desktop_app_find("Files")); file_explorer_navigate_to(path); }
+        if (vfs_is_dir(path)) file_explorer_open_new_window(path);
         else shell_open_path(path);
         snprintf(out, n, "Opened %s.", path);
         return 0;
@@ -2814,4 +2892,23 @@ failed:
     snprintf(out, n, "error: %s failed for %s%s%s; check the path, filesystem support, and write access.",
              operation, path ? path : "(no path)", to ? " -> " : "", to ? to : "");
     return -1;
+}
+
+/* Control Panel > File Explorer Options wrote new options to the registry:
+ * every open Files window takes them (each keeps its own view and icon size;
+ * the default view is for new windows). */
+void file_explorer_settings_changed(void)
+{
+    fx_state_t *saved = fx_context;
+    for (int i = 0; i < FX_INSTANCE_MAX; i++) {
+        fx_state_t *state = &fx_instances[i];
+        if (!state->used) continue;
+        int hidden = state->show_hidden, view = state->view, icon_size = state->icon_size;
+        fx_settings_load(state);
+        state->view = view;
+        state->icon_size = icon_size;
+        if (hidden != state->show_hidden) { fx_context = state; fx_load_folder(); }
+    }
+    fx_context = saved;
+    desktop_invalidate();
 }

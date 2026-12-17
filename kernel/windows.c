@@ -8,8 +8,8 @@
  * does not reimplement Windows: it runs Wine, the Windows program layer from
  * Debian (apt install wine64), on top of the Linux layer (kernel/linux.c).
  * Wine turns the Windows calls a program makes into the Linux calls this
- * kernel already answers, and the program's windows go to Debian's X server,
- * shown by Linux display (apps/linuxdisplay.c).
+ * kernel already answers. Wine's Wayland driver connects each application
+ * surface to Kryzen's shared compositor and native window manager.
  *
  * Three pieces, in this order:
  *   1. apt installs wine64 and its fonts (several hundred megabytes).
@@ -38,7 +38,6 @@
 #define WIN_PROGRESS   "/kryzen/linux/var/log/kryzen-windows-progress"
 #define WIN_RUN_LOG    "/kryzen/linux/var/log/kryzen-windows-run.log"
 #define WIN_SETUP      "/kryzen/linux/usr/local/sbin/kryzen-setup-windows"
-#define WIN_X11_PORT   6001                                      /* the X server of apps/linuxdisplay.c */
 
 /* Case-insensitive compare, for file name endings and program names. */
 static int win_same(const char *a, const char *b)
@@ -51,8 +50,23 @@ static int win_same(const char *a, const char *b)
     return !*a && !*b;
 }
 
-static uint32_t g_win_worker, g_win_pid, g_win_launcher;
-static char g_win_exe[512];                                      /* the program the launcher starts */
+static uint32_t g_win_worker;
+#define WIN_RUNS 8
+typedef struct {
+    int used, active, group;
+    char exe[512];
+    uint32_t pid, launcher;
+} win_run_t;
+static win_run_t g_win_runs[WIN_RUNS];
+
+static void win_launcher_0(void); static void win_launcher_1(void);
+static void win_launcher_2(void); static void win_launcher_3(void);
+static void win_launcher_4(void); static void win_launcher_5(void);
+static void win_launcher_6(void); static void win_launcher_7(void);
+static void (*const win_launchers[WIN_RUNS])(void) = {
+    win_launcher_0, win_launcher_1, win_launcher_2, win_launcher_3,
+    win_launcher_4, win_launcher_5, win_launcher_6, win_launcher_7
+};
 
 static void win_say(const char *line)
 {
@@ -134,20 +148,22 @@ int windows_installed(void)
 
 /* The environment every Wine process runs in. `extra` (may be NULL) is one
  * more variable, e.g. the program to start. */
-static int win_env(const char **env, int max, const char *extra)
+static int win_env(const char **env, int max, const char *extra, const char *display)
 {
     static const char *const base[] = {
         "HOME=/home/owner", "USER=owner", "LOGNAME=owner",
-        "PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
+        "PATH=/opt/wine-stable/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
         "LANG=C.UTF-8", "WINEPREFIX=" WIN_PREFIX_LX, "WINEARCH=win64",
         /* no download prompts for Microsoft's .NET or its HTML engine: Wine's
          * own replacements are used instead (they need no network) */
         "WINEDLLOVERRIDES=mscoree=d;mshtml=d",
         "WINEDEBUG=-all",                                   /* quiet: the run log is for the owner, not for Wine's authors */
-        "DISPLAY=127.0.0.1:1", "GDK_BACKEND=x11", "MOZ_ENABLE_WAYLAND=0",
+        "XDG_RUNTIME_DIR=/tmp",
+        "XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=Kryzen",
     };
     int n = 0;
     for (size_t i = 0; i < sizeof(base) / sizeof(base[0]) && n < max; i++) env[n++] = base[i];
+    if (display && n < max) env[n++] = display;
     if (extra && n < max) env[n++] = extra;
     return n;
 }
@@ -161,7 +177,8 @@ static void win_installer(void)
      * downloaded and only drive C: has to be built, which works offline. */
     int have_wine = vfs_exists("/kryzen/linux/usr/lib/wine/wine64") ||
                     vfs_exists("/kryzen/linux/usr/bin/wine64") ||
-                    vfs_exists("/kryzen/linux/usr/bin/wine");
+                    vfs_exists("/kryzen/linux/usr/bin/wine") ||
+                    vfs_exists("/kryzen/linux/opt/wine-stable/bin/wine64");
     if (have_wine) { win_say("Wine came with this system; setting up the Windows drive C:"); goto setup; }
     win_say("Reading the Debian package lists (apt update)");
     char *upd[] = { "apt", "update", NULL };
@@ -178,21 +195,12 @@ static void win_installer(void)
     for (int i = 0; i < 600 && !(pid = dpkg_start(6, apt, "/kryzen/data")); i++) kthread_sleep(100);
     while (pid && proc_exists(pid)) kthread_sleep(50);
 
-    /* the X server the Windows programs draw on */
-    if (!vfs_exists("/kryzen/linux/usr/bin/Xtigervnc")) {
-        win_say("Installing the X server Windows programs draw their windows on (apt)");
-        char *xs[] = { "apt", "install", "-y", "tigervnc-standalone-server", NULL };
-        pid = 0;
-        for (int i = 0; i < 600 && !(pid = dpkg_start(4, xs, "/kryzen/data")); i++) kthread_sleep(100);
-        while (pid && proc_exists(pid)) kthread_sleep(50);
-    }
-
     /* drive C: — as the owner, because Wine keeps it in the owner's folder */
 setup:
     win_say("Setting up the Windows drive C: (wineboot)");
     char *argv[] = { "kryzen-setup-windows", NULL };
     const char *env[20];
-    int envc = win_env(env, 20, NULL);
+    int envc = win_env(env, 20, NULL, "WAYLAND_DISPLAY=wayland-0");
     pid = linux_exec_as(LINUX_OWNER_UID, LINUX_OWNER_UID, WIN_SETUP, 1, argv, "/kryzen/linux", env, envc);
     while (pid && proc_exists(pid)) kthread_sleep(50);
 
@@ -223,7 +231,11 @@ int windows_state(char *msg, size_t n)
         if (!msg[0]) win_last_line(WIN_LOG, msg, n);
         return WIN_INSTALLING;
     }
-    if ((g_win_pid && proc_exists(g_win_pid)) || (g_win_launcher && proc_exists(g_win_launcher))) {
+    int running = 0;
+    for (int i = 0; i < WIN_RUNS; i++)
+        if (g_win_runs[i].active && ((g_win_runs[i].pid && proc_exists(g_win_runs[i].pid)) ||
+                                     (g_win_runs[i].launcher && proc_exists(g_win_runs[i].launcher)))) running = 1;
+    if (running) {
         win_last_line(WIN_RUN_LOG, msg, n);
         return WIN_RUNNING;
     }
@@ -238,59 +250,100 @@ int windows_state(char *msg, size_t n)
 /* ---- running a Windows program ---------------------------------------------
  * The file reaches Wine through the environment, never through the text of a
  * shell command, so no file name can run commands of its own. */
-static void win_launcher(void)
+static void win_launcher_for(win_run_t *run)
 {
-    for (int i = 0; i < 1200 && !linux_listening(WIN_X11_PORT); i++) {
+    for (int i = 0; i < 1200 && run->active && !wayland_ready(); i++) {
         if (i == 20) {
-            const char *w = "Waiting for the Linux display (X server) to start\n";
+            const char *w = "Waiting for Kryzen's shared Wayland compositor\n";
             vfs_append(WIN_RUN_LOG, w, strlen(w));
         }
         kthread_sleep(100);
     }
-    if (!linux_listening(WIN_X11_PORT)) {
-        const char *w = "ERROR: the Linux display did not start, so the program has nowhere to draw\n";
+    if (!run->active) kthread_exit(0);
+    if (!wayland_ready()) {
+        const char *w = "ERROR: Kryzen's shared Wayland compositor is unavailable\n";
         vfs_append(WIN_RUN_LOG, w, strlen(w));
+        run->active = 0; run->launcher = 0;
         kthread_exit(1);
     }
-    char sh[256], wine[200];
-    if (!linux_find_command("sh", sh, sizeof(sh)) || !win_wine(wine, sizeof(wine))) kthread_exit(1);
-    /* .msi goes through Windows' own installer; a Start Menu shortcut through
-     * `start /unix`, which reads where it points; anything else runs directly */
-    const char *dot = strrchr(g_win_exe, '.');
+    char sh[256], wine[200], cmd[700], exe_env[600], wine_env[260], wayland_env[64];
+    if (!linux_find_command("sh", sh, sizeof(sh)) || !win_wine(wine, sizeof(wine))) {
+        run->active = 0; run->launcher = 0; kthread_exit(1);
+    }
+    const char *dot = strrchr(run->exe, '.');
+    int document = dot && (win_same(dot, ".doc") || win_same(dot, ".docx") || win_same(dot, ".odt") ||
+                           win_same(dot, ".rtf") || win_same(dot, ".ott") || win_same(dot, ".xls") ||
+                           win_same(dot, ".xlsx") || win_same(dot, ".ods") || win_same(dot, ".ppt") ||
+                           win_same(dot, ".pptx") || win_same(dot, ".odp"));
     const char *how = dot && win_same(dot, ".msi") ? "\"$KRYZEN_WINE\" msiexec /i \"$KRYZEN_EXE\""
-                    : dot && win_same(dot, ".lnk") ? "\"$KRYZEN_WINE\" start /unix \"$KRYZEN_EXE\""
+                    : (document || (dot && win_same(dot, ".lnk"))) ? "\"$KRYZEN_WINE\" start /unix \"$KRYZEN_EXE\""
                     : "\"$KRYZEN_WINE\" \"$KRYZEN_EXE\"";
-    static char cmd[512];
     snprintf(cmd, sizeof(cmd),
              "cd \"$(dirname \"$KRYZEN_EXE\")\" 2>/dev/null || cd /home/owner; exec %s >> /var/log/kryzen-windows-run.log 2>&1", how);
-    char *argv[] = { "sh", "-c", cmd, NULL };
-    static char exe_env[600], wine_env[260];
-    snprintf(exe_env, sizeof(exe_env), "KRYZEN_EXE=%s", g_win_exe);
+    snprintf(exe_env, sizeof(exe_env), "KRYZEN_EXE=%s", run->exe);
     snprintf(wine_env, sizeof(wine_env), "KRYZEN_WINE=%s", wine);
+    if (run->group > 0)
+        snprintf(wayland_env, sizeof(wayland_env), "WAYLAND_DISPLAY=wayland-app-%d", run->group);
+    else
+        snprintf(wayland_env, sizeof(wayland_env), "WAYLAND_DISPLAY=wayland-0");
+    char *argv[] = { "sh", "-c", cmd, NULL };
     const char *env[24];
-    int envc = win_env(env, 22, exe_env);
+    int envc = win_env(env, 22, exe_env, wayland_env);
     env[envc++] = wine_env;
-    g_win_pid = linux_exec_as(LINUX_OWNER_UID, LINUX_OWNER_UID, sh, 3, argv, "/kryzen/linux", env, envc);
-    while (g_win_pid && proc_exists(g_win_pid)) kthread_sleep(200);
+    run->pid = linux_exec_as(LINUX_OWNER_UID, LINUX_OWNER_UID, sh, 3, argv, "/kryzen/linux", env, envc);
+    while (run->active && run->pid && proc_exists(run->pid)) kthread_sleep(200);
+    run->pid = 0; run->active = 0; run->launcher = 0;
+    desktop_invalidate();
     kthread_exit(0);
+}
+
+#define WIN_LAUNCHER(N) static void win_launcher_##N(void) { win_launcher_for(&g_win_runs[N]); }
+WIN_LAUNCHER(0) WIN_LAUNCHER(1) WIN_LAUNCHER(2) WIN_LAUNCHER(3)
+WIN_LAUNCHER(4) WIN_LAUNCHER(5) WIN_LAUNCHER(6) WIN_LAUNCHER(7)
+
+int windows_run_on_display(const char *path, int display)
+{
+    if (display < 0) display = 0;
+    if (!windows_installed() || !path || !path[0]) return -1;
+    char lx[512];
+    if (!strncmp(path, "/kryzen/linux/", 14)) snprintf(lx, sizeof(lx), "%s", path + 13);
+    else snprintf(lx, sizeof(lx), "%s", path);
+    int slot = -1;
+    uint64_t irq;
+    __asm__ volatile ("pushfq; pop %0; cli" : "=r"(irq) :: "memory");
+    for (int i = 0; i < WIN_RUNS; i++) {
+        if (!g_win_runs[i].active &&
+            (!g_win_runs[i].launcher || !proc_exists(g_win_runs[i].launcher)) &&
+            (!g_win_runs[i].pid || !proc_exists(g_win_runs[i].pid))) {
+            slot = i;
+            g_win_runs[i].used = g_win_runs[i].active = 1;
+            g_win_runs[i].group = display;
+            snprintf(g_win_runs[i].exe, sizeof(g_win_runs[i].exe), "%s", lx);
+            break;
+        }
+    }
+    if (irq & 0x200) __asm__ volatile ("sti");
+    if (slot < 0) return -2;
+    vfs_delete(WIN_RUN_LOG);
+    g_win_runs[slot].launcher = proc_spawn("windows-program", win_launchers[slot], PRIO_USER, 0);
+    if (!g_win_runs[slot].launcher) { g_win_runs[slot].active = 0; return -1; }
+    return 0;
 }
 
 int windows_run(const char *path)
 {
-    if (!windows_installed()) return -1;
-    if (!path || !path[0]) return -1;
-    if (g_win_launcher && proc_exists(g_win_launcher)) return -2;   /* one at a time: wineserver is starting */
-    char lx[512];
-    /* a path inside the Linux layer is given to Wine as Linux programs see it */
-    if (!strncmp(path, "/kryzen/linux/", 14)) snprintf(lx, sizeof(lx), "%s", path + 13);
-    else snprintf(lx, sizeof(lx), "%s", path);
-    snprintf(g_win_exe, sizeof(g_win_exe), "%s", lx);
-    vfs_delete(WIN_RUN_LOG);
-    uint64_t irq;
-    __asm__ volatile ("pushfq; pop %0; cli" : "=r"(irq) :: "memory");
-    g_win_launcher = proc_spawn("windows-program", win_launcher, PRIO_USER, 0);
-    if (irq & 0x200) __asm__ volatile ("sti");
-    return g_win_launcher ? 0 : -1;
+    return windows_run_on_display(path, 1);
+}
+
+void windows_stop_display(int display)
+{
+    for (int i = 0; i < WIN_RUNS; i++) {
+        win_run_t *run = &g_win_runs[i];
+        if (!run->active || run->group != display) continue;
+        run->active = 0;
+        if (run->pid && proc_exists(run->pid)) proc_kill(run->pid);
+        if (run->launcher && proc_exists(run->launcher)) proc_kill(run->launcher);
+    }
 }
 
 /* ---- the installed Windows programs ----------------------------------------

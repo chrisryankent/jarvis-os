@@ -181,7 +181,7 @@ static void qs_click(int hit, int px)
 {
     char msg[96];
     switch (hit) {
-    case 10: desktop_app_launch(desktop_app_find("Settings")); settings_show_page("network"); shell_flyout_close(); break;
+    case 10: settings_show_page("network"); shell_flyout_close(); break;
     case 11: prefs_set("airplane", "toggle", msg, sizeof(msg)); break;
     case 12: prefs_set("night_light", "toggle", msg, sizeof(msg)); break;
     case 13: prefs_set("theme", theme_get_mode() == THEME_DARK ? "light" : "dark", msg, sizeof(msg)); break;
@@ -189,7 +189,7 @@ static void qs_click(int hit, int px)
     case 15: prefs_set("mute", "toggle", msg, sizeof(msg)); break;
     case 20: case 21: g_fly.dragging = hit - 19; qs_set_slider(hit - 20, px); break;
     case 30: { shell_flyout_close(); desktop_invalidate(); char s[160]; desktop_take_screenshot(s, sizeof(s)); break; }
-    case 31: shell_flyout_close(); desktop_app_launch(desktop_app_find("Settings")); break;
+    case 31: shell_flyout_close(); desktop_app_launch_new(desktop_app_find("Settings")); break;
     }
     desktop_invalidate();
 }
@@ -237,8 +237,9 @@ static void cal_draw(int x, int y)
 
     static const char *const wd[7] = { "Su", "Mo", "Tu", "We", "Th", "Fr", "Sa" };
     int cw = (CAL_W - 40) / 7;
-    for (int i = 0; i < 7; i++) ui_text_center(x + 20 + i * cw, y + 142, cw, wd[i], T(TEXT_DIM));
-    int first = weekday_of(g_fly.cal_year, g_fly.cal_month, 1);
+    int mon = setting_get_int("week_starts_monday", 0);         /* Control Panel > Region */
+    for (int i = 0; i < 7; i++) ui_text_center(x + 20 + i * cw, y + 142, cw, wd[(i + mon) % 7], T(TEXT_DIM));
+    int first = (weekday_of(g_fly.cal_year, g_fly.cal_month, 1) + 7 - mon) % 7;
     int nd = days_in(g_fly.cal_month, g_fly.cal_year);
     for (int d = 1; d <= nd; d++) {
         int cell = first + d - 1;

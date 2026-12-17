@@ -8,8 +8,8 @@
  * kernel/windows.c) and lists what is installed in the Windows drive C:, so
  * .exe and .msi files open the way every other file does.
  *
- * Windows programs draw their windows on Debian's X server, shown by Linux
- * display (apps/linuxdisplay.c) — that window opens with them.
+ * Each Windows program gets an independent Kryzen window and private X11
+ * display. Wine translates Windows window and input calls to that display.
  * =============================================================================
  */
 
@@ -19,7 +19,7 @@
 #include <string.h>
 #include <stdio.h>
 
-void linux_display_open(void);
+int windows_app_window_start(const char *path, const char *title);
 
 #define WA_MAX_PROGS 64
 #define WA_BTN_Y     150
@@ -27,7 +27,7 @@ void linux_display_open(void);
 #define WA_ROW_H     30
 #define WA_LIST_Y    (WA_BTN_Y + 50)
 
-static struct {
+typedef struct {
     wm_window_t *window;
     char pending[512];                  /* a file asked for before the layer was installed */
     int  last_state;
@@ -37,7 +37,24 @@ static struct {
     uint64_t listed_at;                 /* when the list was last read (ticks) */
     int  scroll;
     char note[200];
-} g_wa;
+} winapps_state_t;
+
+#define WINAPPS_WINDOW_MAX 8
+static winapps_state_t wa_slots[WINAPPS_WINDOW_MAX];
+static winapps_state_t *wa_current = &wa_slots[0];
+#define g_wa (*wa_current)
+
+static winapps_state_t *wa_state_alloc(void)
+{
+    for (int i = 0; i < WINAPPS_WINDOW_MAX; i++)
+        if (!wa_slots[i].window || !desktop_window_is_open(wa_slots[i].window)) return &wa_slots[i];
+    return NULL;
+}
+
+static void wa_bind_window(wm_window_t *win)
+{
+    if (win && win->user_data) wa_current = (winapps_state_t *)win->user_data;
+}
 
 /* Reads the installed programs out of drive C:, at most every few seconds. */
 static void wa_refresh(int force)
@@ -66,13 +83,12 @@ static void wa_refresh(int force)
 static void wa_start(const char *path)
 {
     if (!path || !path[0]) return;
-    linux_display_open();
-    int r = windows_run(path);
-    if (r == -2) snprintf(g_wa.note, sizeof(g_wa.note), "A Windows program is already starting; wait for it to appear.");
+    int r = windows_app_window_start(path, strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
+    if (r == -2) snprintf(g_wa.note, sizeof(g_wa.note), "All app display slots are in use; close an app window and try again.");
     else if (r != 0) snprintf(g_wa.note, sizeof(g_wa.note), "That program could not be started.");
     else {
         const char *slash = strrchr(path, '/');
-        snprintf(g_wa.note, sizeof(g_wa.note), "Starting %s in Linux display", slash ? slash + 1 : path);
+        snprintf(g_wa.note, sizeof(g_wa.note), "Opening %s in its own Kryzen window", slash ? slash + 1 : path);
     }
     desktop_invalidate();
 }
@@ -105,6 +121,7 @@ static void wa_do(void)
 void winapps_draw_callback(wm_window_t *win, uint32_t *framebuffer)
 {
     (void)framebuffer;
+    wa_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     char msg[200];
@@ -178,6 +195,7 @@ void winapps_draw_callback(wm_window_t *win, uint32_t *framebuffer)
 
 void winapps_event_callback(wm_window_t *win, wm_input_event_t *ev)
 {
+    wa_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     (void)x; (void)y;
@@ -199,14 +217,19 @@ void winapps_event_callback(wm_window_t *win, wm_input_event_t *ev)
 
 wm_window_t *winapps_app_open(int x, int y, int w, int h)
 {
+    winapps_state_t *state = wa_state_alloc();
+    if (!state) return NULL;
+    memset(state, 0, sizeof(*state));
+    wa_current = state;
     wm_window_t *win = wm_create_window("Windows programs", x, y, w, h, WS_DEFAULT,
                                         winapps_draw_callback, winapps_event_callback);
     if (!win) return NULL;
     win->icon = ICON_PROGRAM;
     win->min_w = 520;
     win->min_h = 300;
-    g_wa.window = win;
-    g_wa.last_state = -1;
+    state->window = win;
+    win->user_data = state;
+    state->last_state = -1;
     wa_refresh(1);
     return win;
 }
@@ -215,7 +238,9 @@ wm_window_t *winapps_app_open(int x, int y, int w, int h)
  * layer is there, and waits for it if it is still being installed. */
 void winapps_open_file(const char *path)
 {
-    desktop_app_launch(desktop_app_find("Windows programs"));
+    int app = desktop_app_find("Windows programs");
+    desktop_app_launch_new(app);
+    wa_bind_window(desktop_app_active_window(app));
     if (!path || !path[0]) return;
     int bits = windows_program_bits(path);
     if (bits == 0) {

@@ -14,44 +14,44 @@
 
 static const uint32_t g_palettes[3][TC_COUNT] = {
     [THEME_DARK] = {
-        [TC_ACCENT]         = 0x005CE6FF,
-        [TC_ACCENT_TEXT]    = 0x00032A38,
-        [TC_WINDOW]         = 0x000F1220,
-        [TC_SURFACE]        = 0x00191D30,
-        [TC_HOVER]          = 0x00272C46,
-        [TC_TEXT]           = 0x00E8ECF8,
-        [TC_TEXT_DIM]       = 0x009AA3BF,
-        [TC_BORDER]         = 0x00343A58,
-        [TC_TITLE_ACTIVE]   = 0x00141830,
-        [TC_TITLE_INACTIVE] = 0x000F1220,
-        [TC_TITLE_TEXT]     = 0x00E8ECF8,
-        [TC_TASKBAR]        = 0x000C0F1C,
-        [TC_MENU]           = 0x00171B2C,
-        [TC_WALL_TOP]       = 0x0006081A,
-        [TC_WALL_BOTTOM]    = 0x00161C3B,
-        [TC_INPUT]          = 0x0012162A,
-        [TC_OK]             = 0x003DDC84,
-        [TC_WARN]           = 0x00FFC857,
-        [TC_DANGER]         = 0x00FF6B6B,
+        [TC_ACCENT]         = 0x008B78FF,
+        [TC_ACCENT_TEXT]    = 0x00FFFFFF,
+        [TC_WINDOW]         = 0x00151524,
+        [TC_SURFACE]        = 0x00201F32,
+        [TC_HOVER]          = 0x00312F4B,
+        [TC_TEXT]           = 0x00F2F2F2,
+        [TC_TEXT_DIM]       = 0x00A5A5A5,
+        [TC_BORDER]         = 0x00413D61,
+        [TC_TITLE_ACTIVE]   = 0x001B1A2B,
+        [TC_TITLE_INACTIVE] = 0x00151524,
+        [TC_TITLE_TEXT]     = 0x00F2F2F2,
+        [TC_TASKBAR]        = 0x0017152A,
+        [TC_MENU]           = 0x001D1B31,
+        [TC_WALL_TOP]       = 0x00150D55,
+        [TC_WALL_BOTTOM]    = 0x00200A55,
+        [TC_INPUT]          = 0x0019182A,
+        [TC_OK]             = 0x003CCB92,
+        [TC_WARN]           = 0x00F2B84B,
+        [TC_DANGER]         = 0x00F06B83,
     },
     [THEME_LIGHT] = {
-        [TC_ACCENT]         = 0x00005FB8,
+        [TC_ACCENT]         = 0x000078D4,
         [TC_ACCENT_TEXT]    = 0x00FFFFFF,
         [TC_WINDOW]         = 0x00F3F3F3,
         [TC_SURFACE]        = 0x00FFFFFF,
-        [TC_HOVER]          = 0x00E2E2E2,
-        [TC_TEXT]           = 0x001A1A1A,
-        [TC_TEXT_DIM]       = 0x00606060,
-        [TC_BORDER]         = 0x00C8C8C8,
-        [TC_TITLE_ACTIVE]   = 0x00F3F3F3,
-        [TC_TITLE_INACTIVE] = 0x00E9E9E9,
-        [TC_TITLE_TEXT]     = 0x001A1A1A,
-        [TC_TASKBAR]        = 0x00EEF2F6,
-        [TC_MENU]           = 0x00F9F9F9,
-        [TC_WALL_TOP]       = 0x004A9BE0,
-        [TC_WALL_BOTTOM]    = 0x00CFE8FA,
+        [TC_HOVER]          = 0x00E5F1FB,
+        [TC_TEXT]           = 0x001C1C1C,
+        [TC_TEXT_DIM]       = 0x00616161,
+        [TC_BORDER]         = 0x00D6D6D6,
+        [TC_TITLE_ACTIVE]   = 0x00FFFFFF,
+        [TC_TITLE_INACTIVE] = 0x00F3F3F3,
+        [TC_TITLE_TEXT]     = 0x001C1C1C,
+        [TC_TASKBAR]        = 0x00E8EDF3,
+        [TC_MENU]           = 0x00FFFFFF,
+        [TC_WALL_TOP]       = 0x00DDEEFF,
+        [TC_WALL_BOTTOM]    = 0x00B9DBF8,
         [TC_INPUT]          = 0x00FFFFFF,
-        [TC_OK]             = 0x000F7B0F,
+        [TC_OK]             = 0x00107C10,
         [TC_WARN]           = 0x009D5D00,
         [TC_DANGER]         = 0x00C42B1C,
     },
@@ -78,14 +78,14 @@ static const uint32_t g_palettes[3][TC_COUNT] = {
     },
 };
 
-static theme_mode_t g_theme_mode = THEME_DARK;
+static theme_mode_t g_theme_mode = THEME_LIGHT;
 
 /* desktop/desktop.c: the wallpaper is cached, so it must be rebuilt. */
 void desktop_wallpaper_invalidate(void);
 
 void theme_init(void)
 {
-    g_theme_mode = THEME_DARK;
+    g_theme_mode = THEME_LIGHT;
 }
 
 void theme_set_mode(theme_mode_t mode)
@@ -110,10 +110,10 @@ const char *theme_get_name(void)
 
 /* Accent colour and wallpaper chosen in Settings > Personalization
  * (index 0 = the theme's own). High contrast keeps its fixed colours. */
-static const uint32_t g_accents[] = { 0, 0x0060CDFF, 0x00E74856, 0x0016C60C, 0x00FFB900, 0x00B146C2, 0x00FF8C00 };
+static const uint32_t g_accents[] = { 0, 0x000078D4, 0x00D83B01, 0x00107C10, 0x00CA5010, 0x00854CC7, 0x00E74856 };
 static const uint32_t g_walls[][2] = {
-    { 0, 0 }, { 0x00200A30, 0x006B2D8F }, { 0x00052A1A, 0x001E7A4C }, { 0x00301008, 0x00C4501E },
-    { 0x00101010, 0x00383838 }, { 0x00042030, 0x00087A8C },
+    { 0, 0 }, { 0x00200A30, 0x006B2D8F }, { 0x00052A1A, 0x001E7A4C },
+    { 0x00301008, 0x00C4501E }, { 0x00101010, 0x00383838 }, { 0x00042030, 0x00087A8C },
 };
 static int g_accent_idx = 0, g_wall_idx = 0;
 

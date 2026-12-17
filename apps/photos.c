@@ -13,7 +13,7 @@
 #define PH_TOOLBAR_H 44
 #define PH_MAX_FILES 256
 
-static struct {
+typedef struct {
     wm_window_t *window;
     char path[256];
     image_t img;                /* decoded picture (rotated in place)       */
@@ -29,7 +29,12 @@ static struct {
     /* gallery (no file open) */
     image_t thumbs[24]; int nthumbs; int thumbs_loaded;
     int hover_btn;
-} ph;
+} photos_state_t;
+
+#define PH_WINDOW_MAX 8
+static photos_state_t ph_slots[PH_WINDOW_MAX];
+static photos_state_t *ph_current = &ph_slots[0];
+#define ph (*ph_current)
 
 enum { PHB_NONE = -1, PHB_PREV, PHB_NEXT, PHB_ZOOM_OUT, PHB_FIT, PHB_ZOOM_IN, PHB_ROTATE, PHB_WALL, PHB_DELETE, PHB_GALLERY, PHB_COUNT };
 static const char *const ph_btn_label[PHB_COUNT] = { "<", ">", "-", "Fit", "+", "Rotate", "Set as wallpaper", "Delete", "All pictures" };
@@ -48,6 +53,28 @@ static void ph_thumbs_free(void)
     for (int i = 0; i < ph.nthumbs; i++) image_free(&ph.thumbs[i]);
     ph.nthumbs = 0;
     ph.thumbs_loaded = 0;
+}
+
+static photos_state_t *ph_state_alloc(void)
+{
+    for (int i = 0; i < PH_WINDOW_MAX; i++) {
+        photos_state_t *state = &ph_slots[i];
+        if (state->window && desktop_window_is_open(state->window)) continue;
+        ph_current = state;
+        if (state->window) {
+            ph_view_free();
+            ph_thumbs_free();
+            image_free(&ph.img);
+        }
+        memset(state, 0, sizeof(*state));
+        return state;
+    }
+    return NULL;
+}
+
+static void ph_bind_window(wm_window_t *win)
+{
+    if (win && win->user_data) ph_current = (photos_state_t *)win->user_data;
 }
 
 static void ph_scan_folder(void)
@@ -191,6 +218,7 @@ static void ph_blit(const uint32_t *px, int w, int h, int dx, int dy)
 
 static void ph_draw(wm_window_t *win, uint32_t *framebuffer)
 {
+    ph_bind_window(win);
     (void)framebuffer;
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
@@ -332,6 +360,7 @@ static void ph_action(int b)
 
 static void ph_event(wm_window_t *win, wm_input_event_t *e)
 {
+    ph_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     switch (e->type) {
@@ -392,18 +421,25 @@ static void ph_closed(wm_window_t *win)
 
 wm_window_t *photos_app_open(int x, int y, int w, int h)
 {
-    ph.window = wm_create_window("Photos", x, y, w, h, WS_DEFAULT, ph_draw, ph_event);
-    if (!ph.window) return NULL;
-    ph.window->icon = ICON_PHOTOS;
+    photos_state_t *state = ph_state_alloc();
+    if (!state) return NULL;
+    ph_current = state;
+    wm_window_t *win = wm_create_window("Photos", x, y, w, h, WS_DEFAULT, ph_draw, ph_event);
+    if (!win) return NULL;
+    state->window = win;
+    win->user_data = state;
+    win->icon = ICON_PHOTOS;
     ph.hover_btn = PHB_NONE;
     if (!ph.path[0]) ph_thumbs_free();
     (void)ph_closed;
-    return ph.window;
+    return win;
 }
 
 void photos_open_file(const char *path)
 {
-    desktop_app_launch(desktop_app_find("Photos"));
+    int app = desktop_app_find("Photos");
+    desktop_app_launch_new(app);
+    ph_bind_window(desktop_app_active_window(app));
     ph_thumbs_free();
     ph_load(path);
 }

@@ -61,6 +61,9 @@ def main() -> int:
                 *(["--model", args.model] if args.model else []),
                 "--whisper-cli",
                 args.whisper_cli,
+                # This OS is configured for direct conversation. The model's
+                # display name is not an acoustic wake word.
+                "--no-wake",
                 *args.bridge_arg,
             ]
             print("[voice-session] Starting host microphone bridge", flush=True)

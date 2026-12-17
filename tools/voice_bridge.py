@@ -11,7 +11,7 @@ bridge what is wanted with PREF lines, and nothing more runs than that:
   PREF:ai=0/1            the language model is loaded only while 1
   PREF:listen=0/1        voice commands on the desktop
   PREF:signin_voice=0/1  a spoken passphrase on the sign-in screen
-  PREF:name=<name>       the name the user gave the AI: the wake word
+  PREF:name=<name>       the name the user gave the AI (identity, not a wake word)
   PREF:voice=male/female the voice it speaks with
   PREF:online=0/1, online_provider, online_model, online_url, online_key
                          the online model (tools/online_models.py); the key is
@@ -22,11 +22,13 @@ With nothing to listen for, the microphone is closed (no pw-record running).
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import http.client
 import uuid
 import array
 import collections
+import codecs
 import json
 import math
 import os
@@ -40,12 +42,14 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import wave
 from pathlib import Path
 
 # Ways whisper writes "Jarvis", used only if the user named the AI that.
 JARVIS_SPELLINGS = ("javis", "jervis", "gavis", "travis", "jarvas", "jarves")
-FOLLOW_UP_SECONDS = 20.0              # after the AI speaks, answer without the wake word
+FOLLOW_UP_SECONDS = 60.0              # after the AI speaks, answer without the wake word
 LOCKED = [True]                       # sign-in screen up (PREF:locked from JARVIS OS)
 # What the guest wants (PREF lines). Until it says, nothing is on.
 AI_ON = [False]
@@ -103,8 +107,8 @@ NOISE_TERMS = (
 )
 # Phrases whisper invents for silence or faint noise.
 HALLUCINATIONS = (
-    "thank you", "thanks for watching", "thank you for watching", "you", "bye",
-    "so", "okay", "the end", "i m sorry", "thanks",
+    "thanks for watching", "thank you for watching", "thanks for listening",
+    "thank you for listening",
 )
 VOICE_PROFILE = Path(__file__).resolve().parent / "voice" / "profile.json"
 
@@ -116,6 +120,8 @@ VOICE_VOLUME = [1.0]                  # Settings > System > Sound (JARVIS voice)
 SEND_LOCK = threading.Lock()          # the brain and the bridge share the socket
 BRAIN = None                          # (GuestLink, ask queue, ...) when the language model runs
 ONLINE = None                         # online_models.Online: settings for the online model
+MEDIA_UPLOADS: dict[str, dict] = {}    # bounded image uploads awaiting a Gemini media request
+MEDIA_UPLOAD_LOCK = threading.Lock()
 SPEAKING = threading.Event()
 SPOKEN_LOCK = threading.Lock()
 RECENT_SPOKEN: collections.deque = collections.deque(maxlen=6)   # (time, normalized text)
@@ -152,6 +158,333 @@ def send_voice(sock: socket.socket, text: str) -> None:
         except (BlockingIOError, BrokenPipeError):
             pass
     except (BrokenPipeError, OSError):
+        pass
+
+
+def _serial_escape(text: str) -> str:
+    """Escape a result for the guest's newline-delimited COM2 protocol."""
+    return text.replace("\\", "\\\\").replace("\r", "").replace("\n", "\\n")
+
+
+def _serial_unescape(text: str) -> str:
+    """Undo send_line() escaping without consuming JSON's own escapes."""
+    out = []
+    i = 0
+    while i < len(text):
+        if text[i] == "\\" and i + 1 < len(text):
+            nxt = text[i + 1]
+            if nxt == "n":
+                out.append("\n")
+                i += 2
+                continue
+            if nxt == "\\":
+                out.append("\\")
+                i += 2
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _guest_line(sock: socket.socket, line: str) -> None:
+    """Send one bounded control/result line to the guest serial bridge."""
+    try:
+        with SEND_LOCK:
+            sock.sendall((line.replace("\r", " ").replace("\n", " ") + "\n").encode("utf-8", errors="replace"))
+    except OSError:
+        pass
+
+
+def _bluetooth_status() -> tuple[bool, str]:
+    if not shutil.which("bluetoothctl"):
+        return False, "bluetoothctl is not installed on the host"
+    try:
+        r = subprocess.run(["bluetoothctl", "show"], capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"could not query Bluetooth: {exc}"
+    text = r.stdout + "\n" + r.stderr
+    controller = re.search(r"(?m)^Controller\s+([0-9A-Fa-f:]{17})\s+(.+?)\s*$", text)
+    if not controller:
+        return False, "No Bluetooth controller is available on the host"
+    powered = re.search(r"(?m)^\s*Powered:\s*(yes|no)", text)
+    power = "on" if powered and powered.group(1) == "yes" else "off"
+    return True, f"{controller.group(2)} ({controller.group(1)}), powered {power}"
+
+
+def _host_peripheral_worker(sock: socket.socket, request: str) -> None:
+    """Expose actual host Bluetooth and V4L2 camera devices to the native UI.
+
+    Camera capture is on demand only. The image is transferred to the guest
+    as a small JPEG and saved in the guest's Pictures folder by its kernel.
+    """
+    if request == "probe":
+        bt_ok, bt_text = _bluetooth_status()
+        _guest_line(sock, f"HW:BT:STATUS:{'READY:' if bt_ok else ''}{bt_text}")
+        devices = sorted(Path("/dev").glob("video[0-9]*"))
+        devices = [p for p in devices if p.exists()]
+        if devices and shutil.which("ffmpeg"):
+            _guest_line(sock, f"HW:CAM:STATUS:READY:{devices[0]}")
+        elif not devices:
+            _guest_line(sock, "HW:CAM:STATUS:No camera device is available to the host")
+        else:
+            _guest_line(sock, "HW:CAM:STATUS:Camera found, but ffmpeg is not installed on the host")
+        return
+
+    if request == "location":
+        # Explicit Settings action only. The public IP is sent to ipapi.co;
+        # these coordinates are a coarse network estimate, never GPS.
+        try:
+            req = urllib.request.Request(
+                "https://ipapi.co/json/",
+                headers={"User-Agent": "KryzenOS/1.0 location lookup", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as response:
+                if response.status != 200:
+                    raise RuntimeError("location service returned an error")
+                data = json.loads(response.read(64 * 1024).decode("utf-8"))
+            if not isinstance(data, dict) or data.get("error"):
+                raise RuntimeError("location service could not locate this network")
+            lat, lon = float(data.get("latitude")), float(data.get("longitude"))
+            if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180):
+                raise RuntimeError("location service returned invalid coordinates")
+
+            def safe_part(value: object, limit: int = 40) -> str:
+                return re.sub(r"[^A-Za-z0-9 .,'()_-]", "", str(value or "")).strip()[:limit]
+
+            region_name = safe_part(data.get("region"))
+            city = safe_part(data.get("city")) or region_name or safe_part(data.get("country_name"))
+            region = region_name if city != region_name else ""
+            country = safe_part(data.get("country_name")) or safe_part(data.get("country"))
+            _guest_line(sock, f"HW:LOC:RESULT:{city}|{region}|{country}|{lat:.6f}|{lon:.6f}")
+        except (OSError, urllib.error.URLError, TimeoutError, ValueError, TypeError, json.JSONDecodeError, RuntimeError):
+            _guest_line(sock, "HW:LOC:ERROR:Could not reach the location service or get a valid area")
+        return
+
+    if request == "bluetooth-scan":
+        _guest_line(sock, "HW:BT:SCAN:STARTED")
+        ok, detail = _bluetooth_status()
+        if not ok:
+            _guest_line(sock, f"HW:BT:STATUS:{detail}")
+            _guest_line(sock, "HW:BT:SCAN:END:No Bluetooth adapter is available")
+            return
+        try:
+            # Scanning is triggered only by the user's Scan command. Powering
+            # on the radio here is the visible action expected by that button.
+            subprocess.run(["bluetoothctl", "power", "on"], capture_output=True, text=True, timeout=8, check=False)
+            scan = subprocess.run(["bluetoothctl", "--timeout=12", "scan", "on"], capture_output=True,
+                                  text=True, timeout=16, check=False)
+            found = subprocess.run(["bluetoothctl", "devices"], capture_output=True, text=True,
+                                   timeout=5, check=False)
+            names = {}
+            for row in (scan.stdout + "\n" + scan.stderr).splitlines():
+                m = re.search(r"\bDevice\s+([0-9A-Fa-f:]{17})\s*(.*)$", row.strip())
+                if m:
+                    names[m.group(1).upper()] = m.group(2).strip()
+            cached = {}
+            for row in found.stdout.splitlines():
+                m = re.match(r"^Device\s+([0-9A-Fa-f:]{17})\s*(.*)$", row.strip())
+                if not m:
+                    continue
+                cached[m.group(1).upper()] = m.group(2).strip()
+            for address, scanned_name in names.items():
+                name = scanned_name or cached.get(address, "") or "(unnamed device)"
+                _guest_line(sock, f"HW:BT:DEVICE:{address}:{name[:60]}")
+            count = len(names)
+            _guest_line(sock, f"HW:BT:SCAN:END:Found {count} device(s)")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _guest_line(sock, f"HW:BT:SCAN:END:Bluetooth scan failed: {exc}")
+        return
+
+    if request == "camera-status":
+        devices = sorted(Path("/dev").glob("video[0-9]*"))
+        devices = [p for p in devices if p.exists()]
+        if devices and shutil.which("ffmpeg"):
+            _guest_line(sock, f"HW:CAM:STATUS:READY:{devices[0]}")
+        elif not devices:
+            _guest_line(sock, "HW:CAM:STATUS:No camera device is available to the host")
+        else:
+            _guest_line(sock, "HW:CAM:STATUS:Camera found, but ffmpeg is not installed on the host")
+        return
+
+    if request in ("camera-capture", "camera-preview"):
+        devices = sorted(Path("/dev").glob("video[0-9]*"))
+        devices = [p for p in devices if p.exists()]
+        if not devices:
+            _guest_line(sock, "HW:CAM:ERROR:No camera device is available to the host")
+            return
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            _guest_line(sock, "HW:CAM:ERROR:ffmpeg is not installed on the host")
+            return
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "video4linux2", "-i", str(devices[0]),
+               "-frames:v", "1", "-vf", "scale=320:240:force_original_aspect_ratio=decrease,pad=320:240:(ow-iw)/2:(oh-ih)/2",
+               "-q:v", "18", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
+        try:
+            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _guest_line(sock, f"HW:CAM:ERROR:Camera capture failed: {exc}")
+            return
+        if result.returncode != 0 or not result.stdout:
+            detail = result.stderr.decode("utf-8", errors="replace").strip().splitlines()
+            reason = detail[-1][:140] if detail else "the camera returned no frame"
+            _guest_line(sock, f"HW:CAM:ERROR:{reason}")
+            return
+        # Keep the encoded serial line below the kernel's bounded 128 KiB
+        # receive buffer, including the CAMERA:FRAME prefix.
+        if len(result.stdout) > 88 * 1024:
+            _guest_line(sock, "HW:CAM:ERROR:Camera frame is too large for the guest bridge")
+            return
+        encoded = base64.b64encode(result.stdout).decode("ascii")
+        _guest_line(sock, "HW:CAM:FRAME:" + encoded)
+
+
+def _media_worker(sock: socket.socket, token: str, action: str, args: dict,
+                  image: bytes | None = None) -> None:
+    """Call Gemini's native media API and stream the real result into the OS."""
+    try:
+        if ONLINE is None:
+            raise RuntimeError("the Gemini service is not initialized in the host bridge")
+        prompt = str(args.get("prompt", "")).strip()
+        if not prompt:
+            raise ValueError("describe the image or video you want")
+        if len(prompt) > 4000:
+            raise ValueError("the media prompt is longer than 4,000 characters")
+        if image and image.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime = "image/png"
+        elif image and image.startswith(b"RIFF") and image[8:12] == b"WEBP":
+            mime = "image/webp"
+        else:
+            mime = "image/jpeg"
+        ratio = str(args.get("aspect_ratio", "16:9"))
+        if ratio not in ("16:9", "9:16"):
+            ratio = "16:9"
+        _guest_line(sock, f"MEDIA_PROGRESS:{token}:Sending the request to Gemini")
+        data, out_mime = ONLINE.generate_media(action, prompt, image=image,
+                                               mime_type=mime, aspect_ratio=ratio)
+        if not data:
+            raise RuntimeError("Gemini returned an empty media file")
+        if len(data) > 32 * 1024 * 1024:
+            raise RuntimeError("Gemini's result is larger than this OS media transfer limit (32 MiB)")
+        if action in ("generate_video", "animate_image") and out_mime != "video/mp4":
+            raise RuntimeError(f"Gemini returned {out_mime}, not a video")
+        if action in ("generate_image", "edit_image") and out_mime not in ("image/png", "image/jpeg"):
+            raise RuntimeError(f"Gemini returned {out_mime}, not an image")
+        _guest_line(sock, f"MEDIA_OUT:{token}:{out_mime}:{len(data)}")
+        chunk_bytes = 36 * 1024
+        for seq, offset in enumerate(range(0, len(data), chunk_bytes)):
+            encoded = base64.b64encode(data[offset:offset + chunk_bytes]).decode("ascii")
+            _guest_line(sock, f"MEDIA_OUT_CHUNK:{token}:{seq}:{encoded}")
+        _guest_line(sock, f"MEDIA_OUT_END:{token}")
+    except Exception as exc:
+        message = " ".join(str(exc).split())[:900]
+        _guest_line(sock, f"MEDIA_ERR:{token}:{message or 'Gemini media request failed'}")
+        print(f"[bridge] Gemini media request {token} failed: {message}", flush=True)
+
+
+def _handle_media_line(sock: socket.socket, line: str) -> bool:
+    """Handle the bounded guest/host media file protocol."""
+    if line.startswith("MEDIA_REQ:"):
+        try:
+            _, token, action, raw = line.split(":", 3)
+            if not re.fullmatch(r"m\d{1,9}", token):
+                raise ValueError("invalid media request id")
+            args = json.loads(_serial_unescape(raw) or "{}")
+            if not isinstance(args, dict):
+                raise ValueError("media request must contain an argument object")
+            if action not in ("generate_image", "edit_image", "generate_video", "animate_image"):
+                raise ValueError("unsupported media operation")
+            if action in ("edit_image", "animate_image"):
+                with MEDIA_UPLOAD_LOCK:
+                    if token in MEDIA_UPLOADS:
+                        raise ValueError("duplicate media request id")
+                    MEDIA_UPLOADS[token] = {"action": action, "args": args,
+                                            "data": bytearray(), "next": 0}
+            else:
+                threading.Thread(target=_media_worker, args=(sock, token, action, args),
+                                 daemon=True, name=f"kryzen-media-{token}").start()
+        except Exception as exc:
+            token = line.split(":", 2)[1] if line.count(":") >= 2 else "unknown"
+            _guest_line(sock, f"MEDIA_ERR:{token}:{' '.join(str(exc).split())[:300]}")
+        return True
+
+    if line.startswith("MEDIA_SRC:"):
+        try:
+            _, token, seq_text, encoded = line.split(":", 3)
+            seq = int(seq_text)
+            with MEDIA_UPLOAD_LOCK:
+                upload = MEDIA_UPLOADS.get(token)
+                if upload is None or seq != upload["next"]:
+                    raise ValueError("image transfer arrived out of sequence")
+                chunk = base64.b64decode(encoded, validate=True)
+                if len(upload["data"]) + len(chunk) > 8 * 1024 * 1024:
+                    MEDIA_UPLOADS.pop(token, None)
+                    raise ValueError("source image exceeds the 8 MiB limit")
+                upload["data"].extend(chunk)
+                upload["next"] += 1
+        except Exception as exc:
+            if "token" in locals():
+                with MEDIA_UPLOAD_LOCK:
+                    MEDIA_UPLOADS.pop(token, None)
+            _guest_line(sock, f"MEDIA_ERR:{token if 'token' in locals() else 'unknown'}:{' '.join(str(exc).split())[:300]}")
+        return True
+
+    if line.startswith("MEDIA_SRC_END:"):
+        token = line[len("MEDIA_SRC_END:"):]
+        with MEDIA_UPLOAD_LOCK:
+            upload = MEDIA_UPLOADS.pop(token, None)
+        if not upload or not upload["data"]:
+            _guest_line(sock, f"MEDIA_ERR:{token}:The source photo did not arrive over the OS bridge")
+        else:
+            threading.Thread(target=_media_worker,
+                             args=(sock, token, upload["action"], upload["args"], bytes(upload["data"])),
+                             daemon=True, name=f"kryzen-media-{token}").start()
+        return True
+    return False
+
+
+def _code_request_id(line: str) -> str:
+    payload = line[len("CODE:"):]
+    if payload.startswith("online:"):
+        first = payload.find(":", len("online:"))
+    else:
+        first = payload.find(":")
+    if first <= 0:
+        raise ValueError("missing request id or tool name")
+    cid = payload[:first]
+    if not re.fullmatch(r"(?:online:\d+|\d+)", cid):
+        raise ValueError("invalid source-operation request id")
+    return cid
+
+
+def _code_request_fields(line: str) -> tuple[str, str, dict]:
+    cid = _code_request_id(line)
+    payload = line[len("CODE:"):]
+    first = payload.find(":", len("online:")) if payload.startswith("online:") else payload.find(":")
+    rest = payload[first + 1:]
+    second = rest.find(":")
+    if second <= 0:
+        raise ValueError("missing tool arguments")
+    name = rest[:second]
+    raw = _serial_unescape(rest[second + 1:])
+    args = json.loads(raw or "{}")
+    if not isinstance(args, dict):
+        raise ValueError("tool arguments must be a JSON object")
+    return cid, name, args
+
+
+def _run_code_request(sock: socket.socket, line: str) -> None:
+    cid = ""
+    try:
+        cid = _code_request_id(line)
+        cid, name, args = _code_request_fields(line)
+        import os_code
+        result = os_code.run(name, args)
+    except Exception as exc:
+        result = f"error: source operation failed ({exc})"
+    try:
+        with SEND_LOCK:
+            sock.sendall(f"CODE_RESULT:{cid}:{_serial_escape(result)}\n".encode("utf-8", errors="replace"))
+    except OSError:
         pass
 
 
@@ -299,7 +632,7 @@ def system_say(text: str) -> bool:
     if not shutil.which("spd-say"):
         return False
     # -w: block until finished, so SPEAKING covers the whole utterance.
-    subprocess.run(["spd-say", "-w", "-r", "-15", "-t", "female1" if VOICE_GENDER[0] == "female" else "male1", text],
+    subprocess.run(["spd-say", "-w", "-r", "0", "-t", "female1" if VOICE_GENDER[0] == "female" else "male1", text],
                    check=False)
     return True
 
@@ -378,21 +711,23 @@ def is_echo_of_speech(text: str, window: float = 20.0) -> bool:
         # measured from when it started: count from when speaking ended too
         recent = [spoken for when, spoken in RECENT_SPOKEN
                   if now - when <= window or now - LAST_SPEECH_END[0] <= 12.0]
-    stop = {"the", "a", "an", "to", "is", "i", "im", "you", "it", "and", "of", "what", "get", "go", "now", "this", "that"}
     for spoken in recent:
         spoken_words = set(spoken.split())
+        if len(words) <= 3:
+            # A short answer such as "yes" or "okay" is conversation, not
+            # playback echo, unless the exact phrase comes back immediately.
+            if normalize_text(text) == spoken and now - LAST_SPEECH_END[0] <= 1.0:
+                return True
+            continue
         hits = sum(1 for w in words if w in spoken_words)
         if hits / len(words) >= 0.6:
-            return True
-        # short phrases: any meaningful word JARVIS just said is enough ("Get ready." after "I'm ready")
-        content = [w for w in words if w not in stop]
-        if len(words) <= 3 and content and any(w in spoken_words for w in content):
             return True
     return False
 
 
 def guest_reader(sock: socket.socket, args: argparse.Namespace, stop: threading.Event) -> None:
     buf = ""
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
     while not stop.is_set():
         try:
             ready, _, _ = select.select([sock], [], [], 0.25)
@@ -400,20 +735,50 @@ def guest_reader(sock: socket.socket, args: argparse.Namespace, stop: threading.
                 continue
             data = sock.recv(1024)
             if not data:
+                stop.set()
                 return
         except OSError:
+            stop.set()
             return
 
-        buf += data.decode("utf-8", errors="ignore")
+        buf += decoder.decode(data)
         while "\n" in buf:
             line, buf = buf.split("\n", 1)
             line = line.strip()
             if not line:
                 continue
+            if line == "HW:PROBE":
+                threading.Thread(target=_host_peripheral_worker, args=(sock, "probe"), daemon=True,
+                                 name="kryzen-peripheral-probe").start()
+                continue
+            if line == "HW:LOC:GET":
+                threading.Thread(target=_host_peripheral_worker, args=(sock, "location"), daemon=True,
+                                 name="kryzen-host-location").start()
+                continue
+            if line == "HW:BT:SCAN":
+                threading.Thread(target=_host_peripheral_worker, args=(sock, "bluetooth-scan"), daemon=True,
+                                 name="kryzen-bluetooth-scan").start()
+                continue
+            if line == "HW:CAM:STATUS?":
+                threading.Thread(target=_host_peripheral_worker, args=(sock, "camera-status"), daemon=True,
+                                 name="kryzen-camera-status").start()
+                continue
+            if line in ("HW:CAM:CAPTURE", "HW:CAM:PREVIEW"):
+                operation = "camera-capture" if line.endswith("CAPTURE") else "camera-preview"
+                threading.Thread(target=_host_peripheral_worker, args=(sock, operation), daemon=True,
+                                 name="kryzen-camera-frame").start()
+                continue
+            if line.startswith("MEDIA_REQ:") or line.startswith("MEDIA_SRC:") or line.startswith("MEDIA_SRC_END:"):
+                _handle_media_line(sock, line)
+                continue
             if line.startswith("ASK:") and BRAIN:
                 text = line[4:].strip().replace("\\n", " ")
                 print(f"[bridge] asking the brain: {text}", flush=True)
                 BRAIN[1].put(text)
+                continue
+            if line.startswith("CODE:"):
+                threading.Thread(target=_run_code_request, args=(sock, line), daemon=True,
+                                 name="kryzen-source-operation").start()
                 continue
             if line.startswith("RESULT:") and BRAIN:
                 BRAIN[0].deliver(line)
@@ -493,8 +858,16 @@ def set_ai(sock: socket.socket, args: argparse.Namespace, on: bool) -> None:
                 BRAIN = jarvis_brain.start_for_bridge(sock, SEND_LOCK, args.brain_model, ONLINE)
                 if BRAIN:
                     BRAIN[2]["name"] = AI_NAME[0] or "the assistant"
+                else:
+                    with SEND_LOCK:
+                        sock.sendall(b"AI:FAILED local GGUF model or llama.cpp runtime is not available on the host\n")
             except Exception as exc:
                 print(f"[bridge] brain not started: {exc}", flush=True)
+                try:
+                    with SEND_LOCK:
+                        sock.sendall(b"AI:FAILED local brain startup raised an error; see the host bridge log\n")
+                except OSError:
+                    pass
     else:
         print("[bridge] the AI is off: the language model is stopped", flush=True)
         if BRAIN:
@@ -667,7 +1040,7 @@ def is_noise_or_self_audio(text: str) -> bool:
 
     if any(term in normalized for term in SELF_AUDIO_TERMS):
         return True
-    if normalized in HALLUCINATIONS or normalized.startswith("i heard"):
+    if normalized in HALLUCINATIONS:
         return True
     if is_echo_of_speech(text):
         return True
@@ -743,7 +1116,7 @@ def listen_utterances(target: str | None, max_seconds: float, active=lambda: Tru
     loud_run = 0
     quiet_run = 0
     in_speech = False
-    end_quiet = int(800 / FRAME_MS)                 # 0.8 s pause ends an utterance
+    end_quiet = int(600 / FRAME_MS)                 # 0.6 s pause ends an utterance
     max_frames = int(max_seconds * 1000 / FRAME_MS)
 
     try:
@@ -752,10 +1125,15 @@ def listen_utterances(target: str | None, max_seconds: float, active=lambda: Tru
                 return
             frame = proc.stdout.read(FRAME_BYTES)
             if len(frame) < FRAME_BYTES:
+                if active():
+                    status = proc.poll()
+                    detail = f"pw-record exited with status {status}" if status is not None else "pw-record audio stream ended"
+                    print(f"[bridge] microphone capture stopped: {detail}; check the host input device and PipeWire permissions", flush=True)
+                    time.sleep(1.0)  # avoid a fast restart loop if the source is unavailable
                 return
 
             # Deaf while JARVIS is speaking, and briefly after (room echo).
-            if SPEAKING.is_set() or time.time() - LAST_SPEECH_END[0] < 1.5:
+            if SPEAKING.is_set() or time.time() - LAST_SPEECH_END[0] < 0.6:
                 voiced.clear(); preroll.clear()
                 in_speech = False; loud_run = quiet_run = 0
                 continue
@@ -870,10 +1248,10 @@ def run_whisper_loop(args: argparse.Namespace, sock: socket.socket) -> None:
             print(f"[bridge] whisper-server unavailable ({exc}); loading the model per sentence", flush=True)
 
     fixed_wake = tuple(args.wake_word or ())
-    # On the desktop the AI waits for its name (then listens for follow-ups
-    # for a while): in conversation mode every TV line and every word said to
-    # someone else became a request. --no-wake restores that mode.
-    require_wake = not args.no_wake
+    # Direct conversation is the default: with voice commands enabled, each
+    # confidently detected utterance goes to the AI. Wake-word mode remains
+    # available as an explicit opt-in for shared or noisy rooms.
+    require_wake = args.require_wake and not args.no_wake
     awaiting_command = False
     wake_deadline = 0.0
     startup_deadline = time.time() + args.startup_listen
@@ -1025,8 +1403,8 @@ def main() -> int:
     parser.add_argument("--ready-repeat", type=float, default=18.0, help="Seconds to repeat guest bridge-ready handshakes after connecting.")
     parser.add_argument("--no-host-tts", action="store_true", help="Do not speak guest SAY messages on the host.")
     parser.add_argument("--async-host-tts", action="store_true", help="Do not wait for host TTS to finish.")
-    parser.add_argument("--require-wake", action="store_true", help="Require a wake word before forwarding transcripts.")
-    parser.add_argument("--no-wake", action="store_true", help="Forward every non-noise transcript (no wake word needed).")
+    parser.add_argument("--require-wake", action="store_true", help="Opt in to requiring a wake word before forwarding transcripts.")
+    parser.add_argument("--no-wake", action="store_true", help="Compatibility flag: forward transcripts without a wake word (the default).")
     parser.add_argument("--stdin", action="store_true", help="Inject typed transcripts for bridge testing.")
     parser.add_argument("--no-brain", action="store_true", help="Do not run the language model (built-in replies only).")
     parser.add_argument("--brain-model", help="GGUF model for the brain (default: tools/models/brain/model.gguf).")
@@ -1065,7 +1443,20 @@ def main() -> int:
             run_stdin_loop(sock)
             return 0
 
-        run_whisper_loop(args, sock)
+        try:
+            run_whisper_loop(args, sock)
+        except SystemExit as exc:
+            # install_cleanup() uses 128 + signal number for SIGTERM,
+            # SIGHUP and SIGINT. Those are normal session shutdowns, not
+            # microphone setup failures; let them reach atexit cleanup.
+            if isinstance(exc.code, int) and exc.code >= 128:
+                raise
+            # Microphone and speech recognition are optional to the local
+            # language model. Keep COM2 alive so typed controller requests
+            # still reach the brain when host audio tools are unavailable.
+            print(f"[bridge] voice capture unavailable ({exc}); typed AI remains connected", flush=True)
+            while not stop_reader.is_set():
+                time.sleep(0.25)
         return 0
     finally:
         stop_reader.set()

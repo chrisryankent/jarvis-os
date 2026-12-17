@@ -94,13 +94,17 @@ typedef struct pci_device {
 void    pmm_free_range(uint64_t base, uint64_t len);
 void    pmm_reserve_range(uint64_t base, uint64_t len);
 uint64_t pmm_alloc_contiguous(uint64_t pages);
+uint64_t pmm_alloc_frame_below(uint64_t limit);
 void    vmm_init(uint64_t model_pool_phys);
 void   *vmm_map_range(uint64_t phys, uint64_t size, uint32_t flags);
+int     vmm_kernel_map_page(uint64_t virt, uint64_t phys);
+uint64_t vmm_kernel_unmap_page(uint64_t virt);
 
 /* ---- Virtual memory (kernel/vmm.c) --------------------------------------- */
 #define VM_WRITE  0x1
 #define VM_USER   0x2
 #define VM_EXEC   0x4
+#define VM_LOCKED 0x8   /* mlock(): keep these pages resident under memory pressure */
 #define VM_USER_BASE 0x0000008000000000ULL   /* start of per-process memory */
 /* Low user window for Linux programs linked at a fixed address (non-PIE,
  * usually 0x400000). The physical range behind it holds only the kernel
@@ -141,11 +145,17 @@ int      vm_region_add(int id, uint64_t start, uint32_t pages, uint32_t flags, c
 int      vm_map_page(int id, uint64_t virt, uint64_t phys, uint32_t flags);
 int      vm_unmap_page(int id, uint64_t virt, int free_frame);
 int      vm_map_shared_page(int id, uint64_t virt, uint64_t phys, uint32_t flags);   /* shared memory page (one more owner) */
+int      vm_map_cow_page(int id, uint64_t virt, uint64_t phys, uint32_t flags);      /* a file's cached page, copy-on-write */
+int      pmm_frame_shared(uint64_t phys);
+int      vm_region_count(int id);
 typedef struct { uint64_t start, len; uint32_t flags; char name[16]; } vm_region_info_t;
 int      vm_region_list(int id, vm_region_info_t *out, int max);  /* by address, for /proc/self/maps */
 int      vm_protect(int id, uint64_t virt, uint32_t pages, uint32_t flags);
 int      vm_region_unmap(int id, uint64_t virt, uint32_t pages);
 int      vm_region_protect(int id, uint64_t virt, uint32_t pages, uint32_t flags);
+int      vm_lock_range(int id, uint64_t addr, uint64_t len, int lock, int onfault);
+int      vm_lock_all(int id, int current, int future, int onfault);
+void     vm_unlock_all(int id);
 int      vm_range_used(int id, uint64_t virt, uint64_t len);
 int      vm_reclaim(int id, int max_pages, int force);     /* evict to swap */
 int      vm_handle_fault(int id, uint64_t addr, uint64_t error_code);
@@ -183,6 +193,28 @@ int  net_command_start(const char *cmdline);            /* ping / nslookup / htt
 void net_set_offline(int off);                          /* airplane mode */
 int  net_is_offline(void);
 void net_renew(void);                                   /* new DHCP request */
+/* Fixed address instead of DHCP, and a chosen DNS server (Control Panel). */
+typedef struct { int use_static; uint32_t ip, mask, gateway, dns; } net_config_t;   /* dns 0 = automatic */
+void net_config_get(net_config_t *out);
+void net_config_load(void);                             /* at start-up, from HKLM */
+int  net_config_set(int use_static, const char *ip, const char *mask, const char *gw, const char *dns, char *err, size_t n);
+int  net_is_static(void);
+/* Firewall (kernel/net.c): outbound rules and the answer to pings. */
+#define FW_RULES_MAX 32
+typedef struct { char name[40], program[32]; uint32_t ip; uint16_t port; uint8_t proto, enabled; } fw_rule_t;   /* 0 = any */
+void fw_load(void);
+int  fw_enabled(void);
+void fw_set_enabled(int on);
+int  fw_ping_allowed(void);
+void fw_set_ping_allowed(int on);
+int  fw_rule_count(void);
+int  fw_rule_get(int i, fw_rule_t *out);
+int  fw_rule_add(const char *name, const char *program, const char *host, int port, int proto, char *err, size_t n);
+int  fw_rule_remove(int i);
+int  fw_rule_toggle(int i);
+uint32_t fw_blocked_count(void);
+uint32_t fw_pings_refused(void);
+int  fw_log_get(char *out, size_t n);                  /* newest first */
 void net_set_adapter_enabled(int on);                   /* Device Manager */
 int  net_adapter_enabled(void);
 void audio_set_enabled(int on);
@@ -281,6 +313,7 @@ int         user_uid(void);
 int         secret_get(const char *name, char *out, size_t n);
 int         secret_set(const char *name, const char *value);
 int         secret_has(const char *name);
+int         secret_names(char names[][48], int max);         /* -1: damaged or from another PC */
 int         secret_path_blocked(const char *text);             /* names a key file */
 int         user_add(const char *name, const char *password, const char *pin, const char *voice,
                      int admin, char *err, size_t errn);
@@ -311,6 +344,7 @@ void        desktop_note_input(void);
 /* ---- Language model on the host, and its tools (kernel/ai_tools.c) -------- */
 int         ai_host_online(void);
 int         ai_host_loading(void);     /* model still starting on the host (AI:LOADING) */
+const char *ai_host_failure(void);      /* latest local model startup failure, if any */
 const char *ai_host_model(void);
 void        ai_host_ask(const char *text);
 void        ai_host_pref(const char *pref);
@@ -332,7 +366,9 @@ int         ai_online_speak(const char *text); /* 0 queued, -1 use another voice
 int         ai_online_hear(const int16_t *pcm, size_t frames);  /* one utterance, 16 kHz */
 int         ai_online_speaking(void);
 void        ai_online_tool_result(const char *id, const char *result);
+void        ai_tools_code_result(const char *id, const char *escaped_result);
 void        ai_online_poll(void);          /* desktop loop */
+void        ai_online_bootstrap_start(void); /* check network and prepare Gemini while boot continues */
 void        ai_online_reload(void);        /* settings or sign-in changed */
 const char *ai_online_status(void);
 const char *ai_online_model_name(void);
@@ -346,6 +382,18 @@ int         bt_scan(void);                                         /* ~12 s; 0 s
 int         bt_scanning(void);
 int         bt_status(char *out, size_t n);                        /* 1 ready, 0 starting, -1 none */
 int         bt_device(int i, char *name, size_t nn, char *addr, size_t an, const char **kind, int *rssi);
+int         host_bt_status(char *out, size_t n);
+int         host_bt_scan(void);
+int         host_bt_scanning(void);
+const char *host_bt_scan_status(void);
+int         host_bt_device(int i, char *name, size_t name_n, char *address, size_t address_n);
+int         host_location_request(void);                           /* explicit IP location lookup via host bridge */
+int         host_location_state(char *status, size_t n);            /* -1 unavailable, 0 idle, 1 ready, 2 pending */
+int         host_location_get(char *place, size_t place_n, char *lat, size_t lat_n,
+                              char *lon, size_t lon_n);
+void        host_location_clear(void);
+void        peripherals_host_probe(void);
+int         peripherals_host_line(const char *line);
 int         ai_online_has_builtin(int provider);   /* 0 openai, 1 google, 2 custom, 3 groq */
 int         ai_online_enabled(void);       /* the switch (on by default with built-in keys) */
 int         ai_online_speech_enabled(void);
@@ -606,8 +654,11 @@ typedef struct {
     int      is_dir, dirty, disk_idx;
     int      direct;                /* contents kept on disk (diskfs_pread/pwrite), not in memory */
     uint32_t gen;
+    uint32_t mtime;                 /* last change, Unix seconds */
 } vfs_slot_info_t;
-int      vfs_restore_meta(const char *path, int is_dir, uint64_t size, int disk_idx);   /* at mount: no contents loaded */
+int      vfs_restore_meta(const char *path, int is_dir, uint64_t size, int disk_idx, uint32_t mtime);   /* at mount: no contents loaded */
+uint32_t vfs_mtime(const char *path);                   /* Unix seconds; 0 if there is no such file */
+int      vfs_set_mtime(const char *path, uint32_t t);
 /* files kept on disk instead of in memory (kernel/diskfs.c) */
 int      diskfs_direct_ok(const char *path);
 uint64_t diskfs_file_size(int idx);
@@ -644,6 +695,15 @@ void     pmm_get_stats(uint64_t *total_frames, uint64_t *free_frames);
 void     heap_get_stats(uint64_t *used_bytes, uint64_t *free_bytes, uint64_t *total_bytes);
 
 int      vm_user_range_ok(int id, uint64_t addr, uint64_t len, int write);
+int      vm_user_resident(int id, uint64_t addr, uint64_t len);   /* readable now, without a page fault */
+uint64_t vm_space_pages(int id);                                  /* resident + swapped pages */
+
+/* Memory pressure (kernel/vfs.c, kernel/linux.c) */
+uint64_t vfs_cache_bytes(void);                 /* saved files' contents held in memory */
+uint64_t vfs_reclaim(uint64_t want_bytes);      /* lets cached file contents go; bytes freed */
+uint64_t linux_reclaim(uint64_t want_pages);    /* file caches let go; frames freed */
+void     linux_memory_check(void);              /* frees caches when memory runs low; call where no lock is held */
+int      linux_out_of_memory(void);             /* a program's page fault found no memory: 1 if it may retry */
 
 /* ---- Dual-mode operation (kernel/usermode.c, kernel/syscall.c) ------------ */
 #define PROC_FLAG_USER 0x4      /* runs in user mode (ring 3) */
@@ -662,6 +722,9 @@ int      linux_link_set(const char *path, const char *target);
 int      linux_link_remove(const char *path);
 void     linux_links_save(void);
 uint32_t dpkg_start(int argc, char **argv, const char *cwd);
+int      dpkg_package_state(const char *name);   /* 2 configured, 1 unpacked/half-configured, 0 absent, -1 busy */
+void     dpkg_progress_file(const char *path);  /* report "N of M packages" while setup scripts run; NULL = off */
+int      dpkg_untar_xz(const char *archive, const char *dest, char *err, size_t n);  /* kernel-side .tar.xz unpack into the Linux root */
 typedef struct {
     char name[96];
     char version[64];
@@ -672,6 +735,12 @@ typedef struct {
 int      apt_store_search(const char *query, apt_store_package_t *out, int max);
 uint32_t apt_store_start(const char *operation, const char *package);
 int      apt_store_job_state(uint32_t pid); /* 0 running, 1 succeeded, -1 failed, -2 unknown */
+typedef struct {
+    char     name[64], version[48], section[32], summary[96];
+    uint32_t size_kb;
+    int      required;              /* Essential or Priority: required: removing it breaks the system */
+} apt_installed_t;
+int      apt_installed_list(apt_installed_t *out, int max);   /* from /var/lib/dpkg/status */
 /* software sources and options (kernel/dpkg.c; Settings > Update) */
 #define APT_SRC_MAIN      0x01      /* Debian 12 itself */
 #define APT_SRC_CONTRIB   0x02
@@ -704,6 +773,21 @@ int  linux_local_recv(int h, void *buf, size_t max, int timeout_ms);
 void linux_local_cancel(int h);
 int  linux_local_pending(int h);
 void linux_local_close(int h);
+/* Kernel hosted AF_UNIX services, used by Kryzen's native Wayland compositor. */
+int      linux_kserver_listen(const char *path);
+int      linux_kserver_accept(int listener);                 /* connection id, or -1 */
+int64_t  linux_kconn_read(int conn, void *buf, size_t n, int *kfds, int max_fds, int *nfds);
+int64_t  linux_kconn_write(int conn, const void *buf, size_t n, const int *kfds, int nfds);
+size_t   linux_kconn_room(int conn);
+void     linux_kconn_close(int conn);
+int64_t  linux_kfd_size(int kfd);
+uint64_t linux_kfd_page(int kfd, uint64_t offset);
+int      linux_kfd_copy(int kfd, uint64_t offset, void *dst, size_t n);
+int      linux_kfd_new_shm(const void *data, size_t n);
+void     linux_kfd_close(int kfd);
+void     wayland_init(void);
+int      wayland_ready(void);
+int      wayland_start_tor(const char *url);
 /* the real Tor Browser, downloaded from torproject.org into /opt/tor-browser */
 enum { TB_NONE, TB_INSTALLING, TB_INSTALLED, TB_RUNNING, TB_FAILED };
 int  torbrowser_state(char *msg, size_t n);             /* TB_*; msg = the latest progress or output line */
@@ -716,6 +800,8 @@ int  windows_state(char *msg, size_t n);                /* WIN_*; msg = the late
 int  windows_install(void);                             /* installs Wine and builds drive C: (background) */
 int  windows_installed(void);
 int  windows_run(const char *path);                     /* runs a .exe, .msi or Start Menu shortcut */
+int  windows_run_on_display(const char *path, int display); /* legacy argument; all apps share Kryzen's compositor */
+void windows_stop_display(int display);                 /* stops active Wine launches */
 int  windows_is_program(const char *path);              /* a PE file, an .msi or a Windows shortcut */
 int  windows_program_bits(const char *path);            /* 1 = 64-bit, 0 = 32-bit, -1 = not a PE file */
 int  windows_programs(char *out, size_t max);           /* "<name>\t<shortcut>" per line; returns how many */
@@ -734,6 +820,8 @@ int64_t  linux_syscall(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3, uint6
 void     linux_install_root(void);              /* creates /kryzen/linux */
 void     proc_set_fs_base(uint64_t v);
 uint64_t proc_get_fs_base(void);
+void     proc_set_gs_base(uint64_t v);
+uint64_t proc_get_gs_base(void);
 uint64_t user_brk(uint64_t want);
 void     user_console_write(const char *buf, size_t len);
 size_t   user_console_read(char *buf, size_t max);
@@ -794,6 +882,22 @@ void        kbd_layout_set(int i);
 const char *kbd_layout_name(int i);
 const char *kbd_layout_id_of(int i);
 int         kbd_layout_by_id(const char *id);
+int         kbd_set_repeat(int delay_ms, int rate_cps);   /* drivers/input.c: 0 ok, -1 no PS/2 keyboard answered */
+/* Key mapping (kernel/platform.c): codes are set-1 scan codes, +0x100 for E0 keys; 0 = off. */
+int         kbd_key_count(void);
+const char *kbd_key_name(int i);
+int         kbd_key_code(int i);
+const char *kbd_code_name(int code);
+int         kbd_key_find(const char *name);           /* name, alias or hex code; 0 off, -1 unknown */
+int         kbd_remap_count(void);
+int         kbd_remap_get(int i, int *from, int *to);
+int         kbd_remap_set(int from, int to);          /* to 0: off; to == from: remove */
+void        kbd_remap_clear(void);
+void        kbd_remap_load(void);
+void        kbd_capture_start(void);                  /* the next key pressed is recorded, not typed */
+void        kbd_capture_cancel(void);
+int         kbd_capture_result(void);                 /* code, or -1 still waiting */
+int         kbd_capturing(void);
 int input_caps_lock(void);          /* Caps Lock is on */
 
 /* Unified WM input event queue (input/input_events.c) */
@@ -846,7 +950,10 @@ uint32_t proc_spawn(const char *name, void (*fn)(void), int prio, uint32_t flags
 int      proc_kill(uint32_t pid);
 int      proc_kill_code(uint32_t pid, int code);
 void     proc_wake_early(uint32_t pid);     /* cut a kthread_sleep short */
+#define PROC_WAIT_PEEK 2      /* proc_wait_child: report, but leave it to be waited for again */
 int      proc_wait_child(uint32_t parent, int32_t want, int nohang, uint32_t *pid_out, int *code_out);
+void     proc_set_parent(uint32_t pid, uint32_t parent);
+uint32_t proc_last_pid(void);                          /* newest process id (rises as programs start) */
 void     proc_set_name(const char *name);
 void     proc_set_shared_vm(int on);
 int      proc_suspend(uint32_t pid);
@@ -860,12 +967,17 @@ int      user_stdin_read(char *buf, size_t max);
 int64_t  sys_unix_time(void);
 int64_t  sys_utc_time(void);                            /* real UTC (sys_unix_time is the clock's own zone) */
 int32_t  sys_utc_offset(void);                          /* seconds the clock is ahead of UTC */
+int32_t  sys_utc_offset_cached(void);                   /* the same once known, else 0 (no registry read) */
 void     sys_set_utc_offset(int32_t secs);
 int32_t  sys_tz_offset(void);                          /* chosen zone: seconds east of UTC */
 int      sys_tz_is_set(void);
 void     sys_set_tz_offset(int32_t secs);
 int      ntp_utc(int64_t *utc);                         /* asks pool.ntp.org; 0 ok */
 void     net_time_sync_start(void);                     /* after DHCP: measure the clock against UTC (background) */
+int      net_time_sync_now(void);                       /* the same, even when automatic time is off */
+int      net_time_sync_status(int64_t *when);           /* 0 never, 1 running, 2 synced (when = clock time), -1 no answer */
+int      sys_time_auto(void);                           /* "Set the time automatically" */
+void     sys_set_time_auto(int on);
 void     user_stdin_push(const char *text, size_t len);   /* Terminal -> program */
 void     user_set_foreground(uint32_t pid);
 uint32_t user_foreground(void);
@@ -912,10 +1024,18 @@ void    kfree_large(void *ptr, size_t size);
 typedef struct { int w, h; uint32_t *px; } image_t;
 int  image_decode(const uint8_t *data, size_t len, image_t *img, char *err, size_t errn);
 int  image_load(const char *path, image_t *img, char *err, size_t errn);
+int  image_load_alpha(const char *path, image_t *img, char *err, size_t errn);   /* alpha in the top byte, premultiplied */
 void image_free(image_t *img);
 void image_scale(const image_t *src, uint32_t *dst, int dw, int dh);   /* bilinear */
 int  image_save_png(const char *path, const uint32_t *px, int w, int h);
 int  image_is_picture_name(const char *name);
+int         camera_status(char *out, size_t n);
+int         camera_is_ready(void);
+int         camera_preview_request(void);
+int         camera_capture_request(void);
+int         camera_capture_pending(void);
+const char *camera_last_path(void);
+const image_t *camera_latest_image(void);
 
 /* IPC */
 typedef enum {
@@ -990,7 +1110,7 @@ void    tts_speak(const char *text, size_t len);
 void    speech_service_stt_once(void);
 void    speech_service_tts_once(void);
 void    ui_shell_init(void);
-enum { KBOOT_NORMAL = 0, KBOOT_INSTALLER, KBOOT_SAFE, KBOOT_TTY };
+enum { KBOOT_NORMAL = 0, KBOOT_INSTALLER, KBOOT_SAFE, KBOOT_TTY, KBOOT_LIVE };
 int     kernel_boot_mode(void);                 /* KBOOT_* from kryzen.mode= */
 int     kernel_installer_boot_mode(void);
 int     kernel_safe_mode(void);
@@ -999,9 +1119,13 @@ int     kernel_booted_uefi(void);               /* started by UEFI firmware */
 const char *kernel_cmdline(void);
 int     kernel_boot_option(const char *key, char *out, size_t n);
 int     kernel_installer_payload(int which, const void **data, size_t *size);
+typedef struct { int device; uint64_t start_sector, size; } boot_iso_file_t;
+int     boot_iso_open(const char *path, boot_iso_file_t *out);
+int     boot_iso_read(const boot_iso_file_t *file, uint64_t offset, void *buf, size_t len);
 void    ui_shell_display(const char *text);
 void    ui_shell_draw_frame(void);
 void    ui_shell_show_loading_desktop(void);
+void    ui_shell_set_boot_progress(int percent, const char *detail);
 void    ui_shell_show_lock_screen(void);
 void    ui_shell_show_setup_wizard(void);
 void    ui_shell_show_installer_wizard(void);

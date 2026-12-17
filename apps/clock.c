@@ -15,11 +15,8 @@
 #define CK_MAX_ALARMS 8
 
 static struct {
-    wm_window_t *win;
-    int tab;                            /* 0 alarm, 1 timer, 2 stopwatch */
     struct { int h, m, on; char label[24]; int fired_ymd; } alarm[CK_MAX_ALARMS];
     int nalarms, loaded;
-    int new_h, new_m;                   /* the "add alarm" spinner */
     /* timer */
     int timer_set_s;                    /* chosen length */
     int timer_running;
@@ -30,6 +27,26 @@ static struct {
     uint64_t sw_start, sw_acc;          /* ticks */
     uint64_t laps[10]; int nlaps;
 } ck;
+
+typedef struct { wm_window_t *win; int tab, new_h, new_m; } clock_window_state_t;
+#define CLOCK_WINDOW_MAX 8
+static clock_window_state_t ck_views[CLOCK_WINDOW_MAX];
+static clock_window_state_t *ck_view = &ck_views[0];
+#define ck_tab (ck_view->tab)
+#define ck_new_h (ck_view->new_h)
+#define ck_new_m (ck_view->new_m)
+
+static clock_window_state_t *ck_view_alloc(void)
+{
+    for (int i = 0; i < CLOCK_WINDOW_MAX; i++)
+        if (!ck_views[i].win || !desktop_window_is_open(ck_views[i].win)) return &ck_views[i];
+    return NULL;
+}
+
+static void ck_bind_window(wm_window_t *win)
+{
+    if (win && win->user_data) ck_view = (clock_window_state_t *)win->user_data;
+}
 
 /* ---- chime --------------------------------------------------------------------- */
 static void ck_chime(void)
@@ -63,7 +80,6 @@ static void ck_load(void)
     if (ck.loaded) return;
     ck.loaded = 1;
     ck.timer_set_s = 300;
-    ck.new_h = 7;
     char b[400];
     setting_get("alarms", b, sizeof(b));
     ck.nalarms = 0;
@@ -149,7 +165,7 @@ void clock_tick(void)
         notification_show("Timer", "Time is up.", NOTIF_WARNING, 20000);
         ck_chime();
     }
-    if (ck.win && (ck.timer_running || ck.sw_running)) desktop_invalidate();
+    if (desktop_app_window_count(desktop_app_find("Clock")) && (ck.timer_running || ck.sw_running)) desktop_invalidate();
 }
 
 /* ---- UI ----------------------------------------------------------------------- */
@@ -169,6 +185,7 @@ static void ck_btn(int x, int y, int w, const char *label, int primary)
 static void ck_draw(wm_window_t *win, uint32_t *fb)
 {
     (void)fb;
+    ck_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     ck_load();
@@ -176,12 +193,12 @@ static void ck_draw(wm_window_t *win, uint32_t *fb)
     /* tabs */
     for (int i = 0; i < 3; i++) {
         int tx = x + 20 + i * 110;
-        if (i == ck.tab) fb_fill_rounded_rect(tx, y + 12, 100, 32, 6, T(ACCENT));
-        ui_text_center(tx, y + 20, 100, ck_tabs[i], i == ck.tab ? T(ACCENT_TEXT) : T(TEXT));
+        if (i == ck_tab) fb_fill_rounded_rect(tx, y + 12, 100, 32, 6, T(ACCENT));
+        ui_text_center(tx, y + 20, 100, ck_tabs[i], i == ck_tab ? T(ACCENT_TEXT) : T(TEXT));
     }
     char b[64];
     int cy = y + 64;
-    if (ck.tab == 0) {
+    if (ck_tab == 0) {
         sys_time_t t;
         sys_get_time(&t);
         snprintf(b, sizeof(b), "%02d:%02d", t.hour, t.minute);
@@ -202,13 +219,13 @@ static void ck_draw(wm_window_t *win, uint32_t *fb)
         /* add */
         int ay = y + h - 60;
         fb_fill_rect(x, ay - 10, w, 1, T(BORDER));
-        snprintf(b, sizeof(b), "%02d", ck.new_h);
+        snprintf(b, sizeof(b), "%02d", ck_new_h);
         ck_btn(x + 20, ay, 34, "-", 0); fb_draw_text_bold(x + 64, ay + 9, b, T(TEXT)); ck_btn(x + 90, ay, 34, "+", 0);
         fb_draw_text_bold(x + 132, ay + 9, ":", T(TEXT));
-        snprintf(b, sizeof(b), "%02d", ck.new_m);
+        snprintf(b, sizeof(b), "%02d", ck_new_m);
         ck_btn(x + 144, ay, 34, "-", 0); fb_draw_text_bold(x + 188, ay + 9, b, T(TEXT)); ck_btn(x + 214, ay, 34, "+", 0);
         ck_btn(x + w - 140, ay, 120, "Add alarm", 1);
-    } else if (ck.tab == 1) {
+    } else if (ck_tab == 1) {
         ck_fmt_hms(ck_timer_left(), b, sizeof(b));
         if (!ck.timer_running && !ck.timer_left_s) ck_fmt_hms(ck.timer_set_s, b, sizeof(b));
         int tw = fb_text_width_scaled(b, 4);
@@ -244,27 +261,28 @@ static void ck_draw(wm_window_t *win, uint32_t *fb)
 
 static void ck_event(wm_window_t *win, wm_input_event_t *e)
 {
+    ck_bind_window(win);
     if (e->type != IE_MOUSE_DOWN || e->data.mouse.button != 1) return;
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     int mx = e->data.mouse.x, my = e->data.mouse.y;
-    for (int i = 0; i < 3; i++) if (ui_hit(mx, my, 20 + i * 110, 12, 100, 32)) { ck.tab = i; return; }
+    for (int i = 0; i < 3; i++) if (ui_hit(mx, my, 20 + i * 110, 12, 100, 32)) { ck_tab = i; return; }
     int cy = 64;
-    if (ck.tab == 0) {
+    if (ck_tab == 0) {
         cy += 60;
         for (int i = 0; i < ck.nalarms; i++, cy += 46) {
             if (ui_hit(mx, my, w - 130, cy + 6, 50, 28)) { ck.alarm[i].on = !ck.alarm[i].on; ck_save(); return; }
             if (ui_hit(mx, my, w - 74, cy + 6, 60, 28)) { ck_delete_alarm(i); return; }
         }
         int ay = h - 60;
-        if (ui_hit(mx, my, 20, ay, 34, 34)) ck.new_h = (ck.new_h + 23) % 24;
-        else if (ui_hit(mx, my, 90, ay, 34, 34)) ck.new_h = (ck.new_h + 1) % 24;
-        else if (ui_hit(mx, my, 144, ay, 34, 34)) ck.new_m = (ck.new_m + 55) % 60;
-        else if (ui_hit(mx, my, 214, ay, 34, 34)) ck.new_m = (ck.new_m + 5) % 60;
+        if (ui_hit(mx, my, 20, ay, 34, 34)) ck_new_h = (ck_new_h + 23) % 24;
+        else if (ui_hit(mx, my, 90, ay, 34, 34)) ck_new_h = (ck_new_h + 1) % 24;
+        else if (ui_hit(mx, my, 144, ay, 34, 34)) ck_new_m = (ck_new_m + 55) % 60;
+        else if (ui_hit(mx, my, 214, ay, 34, 34)) ck_new_m = (ck_new_m + 5) % 60;
         else if (ui_hit(mx, my, w - 140, ay, 120, 34)) {
-            if (ck_add_alarm(ck.new_h, ck.new_m, "Alarm") != 0) notification_show("Clock", "There are already 8 alarms.", NOTIF_WARNING, 3000);
+            if (ck_add_alarm(ck_new_h, ck_new_m, "Alarm") != 0) notification_show("Clock", "There are already 8 alarms.", NOTIF_WARNING, 3000);
         }
-    } else if (ck.tab == 1) {
+    } else if (ck_tab == 1) {
         static const int presets[5] = { 60, 300, 600, 1500, 3600 };
         int bw = (w - 40 - 4 * 8) / 5;
         for (int i = 0; i < 5; i++) if (ui_hit(mx, my, 20 + i * (bw + 8), cy + 130, bw, 34)) { ck.timer_running = 0; ck.timer_left_s = 0; ck.timer_set_s = presets[i]; return; }
@@ -291,10 +309,19 @@ static void ck_event(wm_window_t *win, wm_input_event_t *e)
 
 wm_window_t *clock_app_open(int x, int y, int w, int h)
 {
+    clock_window_state_t *state = ck_view_alloc();
+    if (!state) return NULL;
+    memset(state, 0, sizeof(*state));
+    ck_view = state;
+    state->new_h = 7;
     ck_load();
-    ck.win = wm_create_window("Clock", x, y, w, h, WS_DEFAULT, ck_draw, ck_event);
-    if (ck.win) ck.win->icon = ICON_CLOCK;
-    return ck.win;
+    wm_window_t *win = wm_create_window("Clock", x, y, w, h, WS_DEFAULT, ck_draw, ck_event);
+    if (win) {
+        state->win = win;
+        win->user_data = state;
+        win->icon = ICON_CLOCK;
+    }
+    return win;
 }
 
 /* ---- Terminal / JARVIS ------------------------------------------------------------ */
@@ -395,7 +422,23 @@ int c_stopwatch(int argc, char **argv)
 }
 
 /* ---- Run (Win+R) --------------------------------------------------------------------- */
-static struct { wm_window_t *win; char text[200]; int len; char err[96]; } rn;
+typedef struct { wm_window_t *win; char text[200]; int len; char err[96]; } run_window_state_t;
+#define RUN_WINDOW_MAX 8
+static run_window_state_t rn_slots[RUN_WINDOW_MAX];
+static run_window_state_t *rn_current = &rn_slots[0];
+#define rn (*rn_current)
+
+static run_window_state_t *rn_state_alloc(void)
+{
+    for (int i = 0; i < RUN_WINDOW_MAX; i++)
+        if (!rn_slots[i].win || !desktop_window_is_open(rn_slots[i].win)) return &rn_slots[i];
+    return NULL;
+}
+
+static void rn_bind_window(wm_window_t *win)
+{
+    if (win && win->user_data) rn_current = (run_window_state_t *)win->user_data;
+}
 
 static void rn_go(void)
 {
@@ -406,12 +449,12 @@ static void rn_go(void)
     rn.err[0] = 0;
     sh_path(t, p, sizeof(p));
     int idx = desktop_app_find(t);
-    if (idx >= 0) desktop_app_launch(idx);
+    if (idx >= 0) desktop_app_launch_new(idx);
     else if (!strchr(t, ' ') && (sh_isdir(p) || vfs_exists(p))) { char *a[2] = { (char *)"open", p }; c_open(2, a); }
     else if (pkg_run(t)) { /* an installed app */ }
     else {
         /* anything else: a command, shown in the Terminal */
-        desktop_app_launch(desktop_app_find("Terminal"));
+        desktop_app_launch_new(desktop_app_find("Terminal"));
         term_echo_command(t);
         terminal_app_execute_command(t);
     }
@@ -421,6 +464,7 @@ static void rn_go(void)
 static void rn_draw(wm_window_t *win, uint32_t *fb)
 {
     (void)fb;
+    rn_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     fb_fill_rect(x, y, w, h, T(WINDOW));
@@ -438,6 +482,7 @@ static void rn_draw(wm_window_t *win, uint32_t *fb)
 
 static void rn_event(wm_window_t *win, wm_input_event_t *e)
 {
+    rn_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     if (e->type == IE_TEXT_INPUT) {
@@ -457,11 +502,17 @@ static void rn_event(wm_window_t *win, wm_input_event_t *e)
 wm_window_t *run_app_open(int x, int y, int w, int h)
 {
     (void)x; (void)y;
-    rn.text[0] = 0;
-    rn.len = 0;
+    run_window_state_t *state = rn_state_alloc();
+    if (!state) return NULL;
+    memset(state, 0, sizeof(*state));
+    rn_current = state;
     int W = (int)fb_get_width(), H = (int)fb_get_height();
-    rn.win = wm_create_window("Run", 12, H - TASKBAR_H - h - 12, w, h, WS_FIXED, rn_draw, rn_event);
+    wm_window_t *win = wm_create_window("Run", 12, H - TASKBAR_H - h - 12, w, h, WS_FIXED, rn_draw, rn_event);
     (void)W;
-    if (rn.win) rn.win->icon = ICON_TERMINAL;
-    return rn.win;
+    if (win) {
+        state->win = win;
+        win->user_data = state;
+        win->icon = ICON_TERMINAL;
+    }
+    return win;
 }

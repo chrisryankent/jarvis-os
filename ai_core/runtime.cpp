@@ -215,10 +215,10 @@ public:
 
         if (who[0] != '\0') {
             snprintf(greeting, sizeof(greeting),
-                     "%s ready, %s. Say a command.", assistant_name(), who);
+                     "%s is ready, %s. You do not need to say my name first.", assistant_name(), who);
         } else {
             snprintf(greeting, sizeof(greeting),
-                     "%s ready. Say a command.", assistant_name());
+                     "%s is ready. You do not need to say my name first.", assistant_name());
         }
 
         append_context(Role::ASSISTANT, greeting);

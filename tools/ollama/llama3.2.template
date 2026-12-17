@@ -1,0 +1,59 @@
+{{- /*
+Llama 3.2 chat format for Kryzen OS, made from Ollama's official llama3.2
+template (registry.ollama.ai library/llama3.2, blob sha256:966de95c...).
+One change: the tool list is at the very start of the system message instead
+of inside the newest user message (which keeps only the short official
+instruction to answer with a function call). Kryzen sends the same 52 tools and nearly
+the same system prompt every time, so Ollama keeps that part cached and reads
+only what is new; the official layout re-read every tool on each request
+(about 8 minutes on a laptop processor) and showed no tools at all after the
+first tool call. Meta allows the definitions in the system message. Tool
+calls are written exactly as in the official template, so Ollama's
+tool-call parser still recognises them.
+*/ -}}
+<|start_header_id|>system<|end_header_id|>
+
+Cutting Knowledge Date: December 2023
+{{- if .Tools }}
+
+You can call these functions. To call one, answer with only a JSON object in the format {"name": function name, "parameters": dictionary of argument name and its value}. Do not use variables. Call only functions from this list.
+
+{{ range .Tools }}
+{{- . }}
+{{ end }}
+{{- end }}
+{{- if .System }}
+
+{{ .System }}
+{{- end }}<|eot_id|>
+{{- range $i, $_ := .Messages }}
+{{- $last := eq (len (slice $.Messages $i)) 1 }}
+{{- if eq .Role "user" }}<|start_header_id|>user<|end_header_id|>
+{{- if and $.Tools $last }}
+
+Given the functions in the system message, respond with a JSON for a function call with its proper arguments that best answers the given prompt.
+
+Respond in the format {"name": function name, "parameters": dictionary of argument name and its value}. Do not use variables.
+
+{{ .Content }}<|eot_id|>
+{{- else }}
+
+{{ .Content }}<|eot_id|>
+{{- end }}{{ if $last }}<|start_header_id|>assistant<|end_header_id|>
+
+{{ end }}
+{{- else if eq .Role "assistant" }}<|start_header_id|>assistant<|end_header_id|>
+{{- if .ToolCalls }}
+{{ range .ToolCalls }}
+{"name": "{{ .Function.Name }}", "parameters": {{ .Function.Arguments }}}{{ end }}
+{{- else }}
+
+{{ .Content }}
+{{- end }}{{ if not $last }}<|eot_id|>{{ end }}
+{{- else if eq .Role "tool" }}<|start_header_id|>ipython<|end_header_id|>
+
+{{ .Content }}<|eot_id|>{{ if $last }}<|start_header_id|>assistant<|end_header_id|>
+
+{{ end }}
+{{- end }}
+{{- end }}

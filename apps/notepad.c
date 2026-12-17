@@ -5,7 +5,7 @@
  *
  * A plain-text editor.
  *
- *   File    New (Ctrl+N), Open (Ctrl+O), Save (Ctrl+S), Save As
+ *   File    New window (Ctrl+N), Open in a new window (Ctrl+O), Save (Ctrl+S), Save As
  *           (Ctrl+Shift+S), Exit. Asks before discarding unsaved changes,
  *           including when the window is closed.
  *   Edit    Undo (Ctrl+Z), Redo (Ctrl+Y), Cut / Copy / Paste (Ctrl+X/C/V,
@@ -30,6 +30,7 @@
 
 void file_explorer_refresh(void);           /* apps/file_explorer.c */
 void desktop_files_changed(void);           /* desktop/desktop.c    */
+wm_window_t *desktop_app_launch_new(int index);
 
 #define NP_MAX_TEXT   (4u << 20)            /* 4 MB */
 #define NP_MENU_H     28
@@ -710,10 +711,19 @@ static void goto_line(int line)
  * Menus
  * ========================================================================== */
 enum {
-    M_NEW = 1, M_NEWWINDOW, M_OPEN, M_SAVE, M_SAVEAS, M_EXIT,
+    M_NEW = 1, M_OPEN, M_SAVE, M_SAVEAS, M_EXIT,
     M_UNDO, M_REDO, M_CUT, M_COPY, M_PASTE, M_DELETE, M_FIND, M_FINDNEXT, M_REPLACE, M_GOTO,
     M_SELALL, M_TIMEDATE, M_WRAP, M_STATUS, M_ABOUT,
 };
+
+static wm_window_t *np_open_new_window(int show_open_dialog)
+{
+    wm_window_t *win = desktop_app_launch_new(desktop_app_find("Notepad"));
+    if (!win) return NULL;
+    np_select_window(win);
+    if (show_open_dialog) guard(AFTER_OPEN_DIALOG, NULL);
+    return win;
+}
 
 static void insert_time_date(void)
 {
@@ -728,9 +738,8 @@ static void do_menu(int id, void *ctx)
 {
     (void)ctx;
     switch (id) {
-    case M_NEW:      guard(AFTER_NEW, NULL); break;
-    case M_NEWWINDOW: desktop_app_launch_new(desktop_app_find("Notepad")); break;
-    case M_OPEN:     guard(AFTER_OPEN_DIALOG, NULL); break;
+    case M_NEW:      np_open_new_window(0); break;
+    case M_OPEN:     np_open_new_window(1); break;
     case M_SAVE:     save(); break;
     case M_SAVEAS:   open_dialog(DLG_SAVEAS); break;
     case M_EXIT:     wm_request_close(np_ctx.window); break;
@@ -771,14 +780,13 @@ static void open_menu(int which)
     (void)ro;
     if (which == 0) {
         ui_menu_item_t it[] = {
-            { "New               Ctrl+N", M_NEW, 0, 0 },
-            { "New window  Ctrl+Shift+N", M_NEWWINDOW, 0, 0 },
-            { "Open...           Ctrl+O", M_OPEN, 0, 0 },
+            { "New window        Ctrl+N", M_NEW, 0, 0 },
+            { "Open in new window Ctrl+O", M_OPEN, 0, 0 },
             { "Save              Ctrl+S", M_SAVE, 0, 0 },
             { "Save as...  Ctrl+Shift+S", M_SAVEAS, 0, 0 },
             { "Exit",                     M_EXIT, 0, 1 },
         };
-        ui_menu_open(x, y, it, 6, do_menu, NULL);
+        ui_menu_open(x, y, it, 5, do_menu, NULL);
     } else if (which == 1) {
         ui_menu_item_t it[] = {
             { "Undo              Ctrl+Z", M_UNDO, !np_ctx.undo_n, 0 },
@@ -1133,7 +1141,7 @@ static void dialog_event(wm_input_event_t *ev, int w, int h)
         if (ui_hit(mx, my, px + 16, ly, pw - 32, lh)) {
             int i = np_ctx.dlg_scroll + (my - ly) / 22;
             if (i >= np_ctx.dlg_count) return;
-            int dbl = i == np_ctx.dlg_click_idx && ev->timestamp - np_ctx.dlg_click_tick <= 50;
+            int dbl = i == np_ctx.dlg_click_idx && ev->timestamp - np_ctx.dlg_click_tick <= (uint32_t)ui_double_click_ticks();
             np_ctx.dlg_click_idx = dbl ? -1 : i;
             np_ctx.dlg_click_tick = ev->timestamp;
             np_ctx.dlg_sel = i;
@@ -1238,7 +1246,7 @@ void notepad_event_callback(wm_window_t *win, wm_input_event_t *event)
             return;
         }
         if (button != 1) return;
-        int dbl = pos == np_ctx.last_click_pos && event->timestamp - np_ctx.last_click_tick <= 50;
+        int dbl = pos == np_ctx.last_click_pos && event->timestamp - np_ctx.last_click_tick <= (uint32_t)ui_double_click_ticks();
         np_ctx.last_click_pos = dbl ? -1 : pos;
         np_ctx.last_click_tick = event->timestamp;
         if (dbl) {                                                  /* select the word */
@@ -1283,7 +1291,7 @@ void notepad_event_callback(wm_window_t *win, wm_input_event_t *event)
     int ctrl = mods & KMOD_CTRL, shift = mods & KMOD_SHIFT;
     char lk = (key < 128) ? (char)((key >= 'A' && key <= 'Z') ? key + 32 : key) : 0;
 
-    if (ctrl && shift && lk == 'n') { desktop_app_launch_new(desktop_app_find("Notepad")); return; }
+    if (ctrl && shift && lk == 'n') { np_open_new_window(0); return; }
     if (ctrl && lk) {
         switch (lk) {
         case 'n': do_menu(M_NEW, NULL); return;
@@ -1406,13 +1414,12 @@ wm_window_t *notepad_app_open(int x, int y, int w, int h)
     return win;
 }
 
-/* Opens (or focuses) Notepad and loads a file, asking first if the current
- * document has unsaved changes. */
+/* A file opened from Files gets its own Notepad window and document state. */
 void notepad_open_file(const char *path)
 {
-    desktop_app_launch(desktop_app_find("Notepad"));
-    if (!np_is_open()) return;
-    np_select_preferred();
+    wm_window_t *win = desktop_app_launch_new(desktop_app_find("Notepad"));
+    if (!win) return;
+    np_select_window(win);
     guard(AFTER_OPEN_PATH, path);
     desktop_invalidate();
 }

@@ -42,6 +42,11 @@ static int im_new(image_t *img, int w, int h)
     return img->px != NULL;
 }
 
+/* Icons keep their transparency: alpha in the top byte of each pixel, over
+ * colours already multiplied by it. Pictures (Photos) are shown over black
+ * and have 0 there, as they always had. */
+static int g_keep_alpha;
+
 static void im_err(char *err, size_t n, const char *msg)
 {
     if (err && n) { strncpy(err, msg, n - 1); err[n - 1] = 0; }
@@ -341,9 +346,11 @@ static int png_decode(const uint8_t *d, size_t n, image_t *img, char *err, size_
                     else if (trns_r >= 0 && depth == 8 && r == trns_r && g == trns_g && b == trns_b) a = 0;
                 }
                 /* Transparent areas are shown over black, the usual viewer
-                 * background. */
+                 * background. With g_keep_alpha (icons) the alpha stays in
+                 * the top byte too, over colours already multiplied by it. */
                 r = r * a / 255; g = g * a / 255; b = b * a / 255;
-                img->px[(size_t)oy * w + ox] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+                img->px[(size_t)oy * w + ox] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b |
+                                               (g_keep_alpha ? (uint32_t)a << 24 : 0);
             }
         }
         off += (stride + 1) * ph;
@@ -649,14 +656,125 @@ static int bmp_decode(const uint8_t *d, size_t n, image_t *img, char *err, size_
 }
 
 /* ========================================================================= */
+/* XPM (X PixMap): the C source format old X programs ship their icons in
+ * (/usr/share/pixmaps/python3.11.xpm). A header string "w h colours chars",
+ * one string per colour ("ab c #RRGGBB", or "None" for transparent), then a
+ * string per row. Colour names other than #hex and None show as grey. */
+static int xpm_hex(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+
+static int xpm_decode(const uint8_t *d, size_t n, image_t *img, char *err, size_t errn)
+{
+    /* the quoted strings, in order (static: the desktop's stack is small) */
+    static const char *str[1 + 4096 + 1024];
+    static size_t len[sizeof(str) / sizeof(str[0])];
+    int ns = 0;
+    for (size_t i = 0; i < n && ns < (int)(sizeof(str) / sizeof(str[0]));) {
+        if (d[i] == '/' && i + 1 < n && d[i + 1] == '*') {            /* comments may hold quotes */
+            i += 2;
+            while (i + 1 < n && !(d[i] == '*' && d[i + 1] == '/')) i++;
+            i += 2;
+            continue;
+        }
+        if (d[i] != '"') { i++; continue; }
+        size_t j = i + 1;
+        while (j < n && d[j] != '"') j++;
+        if (j >= n) break;
+        str[ns] = (const char *)d + i + 1;
+        len[ns++] = j - i - 1;
+        i = j + 1;
+    }
+    int w = 0, h = 0, nc = 0, cpp = 0;
+    if (ns < 1) { im_err(err, errn, "Not an XPM picture"); return -1; }
+    {
+        const char *p = str[0], *e = str[0] + len[0];
+        int *v[4] = { &w, &h, &nc, &cpp };
+        for (int k = 0; k < 4; k++) {
+            while (p < e && *p == ' ') p++;
+            while (p < e && *p >= '0' && *p <= '9') *v[k] = *v[k] * 10 + (*p++ - '0');
+        }
+    }
+    if (w <= 0 || h <= 0 || w > 1024 || h > 1024 || nc <= 0 || nc > 4096 || cpp < 1 || cpp > 2 || ns < 1 + nc + h) {
+        im_err(err, errn, "This XPM picture is not supported");
+        return -1;
+    }
+    static uint32_t table[65536];                   /* by the colour's 1 or 2 characters */
+    static uint8_t known[65536];
+    memset(known, 0, sizeof(known));
+    for (int c = 0; c < nc; c++) {
+        const char *p = str[1 + c];
+        size_t l = len[1 + c];
+        if (l < (size_t)cpp) continue;
+        unsigned key = (unsigned char)p[0] | (cpp == 2 ? (unsigned)(unsigned char)p[1] << 8 : 0);
+        uint32_t col = 0x00808080u | 0xFF000000u;
+        /* the visual of key "c" */
+        for (size_t k = (size_t)cpp; k + 2 < l; k++) {
+            if (p[k] == 'c' && p[k - 1] == ' ' && p[k + 1] == ' ') {
+                const char *v = p + k + 2;
+                size_t vl = l - (k + 2);
+                while (vl && *v == ' ') { v++; vl--; }
+                if (vl >= 4 && (v[0] == 'N' || v[0] == 'n') && (v[1] == 'o' || v[1] == 'O')) col = 0;
+                else if (vl >= 7 && v[0] == '#') {
+                    int digits = 0;
+                    while (digits < (int)vl - 1 && xpm_hex(v[1 + digits]) >= 0) digits++;
+                    int per = digits / 3;
+                    if (per >= 1) {
+                        uint32_t rgb[3];
+                        for (int q = 0; q < 3; q++) {
+                            int hi = xpm_hex(v[1 + q * per]), lo = per > 1 ? xpm_hex(v[2 + q * per]) : hi;
+                            rgb[q] = (uint32_t)(hi * 16 + lo);
+                        }
+                        col = 0xFF000000u | rgb[0] << 16 | rgb[1] << 8 | rgb[2];
+                    }
+                } else if (vl >= 5 && !strncmp(v, "black", 5)) col = 0xFF000000u;
+                else if (vl >= 5 && !strncmp(v, "white", 5)) col = 0xFFFFFFFFu;
+                break;
+            }
+        }
+        table[key] = col;
+        known[key] = 1;
+    }
+    if (im_new(img, w, h)) { im_err(err, errn, "Out of memory"); return -1; }
+    for (int y = 0; y < h; y++) {
+        const char *p = str[1 + nc + y];
+        size_t l = len[1 + nc + y];
+        for (int x = 0; x < w; x++) {
+            uint32_t col = 0;
+            if ((size_t)(x + 1) * cpp <= l) {
+                unsigned key = (unsigned char)p[x * cpp] | (cpp == 2 ? (unsigned)(unsigned char)p[x * cpp + 1] << 8 : 0);
+                if (known[key]) col = table[key];
+            }
+            uint32_t a = col >> 24;
+            if (!g_keep_alpha && a == 0) col = 0;    /* over black, like the other formats */
+            if (!g_keep_alpha) col &= 0x00FFFFFFu;
+            img->px[(size_t)y * w + x] = col;
+        }
+    }
+    return 0;
+}
+
 int image_decode(const uint8_t *d, size_t n, image_t *img, char *err, size_t errn)
 {
     memset(img, 0, sizeof(*img));
+    if (n >= 9 && !memcmp(d, "/* XPM */", 9)) return xpm_decode(d, n, img, err, errn);
     if (n >= 8 && !memcmp(d, "\x89PNG\r\n\x1a\n", 8)) return png_decode(d, n, img, err, errn);
     if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8) return jpeg_decode(d, n, img, err, errn);
     if (n >= 2 && d[0] == 'B' && d[1] == 'M') return bmp_decode(d, n, img, err, errn);
     im_err(err, errn, "Not a picture (PNG, JPEG or BMP)");
     return -1;
+}
+
+/* image_load, keeping transparency (see g_keep_alpha). */
+int image_load_alpha(const char *path, image_t *img, char *err, size_t errn)
+{
+    g_keep_alpha = 1;
+    int rc = image_load(path, img, err, errn);
+    g_keep_alpha = 0;
+    if (rc == 0) {                                  /* JPEG, BMP: no alpha at all, so all of it shows */
+        size_t n = (size_t)img->w * img->h, i = 0;
+        while (i < n && !(img->px[i] >> 24)) i++;
+        if (i == n) for (i = 0; i < n; i++) img->px[i] |= 0xFF000000u;
+    }
+    return rc;
 }
 
 int image_is_picture_name(const char *name)
@@ -712,7 +830,7 @@ void image_scale(const image_t *src, uint32_t *dst, int dw, int dh)
             uint32_t a = src->px[(size_t)y0 * src->w + x0], b = src->px[(size_t)y0 * src->w + x1];
             uint32_t c = src->px[(size_t)y1 * src->w + x0], e = src->px[(size_t)y1 * src->w + x1];
             uint32_t out = 0;
-            for (int sh = 0; sh <= 16; sh += 8) {
+            for (int sh = 0; sh <= 24; sh += 8) {            /* the top byte: alpha, when kept */
                 int top = (int)((a >> sh) & 255) * (256 - wx) + (int)((b >> sh) & 255) * wx;
                 int bot = (int)((c >> sh) & 255) * (256 - wx) + (int)((e >> sh) & 255) * wx;
                 out |= (uint32_t)(((top * (256 - wy) + bot * wy) >> 16) & 255) << sh;

@@ -21,11 +21,29 @@
 #define AS_CHIPS_H   34
 #define AS_INPUT_H   48
 
-static struct {
+typedef struct {
     wm_window_t *window;
     char input[120];
     int input_len;
-} g_assistant;
+} assistant_state_t;
+
+#define ASSISTANT_WINDOW_MAX 8
+static assistant_state_t g_assistant_slots[ASSISTANT_WINDOW_MAX];
+static assistant_state_t *g_assistant_current = &g_assistant_slots[0];
+#define g_assistant (*g_assistant_current)
+
+static assistant_state_t *assistant_state_alloc(void)
+{
+    for (int i = 0; i < ASSISTANT_WINDOW_MAX; i++)
+        if (!g_assistant_slots[i].window || !desktop_window_is_open(g_assistant_slots[i].window))
+            return &g_assistant_slots[i];
+    return NULL;
+}
+
+static void assistant_bind_window(wm_window_t *win)
+{
+    if (win && win->user_data) g_assistant_current = (assistant_state_t *)win->user_data;
+}
 
 static const char *const g_as_chips[] = {
     "What is open?", "System status", "Write a note in Notepad", "Search the web for today's news",
@@ -79,6 +97,7 @@ static void assistant_draw_off(int x, int y, int w, int h)
 void assistant_draw_callback(wm_window_t *win, uint32_t *framebuffer)
 {
     (void)framebuffer;
+    assistant_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     if (strcmp(win->title, assistant_name()))
@@ -202,6 +221,7 @@ void assistant_draw_callback(wm_window_t *win, uint32_t *framebuffer)
 
 void assistant_event_callback(wm_window_t *win, wm_input_event_t *event)
 {
+    assistant_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
 
@@ -265,7 +285,10 @@ void assistant_event_callback(wm_window_t *win, wm_input_event_t *event)
 
 wm_window_t *assistant_app_open(int x, int y, int w, int h)
 {
-    memset(&g_assistant, 0, sizeof(g_assistant));
+    assistant_state_t *state = assistant_state_alloc();
+    if (!state) return NULL;
+    memset(state, 0, sizeof(*state));
+    g_assistant_current = state;
 
     wm_window_t *win = wm_create_window(assistant_name(), x, y, w, h, WS_DEFAULT,
                                         assistant_draw_callback,
@@ -275,6 +298,7 @@ wm_window_t *assistant_app_open(int x, int y, int w, int h)
     win->icon = ICON_COPILOT;
     win->min_w = 340;
     win->min_h = 300;
-    g_assistant.window = win;
+    state->window = win;
+    win->user_data = state;
     return win;
 }

@@ -33,6 +33,7 @@ enum { INSTALLER_PHASE_IDLE, INSTALLER_PHASE_PARTITIONS,
 
 static installer_status_t g_installer_status;
 static uint8_t g_verify_buf[32768];
+static uint8_t g_iso_verify_buf[32768];
 
 static void installer_progress(int phase, int percent, const char *detail)
 {
@@ -166,6 +167,43 @@ static int installer_verify_range(const char *path, const void *source, size_t s
     return 0;
 }
 
+/* Verify the copied layer archive without first loading its gigabytes into
+ * RAM. Reads are bounded, so the installer can copy directly from the ISO. */
+static int installer_verify_iso_range(const char *path, const boot_iso_file_t *source,
+                                     const char *what, int pct_from, int pct_to,
+                                     char *err, size_t n)
+{
+    uint32_t on_disk = 0;
+    int is_dir = 0;
+    if (!source || source->size > UINT32_MAX ||
+        fatfs_stat(path, &is_dir, &on_disk) != 0 || is_dir || on_disk != source->size) {
+        snprintf(err, n, "verification failed for %s (wrong size)", path);
+        return -1;
+    }
+    uint64_t offset = 0, next_report = 4u * 1024u * 1024u;
+    int span = pct_to - pct_from;
+    while (offset < source->size) {
+        size_t want = source->size - offset < sizeof(g_iso_verify_buf)
+                    ? (size_t)(source->size - offset) : sizeof(g_iso_verify_buf);
+        if (boot_iso_read(source, offset, g_iso_verify_buf, want) != (int)want ||
+            fatfs_read(path, offset, g_verify_buf, want) != (int)want ||
+            memcmp(g_iso_verify_buf, g_verify_buf, want)) {
+            snprintf(err, n, "verification failed for %s", path);
+            return -1;
+        }
+        offset += want;
+        if (offset >= next_report || offset == source->size) {
+            char line[96];
+            snprintf(line, sizeof(line), "Checking %s: %u of %u MB",
+                     what, (unsigned)(offset >> 20), (unsigned)(source->size >> 20));
+            installer_progress(INSTALLER_PHASE_VERIFY,
+                               pct_from + (int)((uint64_t)span * offset / source->size), line);
+            next_report = offset + (4u * 1024u * 1024u);
+        }
+    }
+    return 0;
+}
+
 static int installer_verify_file(const char *path, const void *source,
                                  size_t size, char *err, size_t n)
 {
@@ -232,6 +270,53 @@ static int installer_put_large(const char *mount, const char *path, const void *
                            pct_from + (int)((uint64_t)(half - pct_from) * done / size), line);
     }
     return installer_verify_range(path, data, size, what, half, pct_to, err, n);
+}
+
+static int installer_put_large_iso(const char *mount, const char *path,
+                                   const boot_iso_file_t *source, const char *what,
+                                   int pct_from, int pct_to, char *err, size_t n)
+{
+    enum { PUT_CHUNK = 4u << 20 };
+    if (!source || !source->size || source->size > UINT32_MAX) {
+        snprintf(err, n, "the ISO contains an unsupported %s archive", what);
+        return -1;
+    }
+    if (installer_make_parents(mount, path) != 0) {
+        snprintf(err, n, "could not create the folder for %s", what);
+        return -1;
+    }
+    uint8_t *buf = (uint8_t *)kmalloc_large(PUT_CHUNK);
+    if (!buf) {
+        snprintf(err, n, "not enough memory to copy %s", what);
+        return -1;
+    }
+    int half = pct_from + (pct_to - pct_from) / 2;
+    uint64_t done = 0;
+    int rc = 0;
+    while (done < source->size) {
+        size_t k = source->size - done < PUT_CHUNK
+                 ? (size_t)(source->size - done) : PUT_CHUNK;
+        if (boot_iso_read(source, done, buf, k) != (int)k) {
+            snprintf(err, n, "could not read %s from the installer ISO", what);
+            rc = -1;
+            break;
+        }
+        int wr = done ? fatfs_append(path, buf, k) : fatfs_write_file(path, buf, k);
+        if (wr != 0) {
+            snprintf(err, n, "could not write %s to the EFI partition", what);
+            rc = -1;
+            break;
+        }
+        done += k;
+        char line[96];
+        snprintf(line, sizeof(line), "Copying %s: %u of %u MB",
+                 what, (unsigned)(done >> 20), (unsigned)(source->size >> 20));
+        installer_progress(INSTALLER_PHASE_KERNEL,
+                           pct_from + (int)((uint64_t)(half - pct_from) * done / source->size), line);
+    }
+    kfree_large(buf, PUT_CHUNK);
+    if (rc != 0) return rc;
+    return installer_verify_iso_range(path, source, what, half, pct_to, err, n);
 }
 
 /* Reusing somebody else's EFI System Partition: it must be FAT, have room,
@@ -377,8 +462,13 @@ int installer_install_disk(int dev, int manual, uint64_t gap_start,
                            char *err, size_t n)
 {
     const void *kernel_image = NULL;
+    const void *layers_mem = NULL;
     const uint8_t *efi_image = NULL, *boot_img = NULL, *core_img = NULL, *data = NULL;
-    size_t kernel_size = 0, efi_size = 0, boot_size = 0, core_size = 0, size = 0;
+    size_t kernel_size = 0, efi_size = 0, boot_size = 0, core_size = 0, size = 0, layers_mem_size = 0;
+    boot_iso_file_t layers_iso;
+    memset(&layers_iso, 0, sizeof(layers_iso));
+    int have_layers_mem = kernel_installer_payload(3, &layers_mem, &layers_mem_size) == 0 && layers_mem_size > 1024;
+    int have_layers_iso = !have_layers_mem && boot_iso_open("/boot/kryzen-layers.tar", &layers_iso) == 0 && layers_iso.size > 1024;
     uint64_t bios_start = 0, bios_sectors = 0, efi_start, efi_sectors, data_start, data_sectors;
     int efi_partition_num = 0;
     block_info_t info;
@@ -412,12 +502,45 @@ int installer_install_disk(int dev, int manual, uint64_t gap_start,
         snprintf(err, n, "the installer media is missing a valid kernel or boot loader");
         goto fail;
     }
+
+    /* Refuse undersized targets before the partition manager writes even the
+     * first GPT sector. Debian's bundled packages alone occupy about 4.6 GiB
+     * when installed; 8 GiB leaves room for Tor Browser and system state. */
+    {
+        uint64_t min_data_mb = (have_layers_mem || have_layers_iso) ? 8192 : 1024;
+        uint64_t planned_data_mb = data_size_mb;
+        if (manual && !planned_data_mb && gap_end >= gap_start)
+            planned_data_mb = (gap_end - gap_start + 1) / 2048ull;
+        if (!manual) {
+            uint64_t data_lba = ((4096ull + efi_size_mb * 2048ull + 2047ull) & ~2047ull);
+            uint64_t last = info.sectors > 34 ? info.sectors - 34 : 0;
+            planned_data_mb = last > data_lba ? (last - data_lba + 1) / 2048ull : 0;
+        } else if (!reuse_efi) {
+            uint64_t data_lba = ((gap_start + efi_size_mb * 2048ull + 2047ull) & ~2047ull);
+            planned_data_mb = data_size_mb ? data_size_mb : (gap_end >= data_lba ? (gap_end - data_lba + 1) / 2048ull : 0);
+        }
+        if (planned_data_mb < min_data_mb) {
+            snprintf(err, n, "the selected layout has %llu MB for Kryzen data; at least %llu MB is needed for the bundled software",
+                     (unsigned long long)planned_data_mb, (unsigned long long)min_data_mb);
+            goto fail;
+        }
+    }
     if (bios_ok) {
         bundle_find("bios/boot.img", &boot_img, &boot_size);
         bundle_find("bios/core.img", &core_img, &core_size);
     }
     int esp_files = 0;
     uint64_t esp_bytes = bundle_esp_bytes(&esp_files) + kernel_size + efi_size;
+    if (have_layers_mem) esp_bytes += layers_mem_size;
+    else if (have_layers_iso) esp_bytes += layers_iso.size;
+
+    /* Check capacity before changing the partition table or formatting the
+     * data volume. The offline layer archive is large and belongs on FAT. */
+    if (!reuse_efi && efi_size_mb * 1024ull * 1024ull < esp_bytes + 8ull * 1024ull * 1024ull) {
+        snprintf(err, n, "the boot partition (%llu MB) is too small for the boot files%s",
+                 (unsigned long long)efi_size_mb, have_layers_mem || have_layers_iso ? " and the built-in software" : "");
+        goto fail;
+    }
 
     if (reuse_efi && installer_existing_efi_preflight(dev, existing_efi_partition_num, esp_bytes,
                                                        mount, sizeof(mount), err, n) != 0)
@@ -469,22 +592,18 @@ int installer_install_disk(int dev, int manual, uint64_t gap_start,
     if (installer_put_file(mount, path, kernel_image, kernel_size, "the Kryzen kernel", err, n) != 0)
         goto fail;
 
-    /* The Linux, Windows and Tor Browser software built into this media
-     * (kernel/layers.c). It goes next to the kernel on the EFI System
-     * Partition, where the installed system finds it at its first boot and
-     * installs it with no download. A small build carries none: the
-     * installed system then fetches what it needs itself. */
-    {
-        const void *layers = NULL;
-        size_t layers_size = 0;
-        if (kernel_installer_payload(3, &layers, &layers_size) == 0 && layers_size > 1024) {
-            installer_progress(INSTALLER_PHASE_KERNEL, 44,
-                               "Installing the built-in Linux, Windows and Tor Browser software");
-            snprintf(path, sizeof(path), "%s/EFI/Kryzen/layers.tar", mount);
-            if (installer_put_large(mount, path, layers, layers_size,
-                                    "the built-in software", 44, 58, err, n) != 0)
-                goto fail;
-        }
+    /* Copy the archive in bounded chunks from the ISO. GRUB must not preload
+     * this file before the kernel can draw the installer UI. */
+    if (have_layers_mem || have_layers_iso) {
+        installer_progress(INSTALLER_PHASE_KERNEL, 44,
+                           "Installing the built-in Linux, Windows and Tor Browser software");
+        snprintf(path, sizeof(path), "%s/EFI/Kryzen/layers.tar", mount);
+        int copy_rc = have_layers_mem
+            ? installer_put_large(mount, path, layers_mem, layers_mem_size,
+                                  "the built-in software", 44, 58, err, n)
+            : installer_put_large_iso(mount, path, &layers_iso,
+                                      "the built-in software", 44, 58, err, n);
+        if (copy_rc != 0) goto fail;
     }
 
     /* boot menu, theme, fonts, marker */

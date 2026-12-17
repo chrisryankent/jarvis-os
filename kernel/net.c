@@ -43,6 +43,10 @@ static int      g_lock = -1;
 static uint8_t  g_frame[1600];              /* outgoing frame (under the lock) */
 static void   (*g_pkt_hook)(const uint8_t *, size_t) = NULL;
 
+/* Firewall (Control Panel > Firewall): the section at the end of this file. */
+static int fw_allows(uint32_t ip, uint16_t port, int proto);
+static int fw_ping_blocked(void);
+
 static const uint8_t MAC_BROADCAST[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
 /* ---- Helpers ------------------------------------------------------------- */
@@ -204,6 +208,7 @@ static void icmp_input(uint32_t src, const uint8_t *p, size_t len)
 {
     if (len < 8) return;
     if (p[0] == 8 && g_ip) {                    /* echo request: answer it */
+        if (fw_ping_blocked()) return;          /* the firewall says no */
         const uint8_t *mac = next_hop_mac(src, 0);
         if (!mac || len > 1400) return;
         uint8_t *out = g_frame + 34;
@@ -284,7 +289,12 @@ static void udp_input(uint32_t src, const uint8_t *p, size_t len)
 /* ==========================================================================
  * DHCP client
  * ========================================================================== */
-enum { DHCP_IDLE = 0, DHCP_SELECTING, DHCP_REQUESTING, DHCP_BOUND };
+enum { DHCP_IDLE = 0, DHCP_SELECTING, DHCP_REQUESTING, DHCP_BOUND, DHCP_STATIC };
+/* A fixed address set in Control Panel > Network Connections (no DHCP), and
+ * a chosen DNS server (0 = the one DHCP gives). */
+static int      g_static_on;
+static uint32_t g_static_ip, g_static_mask, g_static_gw, g_dns_fixed, g_dhcp_dns;
+void net_time_sync_start(void);
 static int      g_dhcp_state = DHCP_IDLE;
 static uint32_t g_dhcp_xid, g_dhcp_server, g_dhcp_offer;
 static uint64_t g_dhcp_tick, g_dhcp_renew_at;
@@ -342,7 +352,8 @@ static void dhcp_input(const uint8_t *p, size_t len)
         g_ip = rd32(p + 16);
         g_mask = mask ? mask : 0xFFFFFF00u;
         g_gw = router;
-        g_dns = dns ? dns : router;
+        g_dhcp_dns = dns ? dns : router;
+        g_dns = g_dns_fixed ? g_dns_fixed : g_dhcp_dns;
         g_dhcp_state = DHCP_BOUND;
         if (!lease) lease = 3600;
         g_dhcp_renew_at = g_kstate.uptime_ticks + (uint64_t)lease * TICKS_PER_SEC / 2;
@@ -361,27 +372,71 @@ static void dhcp_input(const uint8_t *p, size_t len)
  * programs get real UTC from it; Tor (inside Tor Browser) refuses to work
  * with a clock that is hours off. In its own process: DNS and NTP wait. */
 static uint32_t g_time_sync_pid;
+static int g_time_sync_result;                  /* 0 never, 1 running, 2 synced, -1 no answer */
+static int64_t g_time_sync_at;                  /* sys_unix_time() of the last answer */
 static void time_sync_worker(void)
 {
     int64_t utc;
     if (ntp_utc(&utc) == 0) {
         int64_t ahead = sys_unix_time() - utc;
         if (ahead != sys_utc_offset()) sys_set_utc_offset((int32_t)ahead);
+        g_time_sync_at = sys_unix_time();
+        g_time_sync_result = 2;
         terminal_printf("[TIME] clock is %d s ahead of UTC (internet time)\n", (int)ahead);
-    } else terminal_printf("[TIME] no internet time server answered; keeping UTC%+d s\n", -(int)sys_utc_offset());
+    } else {
+        g_time_sync_result = -1;
+        terminal_printf("[TIME] no internet time server answered; keeping UTC%+d s\n", -(int)sys_utc_offset());
+    }
     kthread_exit(0);
+}
+
+/* "Set the time automatically" (Control Panel > Date and Time): on unless
+ * the owner turned it off and set the time by hand. */
+int sys_time_auto(void)
+{
+    char v[8];
+    return reg_get_text("HKLM\\System\\Kryzen OS\\Time", "SetAutomatically", v, sizeof(v)) != 0 || v[0] != '0';
+}
+
+void sys_set_time_auto(int on)
+{
+    reg_set_sz("HKLM\\System\\Kryzen OS\\Time", "SetAutomatically", on ? "1" : "0");
+    reg_flush_checked();
+    if (on) net_time_sync_now();
+}
+
+/* Measure the clock against internet time now (background). */
+int net_time_sync_now(void)
+{
+    if (g_time_sync_pid && proc_exists(g_time_sync_pid)) return 0;
+    g_time_sync_result = 1;
+    g_time_sync_pid = proc_spawn("timesync", time_sync_worker, PRIO_USER, 0);
+    if (!g_time_sync_pid) { g_time_sync_result = -1; return -1; }
+    return 0;
+}
+
+int net_time_sync_status(int64_t *when)
+{
+    if (when) *when = g_time_sync_at;
+    return g_time_sync_result;
 }
 
 void net_time_sync_start(void)
 {
-    if (g_time_sync_pid && proc_exists(g_time_sync_pid)) return;
-    g_time_sync_pid = proc_spawn("timesync", time_sync_worker, PRIO_USER, 0);
+    if (!sys_time_auto()) return;               /* the owner sets the time by hand */
+    net_time_sync_now();
 }
+
+static void net_static_apply_locked(void);
 
 static void dhcp_timer(void)
 {
     uint64_t now = g_kstate.uptime_ticks;
     if (!nic_link_up()) return;
+    if (g_static_on) {                                          /* fixed address: no DHCP */
+        if (g_dhcp_state != DHCP_STATIC) { net_static_apply_locked(); net_time_sync_start(); }
+        return;
+    }
 
     if (g_dhcp_state == DHCP_BOUND) {
         if (now >= g_dhcp_renew_at) g_dhcp_state = DHCP_IDLE;   /* renew (address kept meanwhile) */
@@ -746,6 +801,7 @@ int tcp_connect(uint32_t ip, uint16_t port)
         int h = linux_local_connect(port);
         return h < 0 ? -1 : TCP_LOCAL_BASE + h;
     }
+    if (!fw_allows(ip, port, 6)) return -1;     /* an outbound firewall rule */
     if (g_lock < 0 || !g_ip) return -1;
     net_lock();
 
@@ -901,6 +957,7 @@ int udp_pending(int id)
 int udp_sendto(int id, uint32_t ip, uint16_t port, const void *data, size_t len)
 {
     if (id < 0 || id >= LUDP_SOCKS || !g_ludp[id].used || !g_ip || len > 1472) return -1;
+    if (!fw_allows(ip, port, 17)) return -1;    /* an outbound firewall rule */
     net_lock();
     const uint8_t *mac = next_hop_mac(ip, 1);
     int rc = mac ? udp_send(g_ip, ip, g_ludp[id].port, port, (const uint8_t *)data, len, mac) : -1;
@@ -1182,4 +1239,281 @@ void security_net_scan(const char *cidr)
 {
     (void)cidr;                     /* the local network is always what is scanned */
     net_command_start("scan");
+}
+
+/* ==========================================================================
+ * Fixed (static) IPv4 address and DNS server (Control Panel > Network
+ * Connections > IPv4 properties). Kept in HKLM\System\Kryzen OS\Network so
+ * the choice belongs to the PC, not to one account; net_config_load()
+ * applies it at start-up.
+ * ========================================================================== */
+#define NET_REG "HKLM\\System\\Kryzen OS\\Network"
+
+static int mask_contiguous(uint32_t m)
+{
+    uint32_t inv = ~m;
+    return m && (inv & (inv + 1)) == 0;
+}
+
+/* Under the lock. */
+static void net_static_apply_locked(void)
+{
+    if (!g_static_on || g_offline || g_adapter_off) return;
+    g_ip = g_static_ip;
+    g_mask = g_static_mask;
+    g_gw = g_static_gw;
+    g_dns = g_dns_fixed ? g_dns_fixed : g_static_gw;
+    g_dhcp_state = DHCP_STATIC;
+    for (int i = 0; i < ARP_CACHE; i++) g_arp[i].valid = 0;
+    char a[16];
+    net_format_ip(g_ip, a, sizeof(a));
+    terminal_printf("[NET] fixed address %s (no DHCP)\n", a);
+}
+
+static void net_config_apply(void)
+{
+    if (g_lock < 0) return;
+    net_lock();
+    if (g_static_on) {
+        if (!g_offline && !g_adapter_off) net_static_apply_locked();
+    } else if (g_dhcp_state == DHCP_STATIC) {               /* back to DHCP */
+        g_ip = 0;
+        g_dhcp_state = DHCP_IDLE;
+    } else {
+        g_dns = g_dns_fixed ? g_dns_fixed : g_dhcp_dns ? g_dhcp_dns : g_dns;
+    }
+    net_unlock();
+}
+
+void net_config_get(net_config_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->use_static = g_static_on;
+    out->ip = g_static_ip;
+    out->mask = g_static_mask;
+    out->gateway = g_static_gw;
+    out->dns = g_dns_fixed;
+}
+
+static uint32_t reg_ip(const char *name)
+{
+    char v[24];
+    uint32_t ip = 0;
+    if (reg_get_text(NET_REG, name, v, sizeof(v)) == 0) parse_ip(v, &ip);
+    return ip;
+}
+
+void net_config_load(void)
+{
+    char v[16] = "";
+    reg_get_text(NET_REG, "Mode", v, sizeof(v));
+    g_static_ip = reg_ip("Address");
+    g_static_mask = reg_ip("SubnetMask");
+    g_static_gw = reg_ip("Gateway");
+    g_dns_fixed = reg_ip("DnsServer");
+    g_static_on = !strcmp(v, "static") && g_static_ip && mask_contiguous(g_static_mask);
+    net_config_apply();
+}
+
+/* Empty texts mean "not given". The address and mask are needed for a fixed
+ * address; the gateway, when given, must be on the same network. */
+int net_config_set(int use_static, const char *ip, const char *mask, const char *gw, const char *dns, char *err, size_t n)
+{
+    uint32_t a = 0, m = 0, g = 0, d = 0;
+    if (dns && dns[0] && !parse_ip(dns, &d)) { snprintf(err, n, "The DNS server must be an address like 1.1.1.1"); return -1; }
+    if (use_static) {
+        if (!ip || !parse_ip(ip, &a) || !a) { snprintf(err, n, "Type the IP address as four numbers, e.g. 192.168.1.50"); return -1; }
+        if (!mask || !parse_ip(mask, &m) || !mask_contiguous(m)) { snprintf(err, n, "The subnet mask is not valid (e.g. 255.255.255.0)"); return -1; }
+        if ((a & ~m) == 0 || (a & ~m) == ~m) { snprintf(err, n, "That address is the network's own or its broadcast address"); return -1; }
+        if (gw && gw[0]) {
+            if (!parse_ip(gw, &g)) { snprintf(err, n, "The gateway must be an address like 192.168.1.1"); return -1; }
+            if ((g & m) != (a & m)) { snprintf(err, n, "The gateway is not on the same network as the address"); return -1; }
+        }
+    }
+    char t[16];
+    reg_open_key(NET_REG, 1);
+    reg_set_sz(NET_REG, "Mode", use_static ? "static" : "dhcp");
+    net_format_ip(a, t, sizeof(t)); reg_set_sz(NET_REG, "Address", a ? t : "");
+    net_format_ip(m, t, sizeof(t)); reg_set_sz(NET_REG, "SubnetMask", m ? t : "");
+    net_format_ip(g, t, sizeof(t)); reg_set_sz(NET_REG, "Gateway", g ? t : "");
+    net_format_ip(d, t, sizeof(t)); reg_set_sz(NET_REG, "DnsServer", d ? t : "");
+    if (reg_flush_checked() != 0) { snprintf(err, n, "The setting could not be saved"); return -1; }
+    int was_static = g_static_on;
+    g_static_on = use_static;
+    g_static_ip = a; g_static_mask = m; g_static_gw = g; g_dns_fixed = d;
+    if (use_static && g_lock >= 0) { net_lock(); g_dhcp_state = DHCP_IDLE; net_unlock(); }
+    if (!use_static && was_static) { net_lock(); g_ip = 0; g_dhcp_state = DHCP_IDLE; net_unlock(); }
+    net_config_apply();
+    return 0;
+}
+
+int net_is_static(void) { return g_static_on; }
+
+/* ==========================================================================
+ * Firewall (Control Panel > Firewall)
+ *
+ * Kryzen's network stack accepts no incoming connections at all: it has no
+ * listening TCP sockets, and Linux servers listen on 127.0.0.1 only. What
+ * reaches the PC from outside is answers to connections it opened, and
+ * pings, which the firewall may refuse. Outbound rules block a program, an
+ * address, a port or a mix of them, for TCP, UDP or both; every block is
+ * counted and logged ([FIREWALL] lines in the kernel log, Event Viewer).
+ * Kept in HKLM\System\Kryzen OS\Firewall.
+ * ========================================================================== */
+#define FW_REG "HKLM\\System\\Kryzen OS\\Firewall"
+static fw_rule_t g_fw[FW_RULES_MAX];
+static int g_fw_count, g_fw_on = 1, g_fw_ping = 1, g_fw_loaded;
+static uint32_t g_fw_blocked, g_fw_pings;
+static char g_fw_log[8][96];
+static int g_fw_log_n;
+
+static void fw_note(const char *what)
+{
+    snprintf(g_fw_log[g_fw_log_n % 8], sizeof(g_fw_log[0]), "%s", what);
+    g_fw_log_n++;
+    terminal_printf("[FIREWALL] %s\n", what);
+}
+
+static int fw_ping_blocked(void)
+{
+    if (!g_fw_on || g_fw_ping) return 0;
+    g_fw_pings++;
+    return 1;
+}
+
+static int fw_allows(uint32_t ip, uint16_t port, int proto)
+{
+    if (!g_fw_on) return 1;
+    const char *prog = proc_current_name();
+    for (int i = 0; i < g_fw_count; i++) {
+        const fw_rule_t *r = &g_fw[i];
+        if (!r->enabled) continue;
+        if (r->proto && r->proto != proto) continue;
+        if (r->ip && r->ip != ip) continue;
+        if (r->port && r->port != port) continue;
+        if (r->program[0] && (!prog || strcmp(r->program, prog))) continue;
+        char a[16], line[96];
+        net_format_ip(ip, a, sizeof(a));
+        snprintf(line, sizeof(line), "blocked %s -> %s:%u (%s)", prog && prog[0] ? prog : "system", a, port, r->name);
+        g_fw_blocked++;
+        fw_note(line);
+        return 0;
+    }
+    return 1;
+}
+
+static void fw_save(void)
+{
+    char v[160], name[16];
+    reg_open_key(FW_REG, 1);
+    reg_set_sz(FW_REG, "Enabled", g_fw_on ? "1" : "0");
+    reg_set_sz(FW_REG, "AnswerPing", g_fw_ping ? "1" : "0");
+    for (int i = 0; i < FW_RULES_MAX; i++) {
+        snprintf(name, sizeof(name), "Rule%d", i);
+        if (i >= g_fw_count) { reg_delete_value(FW_REG, name); continue; }
+        const fw_rule_t *r = &g_fw[i];
+        char a[16];
+        net_format_ip(r->ip, a, sizeof(a));
+        snprintf(v, sizeof(v), "%d|%d|%s|%u|%s|%s", r->enabled, r->proto, r->ip ? a : "", r->port, r->program, r->name);
+        reg_set_sz(FW_REG, name, v);
+    }
+    reg_flush_checked();
+}
+
+void fw_load(void)
+{
+    char v[160], name[16];
+    g_fw_loaded = 1;
+    if (reg_get_text(FW_REG, "Enabled", v, sizeof(v)) == 0) g_fw_on = v[0] != '0';
+    if (reg_get_text(FW_REG, "AnswerPing", v, sizeof(v)) == 0) g_fw_ping = v[0] != '0';
+    g_fw_count = 0;
+    for (int i = 0; i < FW_RULES_MAX; i++) {
+        snprintf(name, sizeof(name), "Rule%d", i);
+        if (reg_get_text(FW_REG, name, v, sizeof(v)) != 0) break;
+        fw_rule_t r;
+        memset(&r, 0, sizeof(r));
+        char *f[6] = { v, 0, 0, 0, 0, 0 };
+        int k = 1;
+        for (char *c = v; *c && k < 6; c++) if (*c == '|') { *c = 0; f[k++] = c + 1; }
+        if (k < 6) continue;
+        r.enabled = f[0][0] == '1';
+        r.proto = (uint8_t)(f[1][0] == '6' ? 6 : f[1][0] == '1' ? 17 : 0);
+        if (f[2][0]) parse_ip(f[2], &r.ip);
+        for (const char *c = f[3]; *c >= '0' && *c <= '9'; c++) r.port = (uint16_t)(r.port * 10 + (*c - '0'));
+        snprintf(r.program, sizeof(r.program), "%s", f[4]);
+        snprintf(r.name, sizeof(r.name), "%s", f[5]);
+        g_fw[g_fw_count++] = r;
+    }
+}
+
+int  fw_enabled(void)          { return g_fw_on; }
+void fw_set_enabled(int on)    { g_fw_on = on ? 1 : 0; fw_save(); fw_note(on ? "firewall turned on" : "firewall turned off"); }
+int  fw_ping_allowed(void)     { return g_fw_ping; }
+void fw_set_ping_allowed(int on) { g_fw_ping = on ? 1 : 0; fw_save(); }
+int  fw_rule_count(void)       { return g_fw_count; }
+uint32_t fw_blocked_count(void) { return g_fw_blocked; }
+uint32_t fw_pings_refused(void) { return g_fw_pings; }
+
+int fw_rule_get(int i, fw_rule_t *out)
+{
+    if (i < 0 || i >= g_fw_count) return -1;
+    *out = g_fw[i];
+    return 0;
+}
+
+/* "a.b.c.d", a host name (looked up now), or "" for any address. */
+int fw_rule_add(const char *name, const char *program, const char *host, int port, int proto, char *err, size_t n)
+{
+    fw_rule_t r;
+    memset(&r, 0, sizeof(r));
+    if (g_fw_count >= FW_RULES_MAX) { snprintf(err, n, "There are already %d rules", FW_RULES_MAX); return -1; }
+    if (port < 0 || port > 65535) { snprintf(err, n, "A port is a number from 1 to 65535"); return -1; }
+    if (host && host[0] && !parse_ip(host, &r.ip)) {
+        if (dns_resolve(host, &r.ip) != 0 || !r.ip) { snprintf(err, n, "%s could not be found (is the PC online?)", host); return -1; }
+    }
+    if (!r.ip && !port && !(program && program[0])) {
+        snprintf(err, n, "Give a program, an address or a port: a rule for everything would cut the PC off");
+        return -1;
+    }
+    r.enabled = 1;
+    r.proto = (uint8_t)(proto == 6 || proto == 17 ? proto : 0);
+    r.port = (uint16_t)port;
+    snprintf(r.program, sizeof(r.program), "%s", program ? program : "");
+    if (name && name[0]) snprintf(r.name, sizeof(r.name), "%s", name);
+    else if (program && program[0]) snprintf(r.name, sizeof(r.name), "Block %s", program);
+    else if (host && host[0]) snprintf(r.name, sizeof(r.name), "Block %s", host);
+    else snprintf(r.name, sizeof(r.name), "Block port %d", port);
+    g_fw[g_fw_count++] = r;
+    fw_save();
+    return 0;
+}
+
+int fw_rule_remove(int i)
+{
+    if (i < 0 || i >= g_fw_count) return -1;
+    for (int k = i; k + 1 < g_fw_count; k++) g_fw[k] = g_fw[k + 1];
+    g_fw_count--;
+    fw_save();
+    return 0;
+}
+
+int fw_rule_toggle(int i)
+{
+    if (i < 0 || i >= g_fw_count) return -1;
+    g_fw[i].enabled = !g_fw[i].enabled;
+    fw_save();
+    return 0;
+}
+
+int fw_log_get(char *out, size_t n)
+{
+    out[0] = 0;
+    int have = g_fw_log_n < 8 ? g_fw_log_n : 8;
+    size_t o = 0;
+    for (int k = 0; k < have; k++) {
+        int w = snprintf(out + o, n - o, "%s\n", g_fw_log[(g_fw_log_n - 1 - k) % 8]);
+        if (w < 0 || o + (size_t)w >= n) break;
+        o += (size_t)w;
+    }
+    return have;
 }

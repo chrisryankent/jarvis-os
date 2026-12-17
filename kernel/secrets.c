@@ -176,3 +176,27 @@ int secret_path_blocked(const char *text)
 {
     return text && (strstr(text, "machine.key") || strstr(text, "secrets-"));
 }
+
+/* Names of the signed-in account's secrets (Control Panel > Credential
+ * Manager lists them; values never leave this file). Returns how many. */
+int secret_names(char names[][48], int max)
+{
+    static char text[SECRETS_MAX];
+    int n = 0;
+    if (load(user_uid(), text, sizeof(text)) != 0) { memset(text, 0, sizeof(text)); return -1; }
+    for (char *line = text; *line && n < max; ) {
+        char *end = strchr(line, '\n');
+        size_t ll = end ? (size_t)(end - line) : strlen(line);
+        char *eq = memchr(line, '=', ll);
+        if (eq && eq > line) {
+            size_t nl = (size_t)(eq - line);
+            if (nl >= 48) nl = 47;
+            memcpy(names[n], line, nl);
+            names[n][nl] = 0;
+            n++;
+        }
+        line += ll + (end ? 1 : 0);
+    }
+    memset(text, 0, sizeof(text));
+    return n;
+}

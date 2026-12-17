@@ -23,7 +23,7 @@
 
 enum { RD_NONE, RD_EDIT, RD_NEWKEY, RD_RENAME_KEY, RD_RENAME_VAL, RD_DELETE, RD_FIND, RD_EXPORT, RD_IMPORT, RD_NEWVAL_MENU };
 
-static struct {
+typedef struct {
     wm_window_t *win;
     int sel_key;                    /* selected key, -1 = "Computer" */
     uint8_t expanded[1024];
@@ -41,7 +41,24 @@ static struct {
     uint32_t last_click_tick; int last_click_val;
     char find_text[64]; int find_from_key;
     uint32_t seen_gen;
-} re;
+} regedit_state_t;
+
+#define REGEDIT_WINDOW_MAX 8
+static regedit_state_t re_slots[REGEDIT_WINDOW_MAX];
+static regedit_state_t *re_current = &re_slots[0];
+#define re (*re_current)
+
+static regedit_state_t *re_state_alloc(void)
+{
+    for (int i = 0; i < REGEDIT_WINDOW_MAX; i++)
+        if (!re_slots[i].win || !desktop_window_is_open(re_slots[i].win)) return &re_slots[i];
+    return NULL;
+}
+
+static void re_bind_window(wm_window_t *win)
+{
+    if (win && win->user_data) re_current = (regedit_state_t *)win->user_data;
+}
 
 static void re_say(uint32_t c, const char *fmt, ...)
 {
@@ -263,6 +280,7 @@ static void re_draw_dialog(int x, int y, int w, int h)
 void regedit_draw(wm_window_t *win, uint32_t *fb)
 {
     (void)fb;
+    re_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     if (re.seen_gen != g_reg_generation) { re.seen_gen = g_reg_generation; }
@@ -499,6 +517,7 @@ static char *re_dialog_field(size_t *cap)
 
 void regedit_event(wm_window_t *win, wm_input_event_t *e)
 {
+    re_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     int by = RE_TOOL_H + RE_ADDR_H, bh = h - by - 26;
@@ -631,7 +650,7 @@ void regedit_event(wm_window_t *win, wm_input_event_t *e)
         }
         if (reg_value_at(re.sel_key, i, nm, sizeof(nm), &type, NULL, 0, NULL) != 0) { re.sel_val = -1; return; }
         uint32_t now = (uint32_t)g_kstate.uptime_ticks;
-        int dbl = re.sel_val == i && re.last_click_val == i && now - re.last_click_tick < 50;
+        int dbl = re.sel_val == i && re.last_click_val == i && now - re.last_click_tick < (uint64_t)ui_double_click_ticks();
         re.sel_val = i;
         re.last_click_val = i;
         re.last_click_tick = now;
@@ -641,21 +660,26 @@ void regedit_event(wm_window_t *win, wm_input_event_t *e)
 
 wm_window_t *regedit_app_open(int x, int y, int w, int h)
 {
-    memset(&re, 0, sizeof(re));
+    regedit_state_t *state = re_state_alloc();
+    if (!state) return NULL;
+    memset(state, 0, sizeof(*state));
+    re_current = state;
     reg_refresh_live();
     re.sel_val = -1;
     re_select(-1);
     re.computer_open = 1;
     wm_window_t *win = wm_create_window("Registry Editor", x, y, w, h, WS_DEFAULT, regedit_draw, regedit_event);
     if (win) { win->icon = ICON_REGEDIT; win->min_w = 760; win->min_h = 440; }
-    re.win = win;
+    state->win = win;
+    if (win) win->user_data = state;
     return win;
 }
 
 /* Open the editor at a key (Terminal "regedit HKCU\..."). */
 void regedit_show_key(const char *path)
 {
-    desktop_app_launch(desktop_app_find("Registry Editor"));
+    wm_window_t *win = desktop_app_launch_new(desktop_app_find("Registry Editor"));
+    if (win && win->user_data) re_bind_window(win);
     int k = reg_open_key(path, 0);
     if (k >= 0) re_select(k);
 }
@@ -796,7 +820,7 @@ int c_regedit(int argc, char **argv)
 {
     if (argc > 1 && image_is_picture_name(argv[1]) == 0 && strstr(argv[1], ".reg")) { char *a[3] = { (char *)"reg", (char *)"import", argv[1] }; return c_reg(3, a); }
     if (argc > 1) regedit_show_key(argv[1]);
-    else desktop_app_launch(desktop_app_find("Registry Editor"));
+    else desktop_app_launch_new(desktop_app_find("Registry Editor"));
     return 0;
 }
 

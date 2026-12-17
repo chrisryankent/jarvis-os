@@ -639,6 +639,13 @@ static void interrupt_dispatch_inner(uint64_t vector, uint64_t error_code, uint6
             vm_result = vm_handle_fault(proc_current_space(), cr2, error_code);
             if (vm_result == 0)
                 return;
+            /* No memory for a program's page: the caches give some back,
+             * or the biggest program ends, and this one tries again. Only
+             * for a fault in user mode: in the kernel (a system call
+             * copying to the program) a cache may be in use right now. */
+            if (vm_result == VM_FAULT_NO_MEMORY && frame && (frame[18] & 3) == 3 &&
+                !proc_current_is_system() && linux_out_of_memory())
+                return;
         }
 
         /* a Linux program with a handler for this signal (SIGSEGV, SIGFPE ...): it runs it */
@@ -657,7 +664,13 @@ static void interrupt_dispatch_inner(uint64_t vector, uint64_t error_code, uint6
                          proc_current_name(), kthread_current_pid(), what,
                          (unsigned long long)cr2);
                 terminal_printf("[FAULT] faulting instruction at 0x%llx\n", (unsigned long long)rip);
-                if (frame) {
+                /* The dump below reads the program's memory. It reads only
+                 * pages already in memory, and a fault during it (which
+                 * would report itself, dump again and fault again) skips
+                 * the dump instead. */
+                static int dumping;
+                if (frame && !dumping) {
+                    dumping = 1;
                     /* frame: r15 r14 r13 r12 r11 r10 r9 r8 rdi rsi rbp rdx rcx rbx rax vec err rip cs rfl rsp ss */
                     terminal_printf("[FAULT] rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx rbp=%llx rsp=%llx\n",
                         (unsigned long long)frame[14], (unsigned long long)frame[13], (unsigned long long)frame[12],
@@ -669,7 +682,7 @@ static void interrupt_dispatch_inner(uint64_t vector, uint64_t error_code, uint6
                     /* memory around the registers that hold user pointers */
                     for (int r = 0; r < 3; r++) {
                         uint64_t a = (r == 0 ? frame[11] : r == 1 ? frame[9] : frame[7]) & ~7ULL;   /* rdx, rsi, r8 */
-                        if (a < 0x10000 || !vm_user_range_ok(proc_current_space(), a - 32, 96, 0)) continue;
+                        if (a < 0x10000 || !vm_user_resident(proc_current_space(), a - 32, 96)) continue;
                         const uint64_t *m = (const uint64_t *)(a - 32);
                         terminal_printf("[FAULT] mem %s-32:", r == 0 ? "rdx" : r == 1 ? "rsi" : "r8");
                         for (int i = 0; i < 12; i++) terminal_printf(" %llx", (unsigned long long)m[i]);
@@ -677,7 +690,7 @@ static void interrupt_dispatch_inner(uint64_t vector, uint64_t error_code, uint6
                     }
                     /* return addresses on the user stack, for a backtrace */
                     uint64_t usp = frame[20];
-                    if (vm_user_range_ok(proc_current_space(), usp, 8 * 48, 0)) {
+                    if (vm_user_resident(proc_current_space(), usp, 8 * 48)) {
                         const uint64_t *st = (const uint64_t *)usp;
                         terminal_puts("[FAULT] stack:");
                         for (int i = 0; i < 48; i++)
@@ -685,6 +698,7 @@ static void interrupt_dispatch_inner(uint64_t vector, uint64_t error_code, uint6
                         terminal_puts("\n");
                     }
                 }
+                dumping = 0;            /* also after a nested fault: the next crash is dumped again */
             } else {
                 snprintf(reason, sizeof(reason), "%s (PID %u) terminated: %s at 0x%llx",
                          proc_current_name(), kthread_current_pid(), what,
@@ -925,7 +939,187 @@ void irq12_mouse_handler(void)
 static int kbd_super_used = 0;
 
 /* Decode one keyboard scancode byte. Called from input_poll(). */
+/* ==========================================================================
+ * Key mapping (Control Panel > Keyboard > Key mapping, Terminal: keymap)
+ *
+ * Like Windows' Scancode Map: a key can be turned into another key or
+ * switched off, for every app, before anything else sees it. Keys are
+ * set-1 scan codes, 0x100 added for the E0-prefixed ones (USB keyboards are
+ * translated to set 1 too, so one table serves both). Saved in
+ * HKLM\System\Kryzen OS\Keyboard, value Remap: "from>to,..." in hex.
+ * ========================================================================== */
+static const struct { const char *name; uint16_t code; } kbd_keys[] = {
+    { "Esc", 0x01 }, { "F1", 0x3B }, { "F2", 0x3C }, { "F3", 0x3D }, { "F4", 0x3E }, { "F5", 0x3F }, { "F6", 0x40 },
+    { "F7", 0x41 }, { "F8", 0x42 }, { "F9", 0x43 }, { "F10", 0x44 }, { "F11", 0x57 }, { "F12", 0x58 },
+    { "`", 0x29 }, { "1", 0x02 }, { "2", 0x03 }, { "3", 0x04 }, { "4", 0x05 }, { "5", 0x06 }, { "6", 0x07 },
+    { "7", 0x08 }, { "8", 0x09 }, { "9", 0x0A }, { "0", 0x0B }, { "-", 0x0C }, { "=", 0x0D }, { "Backspace", 0x0E },
+    { "Tab", 0x0F }, { "Q", 0x10 }, { "W", 0x11 }, { "E", 0x12 }, { "R", 0x13 }, { "T", 0x14 }, { "Y", 0x15 },
+    { "U", 0x16 }, { "I", 0x17 }, { "O", 0x18 }, { "P", 0x19 }, { "[", 0x1A }, { "]", 0x1B }, { "\\", 0x2B },
+    { "Caps Lock", 0x3A }, { "A", 0x1E }, { "S", 0x1F }, { "D", 0x20 }, { "F", 0x21 }, { "G", 0x22 }, { "H", 0x23 },
+    { "J", 0x24 }, { "K", 0x25 }, { "L", 0x26 }, { ";", 0x27 }, { "'", 0x28 }, { "Enter", 0x1C },
+    { "Left Shift", 0x2A }, { "Z", 0x2C }, { "X", 0x2D }, { "C", 0x2E }, { "V", 0x2F }, { "B", 0x30 }, { "N", 0x31 },
+    { "M", 0x32 }, { ",", 0x33 }, { ".", 0x34 }, { "/", 0x35 }, { "Right Shift", 0x36 },
+    { "Left Ctrl", 0x1D }, { "Left Win", 0x15B }, { "Left Alt", 0x38 }, { "Space", 0x39 }, { "Right Alt", 0x138 },
+    { "Right Win", 0x15C }, { "Menu", 0x15D }, { "Right Ctrl", 0x11D },
+    { "Insert", 0x152 }, { "Delete", 0x153 }, { "Home", 0x147 }, { "End", 0x14F }, { "Page Up", 0x149 },
+    { "Page Down", 0x151 }, { "Up", 0x148 }, { "Down", 0x150 }, { "Left", 0x14B }, { "Right", 0x14D },
+    { "Print Screen", 0x137 }, { "Scroll Lock", 0x46 }, { "Num Lock", 0x45 },
+    { "Num /", 0x135 }, { "Num *", 0x37 }, { "Num -", 0x4A }, { "Num +", 0x4E }, { "Num Enter", 0x11C },
+    { "Num 0", 0x52 }, { "Num 1", 0x4F }, { "Num 2", 0x50 }, { "Num 3", 0x51 }, { "Num 4", 0x4B },
+    { "Num 5", 0x4C }, { "Num 6", 0x4D }, { "Num 7", 0x47 }, { "Num 8", 0x48 }, { "Num 9", 0x49 }, { "Num .", 0x53 },
+};
+#define KBD_KEY_COUNT ((int)(sizeof(kbd_keys) / sizeof(kbd_keys[0])))
+#define KBD_REMAP_MAX 32
+#define KBD_REMAP_REG "HKLM\\System\\Kryzen OS\\Keyboard"
+static struct { uint16_t from, to; } kbd_remap[KBD_REMAP_MAX];     /* to 0: the key is off */
+static int kbd_remap_n;
+static volatile int kbd_capture = 0;          /* 1 waiting for a key, 2 got one */
+static volatile uint16_t kbd_captured;
+static int kbd_raw_e0, kbd_raw_e1;
+
+int kbd_key_count(void) { return KBD_KEY_COUNT; }
+const char *kbd_key_name(int i) { return i >= 0 && i < KBD_KEY_COUNT ? kbd_keys[i].name : ""; }
+int kbd_key_code(int i) { return i >= 0 && i < KBD_KEY_COUNT ? kbd_keys[i].code : 0; }
+
+const char *kbd_code_name(int code)
+{
+    static char other[16];
+    if (!code) return "(off)";
+    for (int i = 0; i < KBD_KEY_COUNT; i++) if (kbd_keys[i].code == code) return kbd_keys[i].name;
+    snprintf(other, sizeof(other), "Key %s%02X", code & 0x100 ? "E0 " : "", code & 0x7F);
+    return other;
+}
+
+/* By name (any case: "caps lock", "capslock", "lctrl" ...), "off", or a hex
+ * scan code ("0x3a", "e0 5b"). 0 = off, -1 = unknown. */
+int kbd_key_find(const char *name)
+{
+    char a[24], b[24];
+    int n = 0;
+    for (const char *c = name; *c && n < 23; c++) if (*c != ' ' && *c != '_') a[n++] = (char)(*c >= 'A' && *c <= 'Z' ? *c + 32 : *c);
+    a[n] = 0;
+    if (!strcmp(a, "off") || !strcmp(a, "none") || !strcmp(a, "disable") || !strcmp(a, "disabled")) return 0;
+    static const char *const alias[][2] = {
+        { "ctrl", "leftctrl" }, { "lctrl", "leftctrl" }, { "rctrl", "rightctrl" }, { "control", "leftctrl" },
+        { "shift", "leftshift" }, { "lshift", "leftshift" }, { "rshift", "rightshift" }, { "alt", "leftalt" },
+        { "lalt", "leftalt" }, { "ralt", "rightalt" }, { "altgr", "rightalt" }, { "win", "leftwin" }, { "super", "leftwin" },
+        { "lwin", "leftwin" }, { "rwin", "rightwin" }, { "escape", "esc" }, { "caps", "capslock" }, { "return", "enter" },
+        { "del", "delete" }, { "ins", "insert" }, { "pgup", "pageup" }, { "pgdn", "pagedown" }, { "prtsc", "printscreen" },
+        { "backquote", "`" }, { "grave", "`" }, { "spacebar", "space" }, { "apps", "menu" },
+    };
+    for (size_t i = 0; i < sizeof(alias) / sizeof(alias[0]); i++) if (!strcmp(a, alias[i][0])) { snprintf(a, sizeof(a), "%s", alias[i][1]); break; }
+    for (int i = 0; i < KBD_KEY_COUNT; i++) {
+        int m = 0;
+        for (const char *c = kbd_keys[i].name; *c && m < 23; c++) if (*c != ' ') b[m++] = (char)(*c >= 'A' && *c <= 'Z' ? *c + 32 : *c);
+        b[m] = 0;
+        if (!strcmp(a, b)) return kbd_keys[i].code;
+    }
+    int e0 = 0, v = 0, digits = 0;
+    const char *c = a;
+    if (!strncmp(c, "e0", 2) && c[2]) { e0 = 1; c += 2; }
+    if (!strncmp(c, "0x", 2)) c += 2;
+    for (; *c; c++, digits++) {
+        int d = *c >= '0' && *c <= '9' ? *c - '0' : *c >= 'a' && *c <= 'f' ? *c - 'a' + 10 : -1;
+        if (d < 0) return -1;
+        v = v * 16 + d;
+    }
+    if (!digits || v < 1 || v > 0x7F) return -1;
+    return v | (e0 ? 0x100 : 0);
+}
+
+int kbd_remap_count(void) { return kbd_remap_n; }
+int kbd_remap_get(int i, int *from, int *to)
+{
+    if (i < 0 || i >= kbd_remap_n) return -1;
+    *from = kbd_remap[i].from;
+    *to = kbd_remap[i].to;
+    return 0;
+}
+
+static void kbd_remap_save(void)
+{
+    char v[KBD_REMAP_MAX * 10 + 1];
+    size_t o = 0;
+    v[0] = 0;
+    for (int i = 0; i < kbd_remap_n && o + 12 < sizeof(v); i++)
+        o += (size_t)snprintf(v + o, sizeof(v) - o, "%s%x>%x", i ? "," : "", kbd_remap[i].from, kbd_remap[i].to);
+    reg_open_key(KBD_REMAP_REG, 1);
+    reg_set_sz(KBD_REMAP_REG, "Remap", v);
+    reg_flush_checked();
+}
+
+void kbd_remap_load(void)
+{
+    char v[KBD_REMAP_MAX * 10 + 1];
+    kbd_remap_n = 0;
+    if (reg_get_text(KBD_REMAP_REG, "Remap", v, sizeof(v)) != 0) return;
+    for (const char *c = v; *c && kbd_remap_n < KBD_REMAP_MAX; ) {
+        int from = 0, to = 0;
+        while (*c && *c != '>') { int d = *c >= 'a' ? *c - 'a' + 10 : *c - '0'; from = from * 16 + d; c++; }
+        if (*c == '>') c++;
+        while (*c && *c != ',') { int d = *c >= 'a' ? *c - 'a' + 10 : *c - '0'; to = to * 16 + d; c++; }
+        if (*c == ',') c++;
+        if (from > 0 && from < 0x200 && to >= 0 && to < 0x200 && from != to) {
+            kbd_remap[kbd_remap_n].from = (uint16_t)from;
+            kbd_remap[kbd_remap_n].to = (uint16_t)to;
+            kbd_remap_n++;
+        }
+    }
+}
+
+/* to = 0 switches `from` off; to == from removes the mapping. 0, -1 full. */
+int kbd_remap_set(int from, int to)
+{
+    if (from <= 0 || from >= 0x200 || to < 0 || to >= 0x200) return -1;
+    for (int i = 0; i < kbd_remap_n; i++) {
+        if (kbd_remap[i].from != from) continue;
+        if (to == from) { kbd_remap[i] = kbd_remap[--kbd_remap_n]; }
+        else kbd_remap[i].to = (uint16_t)to;
+        kbd_remap_save();
+        return 0;
+    }
+    if (to == from) return 0;
+    if (kbd_remap_n >= KBD_REMAP_MAX) return -1;
+    kbd_remap[kbd_remap_n].from = (uint16_t)from;
+    kbd_remap[kbd_remap_n].to = (uint16_t)to;
+    kbd_remap_n++;
+    kbd_remap_save();
+    return 0;
+}
+
+void kbd_remap_clear(void) { kbd_remap_n = 0; kbd_remap_save(); }
+
+/* "Press a key": the next key pressed is recorded instead of typed. */
+void kbd_capture_start(void) { kbd_captured = 0; kbd_capture = 1; }
+void kbd_capture_cancel(void) { kbd_capture = 0; }
+int  kbd_capture_result(void) { if (kbd_capture != 2) return -1; kbd_capture = 0; return kbd_captured; }
+int  kbd_capturing(void) { return kbd_capture == 1; }
+
+static void kbd_decode_scancode(uint8_t code);
+
 void kbd_handle_scancode(uint8_t code)
+{
+    if (kbd_raw_e1) { kbd_raw_e1--; kbd_decode_scancode(code); return; }     /* Pause: passed on as it is */
+    if (code == 0xE1) { kbd_raw_e1 = 5; kbd_decode_scancode(code); return; }
+    if (code == 0xE0) { kbd_raw_e0 = 1; return; }
+    int key = (code & 0x7F) | (kbd_raw_e0 ? 0x100 : 0), brk = code & 0x80;
+    kbd_raw_e0 = 0;
+    if (key == 0x12A || key == 0x136) { kbd_decode_scancode(0xE0); kbd_decode_scancode(code); return; }  /* Print Screen's fake shift */
+    if (kbd_capture) {                          /* Control Panel is waiting for a key */
+        if (!brk && kbd_capture == 1) { kbd_captured = (uint16_t)key; kbd_capture = 2; }
+        return;
+    }
+    for (int i = 0; i < kbd_remap_n; i++)
+        if (kbd_remap[i].from == key) {
+            key = kbd_remap[i].to;
+            if (!key) return;                   /* switched off */
+            break;
+        }
+    if (key & 0x100) kbd_decode_scancode(0xE0);
+    kbd_decode_scancode((uint8_t)((key & 0x7F) | brk));
+}
+
+static void kbd_decode_scancode(uint8_t code)
 {
     if (code == 0xE0) {
         kbd_extended_prefix = 1;

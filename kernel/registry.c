@@ -694,6 +694,10 @@ static void defaults(void)
         { ".c", "Notepad" }, { ".h", "Notepad" }, { ".py", "Notepad" }, { ".json", "Notepad" }, { ".csv", "Notepad" },
         { ".png", "Photos" }, { ".jpg", "Photos" }, { ".jpeg", "Photos" }, { ".bmp", "Photos" },
         { ".html", "Tor Browser" }, { ".htm", "Tor Browser" }, { ".jpk", "Apps" }, { ".reg", "Registry Editor" },
+        { ".doc", "Microsoft Word" }, { ".docx", "Microsoft Word" }, { ".odt", "Microsoft Word" },
+        { ".rtf", "Microsoft Word" }, { ".ott", "Microsoft Word" },
+        { ".xls", "Microsoft Excel" }, { ".xlsx", "Microsoft Excel" }, { ".ods", "Microsoft Excel" },
+        { ".ppt", "Microsoft PowerPoint" }, { ".pptx", "Microsoft PowerPoint" }, { ".odp", "Microsoft PowerPoint" },
         { ".exe", "Windows programs" }, { ".msi", "Windows programs" }, { ".lnk", "Windows programs" },
     };
     for (size_t i = 0; i < sizeof(assoc) / sizeof(assoc[0]); i++) {

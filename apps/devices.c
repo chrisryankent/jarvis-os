@@ -40,7 +40,7 @@ static const char *const dv_buses[] = { "Built into the computer", "PCI bus", "U
 enum { DVT_GENERAL, DVT_DRIVER, DVT_RESOURCES, DVT_EVENTS, DVT_COUNT };
 static const char *const dv_tab_names[DVT_COUNT] = { "General", "Driver", "Resources", "Events" };
 
-static struct {
+typedef struct {
     wm_window_t *win;
     dev_info_t   devs[48];
     int          count;
@@ -53,7 +53,24 @@ static struct {
     int          tab;
     char         msg[120];
     uint32_t     msg_color;
-} dv;
+} device_state_t;
+
+#define DEVICE_WINDOW_MAX 8
+static device_state_t dv_slots[DEVICE_WINDOW_MAX];
+static device_state_t *dv_current = &dv_slots[0];
+#define dv (*dv_current)
+
+static device_state_t *dv_state_alloc(void)
+{
+    for (int i = 0; i < DEVICE_WINDOW_MAX; i++)
+        if (!dv_slots[i].win || !desktop_window_is_open(dv_slots[i].win)) return &dv_slots[i];
+    return NULL;
+}
+
+static void dv_bind_window(wm_window_t *win)
+{
+    if (win && win->user_data) dv_current = (device_state_t *)win->user_data;
+}
 
 static const char *dv_state_text(const dev_info_t *d)
 {
@@ -348,6 +365,7 @@ static void dv_draw_details(int x, int y, int w, int h)
 void devices_draw_callback(wm_window_t *win, uint32_t *framebuffer)
 {
     (void)framebuffer;
+    dv_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     dv_refresh();
@@ -409,6 +427,7 @@ static void dv_select_row_at(int my, int open_menu, int sx, int sy)
 
 void devices_event_callback(wm_window_t *win, wm_input_event_t *event)
 {
+    dv_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     h -= DV_TOOL_H;
@@ -475,9 +494,12 @@ void devices_event_callback(wm_window_t *win, wm_input_event_t *event)
 
 wm_window_t *devices_app_open(int x, int y, int w, int h)
 {
-    memset(&dv, 0, sizeof(dv));
-    dv.sel_id = -1;
-    dv.collapsed[DV_NCAT - 2] = 1;                          /* System: collapsed, as in Windows */
+    device_state_t *state = dv_state_alloc();
+    if (!state) return NULL;
+    memset(state, 0, sizeof(*state));
+    dv_current = state;
+    state->sel_id = -1;
+    state->collapsed[DV_NCAT - 2] = 1;                      /* System: collapsed, as in Windows */
     dv_refresh();
     wm_window_t *win = wm_create_window("Device Manager", x, y, w, h, WS_DEFAULT,
                                         devices_draw_callback, devices_event_callback);
@@ -485,7 +507,8 @@ wm_window_t *devices_app_open(int x, int y, int w, int h)
     win->icon = ICON_DEVICES;
     win->min_w = 820;
     win->min_h = 480;
-    dv.win = win;
+    state->win = win;
+    win->user_data = state;
     return win;
 }
 

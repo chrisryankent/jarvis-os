@@ -225,8 +225,8 @@ parse_multiboot2_memmap:
 ;   0x7B10  u32 firmware flags (bit 0: started by UEFI firmware)
 ;   0x7B14  install payload "kryzen-kernel": start, 0x7B18: end
 ;   0x7B1C  install payload "kryzen-boot" (boot bundle): start, 0x7B20: end
-;   0x7B24  install payload "kryzen-layers" (built-in Linux/Windows/Tor
-;           software, tools/build_layers.py): start, 0x7B28: end
+;   0x7B24  optional legacy "kryzen-layers" module for older media builds:
+;           start, 0x7B28: end (current media streams it from ISO-9660)
 ;   0x7C00  kernel command line, NUL terminated (at most 255 characters)
 ; GRUB puts the module's file name first in a module string
 ; ("/boot/kernel.elf kryzen-kernel"), so the tag name is searched for

@@ -16,7 +16,7 @@
 #include "../desktop/ui.h"
 #include <string.h>
 
-static struct {
+typedef struct {
     wm_window_t *window;
     char entry[20];         /* number being typed */
     int entry_len;
@@ -24,7 +24,25 @@ static struct {
     double acc;
     char op;                /* pending operator, 0 if none */
     int error;
-} g_calc;
+} calc_state_t;
+
+#define CALC_WINDOW_MAX 8
+static calc_state_t g_calc_slots[CALC_WINDOW_MAX];
+static calc_state_t *g_calc_current = &g_calc_slots[0];
+#define g_calc (*g_calc_current)
+
+static calc_state_t *calc_state_alloc(void)
+{
+    for (int i = 0; i < CALC_WINDOW_MAX; i++)
+        if (!g_calc_slots[i].window || !desktop_window_is_open(g_calc_slots[i].window))
+            return &g_calc_slots[i];
+    return NULL;
+}
+
+static void calc_bind_window(wm_window_t *win)
+{
+    if (win && win->user_data) g_calc_current = (calc_state_t *)win->user_data;
+}
 
 static const char *const g_calc_keys[5][4] = {
     { "C", "+/-", "%", "/" },
@@ -179,6 +197,7 @@ static void calc_layout(int cw, int ch, int *bw, int *bh, int *top)
 void calculator_draw_callback(wm_window_t *win, uint32_t *framebuffer)
 {
     (void)framebuffer;
+    calc_bind_window(win);
     int x, y, w, h, bw, bh, top;
     wm_get_client(win, &x, &y, &w, &h);
     calc_layout(w, h, &bw, &bh, &top);
@@ -213,6 +232,7 @@ void calculator_draw_callback(wm_window_t *win, uint32_t *framebuffer)
 
 void calculator_event_callback(wm_window_t *win, wm_input_event_t *event)
 {
+    calc_bind_window(win);
     if (event->type == IE_MOUSE_DOWN && event->data.mouse.button == 1) {
         int x, y, w, h, bw, bh, top;
         wm_get_client(win, &x, &y, &w, &h);
@@ -247,7 +267,10 @@ void calculator_event_callback(wm_window_t *win, wm_input_event_t *event)
 
 wm_window_t *calculator_app_open(int x, int y, int w, int h)
 {
-    memset(&g_calc, 0, sizeof(g_calc));
+    calc_state_t *state = calc_state_alloc();
+    if (!state) return NULL;
+    memset(state, 0, sizeof(*state));
+    g_calc_current = state;
     calc_clear();
 
     wm_window_t *win = wm_create_window("Calculator", x, y, w, h, WS_DEFAULT,
@@ -258,6 +281,7 @@ wm_window_t *calculator_app_open(int x, int y, int w, int h)
     win->icon = ICON_CALC;
     win->min_w = 260;
     win->min_h = 340;
-    g_calc.window = win;
+    state->window = win;
+    win->user_data = state;
     return win;
 }

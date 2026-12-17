@@ -69,6 +69,40 @@ static uint8_t ps2_read_data(void)
     return inb(PS2_DATA);
 }
 
+/* Control Panel > Keyboard: how long a key is held before it repeats
+ * (250-1000 ms) and how fast it then repeats (2-30 characters a second).
+ * A PS/2 keyboard repeats by itself: it is sent the typematic byte (command
+ * 0xF3: delay in bits 5-6, rate in bits 0-4). USB keyboards repeat in the
+ * USB driver. Returns 0, or -1 when no PS/2 keyboard acknowledged it. */
+void usb_kbd_set_repeat(int delay_ticks, int every_ticks);
+int kbd_set_repeat(int delay_ms, int rate_cps)
+{
+    if (delay_ms < 250) delay_ms = 250;
+    if (delay_ms > 1000) delay_ms = 1000;
+    if (rate_cps < 2) rate_cps = 2;
+    if (rate_cps > 30) rate_cps = 30;
+    /* the PS/2 rate code closest to rate_cps: period = (8 + A) * 2^B * 4.17 ms */
+    int best = 0, best_err = 1 << 30;
+    for (int code = 0; code < 32; code++) {
+        int a = code & 7, b = (code >> 3) & 3;
+        int cps100 = 100000 * 100 / ((8 + a) * (1 << b) * 417);   /* x100 */
+        int err = cps100 - rate_cps * 100;
+        if (err < 0) err = -err;
+        if (err < best_err) { best_err = err; best = code; }
+    }
+    uint8_t byte = (uint8_t)((((delay_ms + 125) / 250 - 1) & 3) << 5 | best);
+    usb_kbd_set_repeat(delay_ms / 10, (100 + rate_cps / 2) / rate_cps);
+    cli();                                  /* the IRQ handler would take the ACKs */
+    ps2_write_data(0xF3);
+    int ok = ps2_read_data() == 0xFA;
+    if (ok) {
+        ps2_write_data(byte);
+        ok = ps2_read_data() == 0xFA;
+    }
+    sti();
+    return ok ? 0 : -1;
+}
+
 static int ps2_mouse_write(uint8_t data)
 {
     ps2_write_cmd(0xD4);

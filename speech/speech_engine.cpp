@@ -4,15 +4,10 @@
  * Language: C++20
  *
  * Voice pipeline (input):
- *   Microphone PCM → Ring buffer → Wake Word → Whisper STT → IPC
+ *   Microphone PCM → Ring buffer → voice activity detection → Whisper STT → IPC
  *
  * Voice pipeline (output):
  *   IPC TTS request → TTS model → PCM → Speaker
- *
- * [MODEL_SLOT:WAKE_WORD]
- *   - openWakeWord (ONNX): place model in /jarvis/models/wake/wake_word.onnx
- *   - Wake phrase: "Hey JARVIS" (default) — retrain for custom phrases
- *   - HuggingFace: dscripka/openWakeWord
  *
  * [MODEL_SLOT:SPEECH_STT]
  *   - Whisper (GGUF/ONNX): /jarvis/models/stt/ggml-medium.en.bin
@@ -60,9 +55,8 @@ static constexpr int    SAMPLE_RATE       = 16000;   /* Hz — Whisper native   
 static constexpr int    CHANNELS          = 1;        /* mono                   */
 static constexpr int    BITS_PER_SAMPLE   = 16;
 static constexpr int    CHUNK_FRAMES      = 1600;     /* 100 ms chunks          */
-static constexpr int    VAD_SILENCE_FRAMES= 14;       /* 1.4 s silence → end seg */
+static constexpr int    VAD_SILENCE_FRAMES= 8;        /* 0.8 s silence → end seg */
 static constexpr float  VAD_ENERGY_THRESH = 0.025f;   /* RMS threshold           */
-static constexpr int    WAKE_REQUIRED_CHUNKS = 6;     /* 600 ms above threshold  */
 static constexpr int    TTS_ECHO_SUPPRESS_CHUNKS = 80;/* 8 s max after speaking  */
 static constexpr int    TTS_ECHO_MIN_CHUNKS = 14;     /* 1.4 s min after speaking */
 static constexpr size_t MAX_SEGMENT_FRAMES= SAMPLE_RATE * 30; /* 30 s max       */
@@ -257,14 +251,14 @@ public:
         terminal_puts("[STT] Whisper loaded — real transcription active\n");
         return true;
 #else
-        /* ---- Fallback: whisper.cpp not linked -----------------------------
-         * Rebuild with:  -DJARVIS_WHISPER_LINKED
-         * Link:          tools/vendor/whisper.cpp/build/src/libwhisper.a */
+        /* This is a freestanding guest kernel. The normal offline voice path
+         * runs the host-built Whisper service through the serial voice bridge;
+         * the host shared library cannot be linked into this kernel image. */
         if (vfs_size(model_path) > 0)
-            terminal_printf("[STT] Model present: %s (whisper.cpp not linked)\n", model_path);
+            terminal_printf("[STT] Model present: %s; using the local host Whisper bridge when connected\n", model_path);
         else
             terminal_printf("[STT] Model missing: %s\n", model_path);
-        terminal_puts("[STT] Stub mode — no transcription until whisper.cpp is linked\n");
+        terminal_puts("[STT] In-kernel Whisper is unavailable; offline transcription requires the local host bridge\n");
         loaded_        = true;
         runtime_ready_ = false;
         return true;
@@ -291,7 +285,7 @@ public:
         }
         if (!runtime_ready_) {
             strncpy(out_buf,
-                "[whisper.cpp not linked — rebuild with -DJARVIS_WHISPER_LINKED]",
+                "[offline speech transcription is unavailable in this boot; start the local Whisper bridge]",
                 out_max - 1);
             out_buf[out_max - 1] = '\0';
             return false;
@@ -683,7 +677,6 @@ private:
 /* ============================================================================
  * Global speech state
  * ============================================================================ */
-static WakeWordDetector g_wwd;
 static WhisperSTT       g_stt;
 static TTSEngine        g_tts;
 static bool             g_tts_ready = false;
@@ -696,10 +689,14 @@ static size_t   segment_frames = 0;
 static int      silence_count  = 0;
 static bool     capturing      = false;
 static int16_t  stt_chunk[CHUNK_FRAMES];
-static int      wake_energy_chunks = 0;
-static int      stt_unavailable_notice_chunks = 0;
 static bool     host_bridge_notice_shown = false;
 static bool     stt_unavailable_plain_notice_shown = false;
+static int16_t  offline_preroll[2][CHUNK_FRAMES];
+static size_t   offline_preroll_len[2];
+static int      offline_speech_chunks = 0;
+static int16_t  online_preroll[2][CHUNK_FRAMES];
+static size_t   online_preroll_len[2];
+static int      online_speech_chunks = 0;
 
 static int pcm_level_percent(const int16_t *pcm, size_t frames)
 {
@@ -725,8 +722,10 @@ static void ensure_stt_ready(void)
 {
     if (g_stt_ready)
         return;
-    g_wwd.init("/kryzen/models/wake/wake_word.onnx");
-    g_stt.init("/kryzen/models/stt/ggml-medium.en.bin");
+    const char *model = vfs_size("/kryzen/models/stt/ggml-base.en.bin") > 0
+                      ? "/kryzen/models/stt/ggml-base.en.bin"
+                      : "/kryzen/models/stt/ggml-medium.en.bin";
+    g_stt.init(model);
     g_stt_ready = true;
     terminal_puts("[SPEECH] STT service listening for microphone PCM\n");
 }
@@ -762,6 +761,10 @@ static void process_stt_chunk(const int16_t *chunk, size_t got)
         ui_shell_set_mic_level(0);
         capturing = false;
         segment_frames = 0;
+        offline_speech_chunks = 0;
+        offline_preroll_len[0] = offline_preroll_len[1] = 0;
+        online_speech_chunks = 0;
+        online_preroll_len[0] = online_preroll_len[1] = 0;
         return;
     }
     ui_shell_set_mic_level(pcm_level_percent(chunk, got));
@@ -774,38 +777,34 @@ static void process_stt_chunk(const int16_t *chunk, size_t got)
     }
 
     /* Online voice: every utterance heard on this PC's microphone goes to
-     * the online speech service; the AI's name in the text marks a command
-     * (kernel/ai_online.c). Not on the sign-in screen: a spoken passphrase
-     * never leaves the PC. */
+     * the online speech service. Not on the sign-in screen: a spoken
+     * passphrase never leaves the PC. */
     if (ai_online_speech_ready() && ui_shell_is_desktop()) {
-        static int16_t preroll[2][CHUNK_FRAMES];
-        static size_t preroll_len[2];
-        static int speech_chunks = 0;
         if (ai_online_speaking()) {                 /* do not hear our own voice */
             capturing = false;
             segment_frames = 0;
-            speech_chunks = 0;
+            online_speech_chunks = 0;
             audio_flush_input();
             return;
         }
         bool speech = vad_is_speech(chunk, got);
         if (!capturing) {
-            if (speech && ++speech_chunks >= 2) {
+            if (speech && ++online_speech_chunks >= 2) {
                 capturing = true;
                 segment_frames = 0;
                 silence_count = 0;
                 for (int i = 0; i < 2; i++) {       /* the start of the first word */
-                    memcpy(segment_buf + segment_frames, preroll[i], preroll_len[i] * sizeof(int16_t));
-                    segment_frames += preroll_len[i];
+                    memcpy(segment_buf + segment_frames, online_preroll[i], online_preroll_len[i] * sizeof(int16_t));
+                    segment_frames += online_preroll_len[i];
                 }
                 ui_shell_set_status("LISTENING");
             } else if (!speech) {
-                speech_chunks = 0;
+                online_speech_chunks = 0;
             }
-            memcpy(preroll[0], preroll[1], sizeof(preroll[0]));
-            preroll_len[0] = preroll_len[1];
-            memcpy(preroll[1], chunk, got * sizeof(int16_t));
-            preroll_len[1] = got;
+            memcpy(online_preroll[0], online_preroll[1], sizeof(online_preroll[0]));
+            online_preroll_len[0] = online_preroll_len[1];
+            memcpy(online_preroll[1], chunk, got * sizeof(int16_t));
+            online_preroll_len[1] = got;
             if (!capturing) return;
         }
         size_t copy = got;
@@ -813,63 +812,56 @@ static void process_stt_chunk(const int16_t *chunk, size_t got)
         memcpy(segment_buf + segment_frames, chunk, copy * sizeof(int16_t));
         segment_frames += copy;
         silence_count = speech ? 0 : silence_count + 1;
-        if (silence_count >= 8 || segment_frames >= MAX_SEGMENT_FRAMES) {      /* 0.8 s of silence */
-            if (segment_frames > SAMPLE_RATE * 6 / 10)
+        if (silence_count >= 6 || segment_frames >= MAX_SEGMENT_FRAMES) {      /* 0.6 s of silence */
+            if (segment_frames > SAMPLE_RATE / 4)
                 ai_online_hear(segment_buf, segment_frames);
             capturing = false;
             segment_frames = 0;
             silence_count = 0;
-            speech_chunks = 0;
+            online_speech_chunks = 0;
             ui_shell_set_status("READY");
         }
         return;
     }
 
-    if (stt_unavailable_notice_chunks > 0)
-        stt_unavailable_notice_chunks--;
-
-    if (!capturing) {
-        /* Run wake word detector */
-        float score = g_wwd.score(chunk, got);
-        if (score > 0.5f) {
-            wake_energy_chunks++;
-        } else {
-            wake_energy_chunks = 0;
-        }
-
-        if (wake_energy_chunks >= WAKE_REQUIRED_CHUNKS) {
-            if (!g_stt.can_transcribe()) {
-                if (voice_bridge_is_active()) {
-                    if (!host_bridge_notice_shown) {
-                        terminal_puts("[SPEECH] Host voice bridge active; guest Whisper runtime bypassed\n");
-                        ui_shell_display("Host voice bridge is handling microphone commands.");
-                        host_bridge_notice_shown = true;
-                    }
-                    wake_energy_chunks = 0;
-                    audio_flush_input();
-                    return;
-                }
-
-                if (!stt_unavailable_plain_notice_shown) {
-                    terminal_puts("[SPEECH] Guest mic heard audio, but in-kernel Whisper is not linked; host bridge required\n");
-                    ui_shell_display("Guest mic heard audio. Host voice bridge handles commands.");
-                    stt_unavailable_plain_notice_shown = true;
-                    stt_unavailable_notice_chunks = 100;
-                }
-                wake_energy_chunks = 0;
-                audio_flush_input();
-                return;
+    /* In QEMU the host bridge owns recognition unless this kernel has a
+     * linked Whisper runtime. Avoid a second wake-word gate in the guest. */
+    if (!g_stt.can_transcribe()) {
+        if (voice_bridge_is_active()) {
+            if (!host_bridge_notice_shown) {
+                terminal_puts("[SPEECH] Host voice bridge active; guest Whisper runtime bypassed\n");
+                host_bridge_notice_shown = true;
             }
-
-            terminal_puts("[SPEECH] Wake word detected! Listening...\n");
-            ui_shell_set_status("LISTENING");
-            tts_speak("Yes?", 4);
-            capturing     = true;
-            segment_frames= 0;
-            silence_count = 0;
-            wake_energy_chunks = 0;
+        } else if (!stt_unavailable_plain_notice_shown) {
+            terminal_puts("[SPEECH] Offline Whisper is unavailable; connect the local host voice bridge\n");
+            ui_shell_display("Offline speech needs the local Whisper bridge. In QEMU, start the OS with `make run`.");
+            stt_unavailable_plain_notice_shown = true;
         }
         return;
+    }
+
+    /* Direct VAD capture: begin with the first words and let the user speak
+     * naturally. Two 100 ms speech frames reject clicks without a wake word. */
+    if (!capturing) {
+        bool speech = vad_is_speech(chunk, got);
+        if (speech && ++offline_speech_chunks >= 2) {
+            capturing = true;
+            segment_frames = 0;
+            silence_count = 0;
+            for (int i = 0; i < 2; i++) {
+                memcpy(segment_buf + segment_frames, offline_preroll[i],
+                       offline_preroll_len[i] * sizeof(int16_t));
+                segment_frames += offline_preroll_len[i];
+            }
+            ui_shell_set_status("LISTENING");
+        } else if (!speech) {
+            offline_speech_chunks = 0;
+        }
+        memcpy(offline_preroll[0], offline_preroll[1], sizeof(offline_preroll[0]));
+        offline_preroll_len[0] = offline_preroll_len[1];
+        memcpy(offline_preroll[1], chunk, got * sizeof(int16_t));
+        offline_preroll_len[1] = got;
+        if (!capturing) return;
     }
 
     /* Accumulate speech segment */
@@ -890,8 +882,8 @@ static void process_stt_chunk(const int16_t *chunk, size_t got)
     /* End of utterance: silence timeout OR buffer full */
     bool end_of_speech = (silence_count >= VAD_SILENCE_FRAMES) ||
                          (segment_frames >= MAX_SEGMENT_FRAMES);
-    if (end_of_speech && segment_frames > SAMPLE_RATE / 2) {
-        /* At least 0.5 s of audio — run STT */
+    if (end_of_speech && segment_frames > SAMPLE_RATE / 4) {
+        /* Include short natural replies such as "yes" and "no". */
         char transcript[4096] = {};
         bool ok = g_stt.transcribe(segment_buf, segment_frames,
                                    transcript, sizeof(transcript));
@@ -899,13 +891,14 @@ static void process_stt_chunk(const int16_t *chunk, size_t got)
             terminal_printf("[STT] Transcript: %s\n", transcript);
             publish_transcript(transcript);
         } else {
-            terminal_puts("[STT] Real Whisper inference is not linked; command text not produced\n");
+            terminal_puts("[STT] Offline speech transcription is unavailable; command text was not produced\n");
         }
 
         /* Reset capture */
         capturing      = false;
         segment_frames = 0;
         silence_count  = 0;
+        offline_speech_chunks = 0;
         ui_shell_set_status("READY");
     }
 }
@@ -970,7 +963,7 @@ static void render_tts_text(const char *text)
 extern "C" void speech_stt_thread(void)
 {
     ensure_stt_ready();
-    terminal_puts("[SPEECH] STT thread running. Say 'Hey JARVIS'\n");
+    terminal_puts("[SPEECH] STT thread running; direct speech capture is ready\n");
 
     for (;;) {
         /* Read 100 ms of PCM from audio ring buffer */

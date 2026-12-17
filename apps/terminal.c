@@ -49,6 +49,7 @@ enum { LK_OUT = 0, LK_ERR = 1, LK_CMD = 2 };
 
 typedef struct {
     wm_window_t *window;
+    uint32_t total_lines;
     char lines[TERM_LINES][TERM_COLS_MAX + 1];
     uint8_t kind[TERM_LINES];
     uint8_t plen[TERM_LINES];   /* LK_CMD: prompt length within the line */
@@ -94,7 +95,34 @@ typedef struct {
 
 static struct { pipe_entry_t e[PIPE_MAX]; int count; } g_cpipe;
 
-static terminal_context_t g_terminal;
+#define TERMINAL_WINDOW_MAX 8
+static terminal_context_t g_terminal_slots[TERMINAL_WINDOW_MAX];
+static terminal_context_t *g_terminal_current = &g_terminal_slots[0];
+static terminal_context_t *g_terminal_exec_context;
+#define g_terminal (*g_terminal_current)
+#define g_term_total (g_terminal.total_lines)
+
+static terminal_context_t *terminal_state_alloc(void)
+{
+    for (int i = 0; i < TERMINAL_WINDOW_MAX; i++)
+        if (!g_terminal_slots[i].window || !desktop_window_is_open(g_terminal_slots[i].window))
+            return &g_terminal_slots[i];
+    return NULL;
+}
+
+static void terminal_bind_window(wm_window_t *win)
+{
+    if (win && win->user_data) g_terminal_current = (terminal_context_t *)win->user_data;
+}
+
+static void terminal_bind_active(void)
+{
+    if (g_terminal_exec_context) { g_terminal_current = g_terminal_exec_context; return; }
+    for (int i = 0; i < TERMINAL_WINDOW_MAX; i++)
+        if (g_terminal_slots[i].window == g_wm_ctx.focused) { g_terminal_current = &g_terminal_slots[i]; return; }
+    int app = desktop_app_find("Terminal");
+    terminal_bind_window(desktop_app_active_window(app));
+}
 
 /* ---- Output -------------------------------------------------------------- */
 static char *term_line(int i)
@@ -102,8 +130,6 @@ static char *term_line(int i)
     return g_terminal.lines[(g_terminal.first + i) % TERM_LINES];
 }
 static int term_slot(int i) { return (g_terminal.first + i) % TERM_LINES; }
-
-static uint32_t g_term_total;      /* lines ever started: marks output for JARVIS */
 
 static void term_newline(void)
 {
@@ -147,6 +173,7 @@ void terminal_app_put_char(char c)
 
 void terminal_app_write(const char *text)
 {
+    terminal_bind_active();
     while (*text) terminal_app_put_char(*text++);
     g_terminal.scroll = 0;
     desktop_invalidate();
@@ -667,6 +694,7 @@ static void draw_shell(wm_window_t *win, int x, int y, int w, int h)
 void terminal_app_draw_callback(wm_window_t *win, uint32_t *framebuffer)
 {
     (void)framebuffer;
+    terminal_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     g_terminal.sh_x0 = x; g_terminal.sh_y0 = y;
@@ -730,13 +758,39 @@ static void term_echo_command(const char *cmd)
 
 void terminal_app_execute_command(const char *cmd)
 {
+    terminal_bind_active();
     while (*cmd == ' ') cmd++;
     if (!*cmd) return;
     history_push(cmd, 1);
     int by_ai = g_terminal.ai_next;
     g_terminal.ai_next = 0;
+    terminal_context_t *previous = g_terminal_exec_context;
+    g_terminal_exec_context = g_terminal_current;
     int rc = shell_execute(cmd);
+    g_terminal_exec_context = previous;
     terminal_pipeline_note(cmd, rc, by_ai);
+}
+
+/* A console application chosen from Start or search (Terminal=true in its
+ * .desktop file: htop, vim, python3): the Terminal opens and runs it as if
+ * it had been typed, so its prompt, input and Ctrl+C all work there. When a
+ * program already holds another Terminal, this command gets a separate
+ * window and shell context. */
+int shell_run_in_terminal(const char *command)
+{
+    if (!command || !*command) return -1;
+    int t = desktop_app_find("Terminal");
+    if (t < 0) return -1;
+    wm_window_t *w = desktop_app_launch_new(t);
+    if (!w) return -1;
+    terminal_bind_window(w);
+    wm_set_focused(w);
+    static char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "%s", command);
+    term_echo_command(cmd);
+    terminal_app_execute_command(cmd);
+    desktop_invalidate();
+    return 0;
 }
 
 /* ---- Tab completion ------------------------------------------------------- */
@@ -843,14 +897,14 @@ static void paste_clipboard(void)
 {
     size_t len;
     const char *c = clipboard_get(&len);
-    char line[256];
+    static char line[1024];
     size_t k = 0;
     for (size_t i = 0; i < len; i++) {
         if (c[i] == '\n') {                     /* multi-line paste: run each full line */
             line[k] = 0;
             insert_text(line);
             k = 0;
-            char cmd[256];
+            static char cmd[1024];
             snprintf(cmd, sizeof(cmd), "%s", g_terminal.input);
             term_echo_command(cmd);
             set_input("");
@@ -919,7 +973,7 @@ static void chat_key(uint32_t key, char ch)
 
 void terminal_app_event_callback(wm_window_t *win, wm_input_event_t *event)
 {
-    (void)win;
+    terminal_bind_window(win);
     switch (event->type) {
     case IE_MOUSE_WHEEL:
         if (in_chat(event->data.mouse.x, event->data.mouse.y)) {
@@ -1039,7 +1093,7 @@ void terminal_app_event_callback(wm_window_t *win, wm_input_event_t *event)
     if (key == WM_KEY_ENTER) g_terminal.sel_active = 0;
     switch (key) {
     case WM_KEY_ENTER: {
-        char cmd[256];
+        static char cmd[1024];                  /* the whole input line (it holds 1024) */
         snprintf(cmd, sizeof(cmd), "%s", g_terminal.input);
         term_echo_command(cmd);
         set_input("");
@@ -1096,7 +1150,10 @@ void terminal_app_event_callback(wm_window_t *win, wm_input_event_t *event)
 /* ---- Public API ---------------------------------------------------------- */
 wm_window_t *terminal_app_open(int x, int y, int w, int h)
 {
-    memset(&g_terminal, 0, sizeof(g_terminal));
+    terminal_context_t *state = terminal_state_alloc();
+    if (!state) return NULL;
+    memset(state, 0, sizeof(*state));
+    g_terminal_current = state;
     terminal_app_clear();
     g_terminal.history_pos = -1;
     {   /* the shell pane's width, as the first frame will lay it out */
@@ -1113,7 +1170,8 @@ wm_window_t *terminal_app_open(int x, int y, int w, int h)
     if (!win) return NULL;
 
     win->icon = ICON_START;
-    g_terminal.window = win;
+    state->window = win;
+    win->user_data = state;
     g_terminal.allow_y = -1;
 
     /* Only facts: what this shell is and what it can run right now. */
@@ -1137,6 +1195,7 @@ wm_window_t *terminal_app_open(int x, int y, int w, int h)
  * sees in the window, so the reply never claims output that is not there. */
 uint32_t terminal_ai_mark(void)
 {
+    terminal_bind_active();
     g_terminal.chat_focus = 0;          /* JARVIS types into the shell, not the chat box */
     g_terminal.ai_next = 1;
     return g_term_total;
@@ -1144,6 +1203,7 @@ uint32_t terminal_ai_mark(void)
 
 void terminal_ai_since(uint32_t mark, char *out, size_t n)
 {
+    terminal_bind_active();
     terminal_poll_crash();
     size_t k = 0;
     out[0] = 0;

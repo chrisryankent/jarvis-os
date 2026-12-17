@@ -103,6 +103,8 @@ void fb_present(void);                      /* back buffer -> screen         */
 
 /* ---- Display settings ---------------------------------------------------- */
 void fb_set_color_filter(int brightness, int warmth);   /* 10..100 %, 0..100 */
+void fb_set_color_mode(int mode);     /* accessibility colour filter: 0 off, 1 grey, 2 invert, 3 grey inverted, 4 deuteranopia, 5 protanopia, 6 tritanopia */
+int  fb_color_mode(void);
 int  fb_mode_count(void);
 void fb_mode_get(int i, int *w, int *h);
 int  fb_set_mode(int w, int h);                        /* 0 = ok */

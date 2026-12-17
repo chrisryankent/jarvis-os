@@ -186,67 +186,23 @@ static void wp_disc(uint32_t *px, int W, int H, int cx, int cy, float r, uint32_
 static void wp_bloom(void)
 {
     int W = (int)fb_get_width(), H = (int)fb_get_height();
+    uint32_t *px = fb_get_base();
+    static const float pos[4] = { 0, 0.38f, 0.72f, 1 };
+    static const uint32_t colors[4] = { 0x00150D55, 0x00332686, 0x00183F86, 0x00200A55 };
     fb_reset_clip();
-
-    /* 1. Base dark obsidian cosmic background */
-    fb_gradient_v(0, 0, W, H, 0x00080B11, 0x000B101A);
-    if (theme_get_mode() == THEME_HIGH_CONTRAST) return;
-
-    /* 2. Cosmic glowing nebulas/mesh waves:
-     * - Top-left cosmic purple/blue (#161c3b / #1e1338)
-     * - Top-right cyan/deep blue (#052b36 / #182352)
-     * - Bottom-center deep violet/teal (#260f3d / #0b2136)
-     */
-    int r1 = (W * 35) / 100;
-    fb_blend_rounded_rect(-r1 / 4, -r1 / 4, r1 * 2, r1 * 2, r1, 0x001E1338, 55);
-    fb_blend_rounded_rect(-r1 / 6, -r1 / 6, r1 * 3 / 2, r1 * 3 / 2, r1 * 3 / 4, 0x00161C3B, 70);
-    fb_blend_rounded_rect(0, 0, r1, r1, r1 / 2, 0x008083FF, 20);
-
-    int r2 = (W * 32) / 100;
-    int cx2 = W + r2 / 6, cy2 = (H * 35) / 100;
-    fb_blend_rounded_rect(cx2 - r2, cy2 - r2, r2 * 2, r2 * 2, r2, 0x00052B36, 65);
-    fb_blend_rounded_rect(cx2 - r2 * 3 / 4, cy2 - r2 * 3 / 4, r2 * 3 / 2, r2 * 3 / 2, r2 * 3 / 4, 0x00182352, 50);
-    fb_blend_rounded_rect(cx2 - r2 / 2, cy2 - r2 / 2, r2, r2, r2 / 2, 0x004CD7F6, 18);
-
-    int r3 = (W * 28) / 100;
-    int cx3 = (W * 40) / 100, cy3 = H + r3 / 6;
-    fb_blend_rounded_rect(cx3 - r3, cy3 - r3, r3 * 2, r3 * 2, r3, 0x00260F3D, 55);
-    fb_blend_rounded_rect(cx3 - r3 * 3 / 4, cy3 - r3 * 3 / 4, r3 * 3 / 2, r3 * 3 / 2, r3 * 3 / 4, 0x000B2136, 45);
-    fb_blend_rounded_rect(cx3 - r3 / 2, cy3 - r3 / 2, r3, r3, r3 / 2, 0x00B76DFF, 18);
-
-    /* 3. Cyber Geometric Mesh lines / Aura */
-    int prev_y1 = -1;
-    for (int x = 0; x < W; x += 2) {
-        float u = (float)x / (float)W;
-        int y1 = (int)(H * 0.28f + H * 0.12f * wp_sin(u * 2.0f * WP_PI * 1.2f) - H * 0.05f * wp_sin(u * 2.0f * WP_PI * 2.4f));
-        if (prev_y1 >= 0 && y1 >= 0 && y1 < H) {
-            fb_blend_rect(x, y1, 2, 2, 0x004CD7F6, 50);
-        }
-        prev_y1 = y1;
+    if (theme_get_mode() == THEME_HIGH_CONTRAST) {
+        fb_gradient_v(0, 0, W, H, T(WALL_TOP), T(WALL_BOTTOM));
+        return;
     }
-
-    for (int x = 0; x < W; x += 6) {
-        float u = (float)x / (float)W;
-        int y2 = (int)(H * 0.52f + H * 0.15f * wp_sin(u * 2.0f * WP_PI * 0.9f + 1.2f) + H * 0.06f * wp_sin(u * 2.0f * WP_PI * 2.1f));
-        if (y2 >= 0 && y2 < H && (x / 6) % 3 != 0) {
-            fb_blend_rect(x, y2, 3, 2, 0x008083FF, 42);
-        }
+    if (!px) return;
+    for (int y = 0; y < H; y++) {
+        uint32_t c = wp_grad(pos, colors, 4, (float)y / (H > 1 ? H - 1 : 1));
+        for (int x = 0; x < W; x++) px[(size_t)y * W + x] = c;
     }
-
-    for (int x = 0; x < W; x += 3) {
-        float u = (float)x / (float)W;
-        int y3 = (int)(H * 0.72f - H * 0.10f * wp_sin(u * 2.0f * WP_PI * 1.5f + 2.5f));
-        if (y3 >= 0 && y3 < H) {
-            fb_blend_rect(x, y3, 2, 2, 0x00B76DFF, 35);
-        }
-    }
-
-    /* 4. Micro grid raster texture overlay (dots spaced every 28px) */
-    for (int gy = 14; gy < H; gy += 28) {
-        for (int gx = 14; gx < W; gx += 28) {
-            fb_blend_rect(gx, gy, 1, 1, 0x00C0C1FF, 32);
-        }
-    }
+    /* Soft cyan, violet and coral blooms echo the reference home screen. */
+    wp_glow(px, W, H, W * 88 / 100, H * 18 / 100, H * 42 / 100, 0x003CA9FF, 0.95f);
+    wp_glow(px, W, H, W * 63 / 100, H * 78 / 100, H * 48 / 100, 0x008144E8, 0.60f);
+    wp_glow(px, W, H, W * 15 / 100, H * 68 / 100, H * 36 / 100, 0x00ED668B, 0.72f);
 }
 
 static void wp_aurora(uint32_t *px, int W, int H)
@@ -483,16 +439,18 @@ static int wp_builtin(uint32_t *px, int W, int H, const uint8_t *data, const uin
 /* Bloom drawn into a buffer (for previews): gradient plus soft circles. */
 static void wp_bloom_buf(uint32_t *px, int W, int H)
 {
-    uint32_t top = T(WALL_TOP), bot = T(WALL_BOTTOM);
-    uint32_t glow = (theme_get_mode() == THEME_LIGHT) ? 0x00FFFFFF : T(ACCENT);
+    static const float pos[4] = { 0, 0.38f, 0.72f, 1 };
+    static const uint32_t colors[4] = { 0x00150D55, 0x00332686, 0x00183F86, 0x00200A55 };
     for (int y = 0; y < H; y++) {
-        uint32_t c = wp_mix(top, bot, (float)y / (H - 1));
+        uint32_t c = wp_grad(pos, colors, 4, (float)y / (H > 1 ? H - 1 : 1));
         for (int x = 0; x < W; x++) {
             uint32_t p = c;
-            float dx = (float)(x - W / 2), dy = (float)(y - (H + H / 6));
-            float d = dx * dx + dy * dy;
-            static const int pct[4] = { 95, 72, 52, 34 };
-            for (int i = 0; i < 4; i++) { float r = H * pct[i] / 100.0f; if (d < r * r) p = wp_mix(p, glow, 16 / 255.0f); }
+            float dx = (float)(x - W * 88 / 100), dy = (float)(y - H * 18 / 100);
+            float d = (dx * dx + dy * dy) / ((float)H * H * 0.18f + 1);
+            if (d < 1) p = wp_mix(p, 0x003CA9FF, (1 - d) * 0.24f);
+            dx = (float)(x - W * 15 / 100); dy = (float)(y - H * 68 / 100);
+            d = (dx * dx + dy * dy) / ((float)H * H * 0.12f + 1);
+            if (d < 1) p = wp_mix(p, 0x00ED668B, (1 - d) * 0.20f);
             px[(size_t)y * W + x] = p;
         }
     }
@@ -552,7 +510,7 @@ int wallpaper_style(void)
     setting_get("wallpaper_style", b, sizeof(b));
     for (int i = 0; i < WP_COUNT; i++)
         if (!strcmp(b, g_wp_names[i])) return i;
-    return WP_KRYZEN;
+    return WP_BLOOM;
 }
 
 const char *wallpaper_style_name(int i) { return i >= 0 && i < WP_COUNT ? g_wp_names[i] : ""; }
@@ -663,22 +621,28 @@ void ui_glass_tinted(int x, int y, int w, int h, int r, uint32_t tint, int tint_
         return;
     }
     const uint32_t *frost = g_glass_backdrop ? g_bd.frost : g_wp.frost;
-    if (theme_get_mode() == THEME_LIGHT && !g_glass_backdrop) { tint = 0x00F2F4FA; if (tint_alpha < 190) tint_alpha = 190; }
+    if (theme_get_mode() == THEME_LIGHT && !g_glass_backdrop) {
+        /* Windows-style light acrylic keeps the wallpaper's colour visible
+         * through a softly blue-white surface instead of flattening it grey. */
+        tint = wp_mix(tint, 0x00F7FAFF, 0.72f);
+        if (tint_alpha < 145) tint_alpha = 145;
+        if (tint_alpha > 205) tint_alpha = 205;
+    }
     if (frost) fb_blit_rounded(frost, x, y, w, h, r, tint, (uint8_t)tint_alpha);
     else fb_blend_rounded_rect(x, y, w, h, r, tint, 235);
     fb_blend_rect(x + r, y + 1, w - 2 * r, 1, 0x00FFFFFF, 26);
-    uint32_t edge = theme_get_mode() == THEME_LIGHT && !g_glass_backdrop ? 0x00707890 : 0x00C8D8FF;
-    fb_neon_rounded_rect(x, y, w, h, r, 1, 0, edge, edge, 58);
+    uint32_t edge = theme_get_mode() == THEME_LIGHT && !g_glass_backdrop ? 0x0078A9D8 : 0x00B8B8B8;
+    fb_neon_rounded_rect(x, y, w, h, r, 1, 0, edge, edge, 38);
 }
 
 void ui_glass(int x, int y, int w, int h, int r)
 {
-    ui_glass_tinted(x, y, w, h, r, 0x00262A46, 150);
+    ui_glass_tinted(x, y, w, h, r, 0x00212121, 150);
 }
 
 /* The signature cyan-to-violet outline with its glow. */
 void ui_neon_frame(int x, int y, int w, int h, int r, int thickness, int glow)
 {
     if (theme_get_mode() == THEME_HIGH_CONTRAST) { fb_draw_rounded_rect(x, y, w, h, r, 0x00FFFF00); return; }
-    fb_neon_rounded_rect(x, y, w, h, r, thickness, glow, UI_NEON_CYAN, UI_NEON_VIOLET, 255);
+    fb_neon_rounded_rect(x, y, w, h, r, thickness, glow, T(ACCENT), T(ACCENT), 90);
 }

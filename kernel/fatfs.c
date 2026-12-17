@@ -110,17 +110,32 @@ static uint32_t fat_get(fat_vol_t *v, uint32_t clus)
 }
 #define fat_next fat_get
 
-/* Write one FAT entry into every FAT copy. */
+/* Bumped on every FAT change: cached positions in a cluster chain (the
+ * read cursor below) are only trusted while it is unchanged. */
+static uint32_t g_fat_gen;
+
+/* Write one FAT entry into every FAT copy. The last sector written to each
+ * copy is kept, so a file growing cluster by cluster (whose entries sit
+ * side by side) does not read the same FAT sector back every time. */
+static struct { int dev; uint64_t lba; uint8_t data[512]; } g_fset[2] = { { -1, 0, {0} }, { -1, 0, {0} } };
+
 static int fat_set(fat_vol_t *v, uint32_t clus, uint32_t val)
 {
+    g_fat_gen++;
     uint64_t off = (uint64_t)clus * (v->fat32 ? 4 : 2);
     for (uint32_t f = 0; f < v->nfats; f++) {
         uint64_t lba = v->fat_start + (uint64_t)f * v->fatsz + off / 512;
-        static uint8_t s[512];
-        if (block_read(v->dev, lba, 1, s) != 0) return -1;
+        static uint8_t tmp[512];
+        uint8_t *s = f < 2 ? g_fset[f].data : tmp;
+        int cached = f < 2 && g_fset[f].dev == v->dev && g_fset[f].lba == lba;
+        if (!cached) {
+            if (f < 2) g_fset[f].dev = -1;
+            if (block_read(v->dev, lba, 1, s) != 0) return -1;
+        }
         if (v->fat32) put32(s + off % 512, (le32(s + off % 512) & 0xF0000000u) | (val & 0x0FFFFFFF));
         else put16(s + off % 512, (uint16_t)(val >= 0x0FFFFFF8 ? 0xFFFF : val));
-        if (block_write(v->dev, lba, 1, s) != 0) return -1;
+        if (block_write(v->dev, lba, 1, s) != 0) { if (f < 2) g_fset[f].dev = -1; return -1; }
+        if (f < 2) { g_fset[f].dev = v->dev; g_fset[f].lba = lba; }
         if (f == 0 && g_fatsec_dev == v->dev && g_fatsec_lba == lba) memcpy(g_fatsec, s, 512);
     }
     return 0;
@@ -186,6 +201,70 @@ static void fat_free_chain(fat_vol_t *v, uint32_t c)
         c = next;
     }
     vol_update_free(v);
+}
+
+/* FAT entries set a sector at a time: a big file's chain is written with
+ * one write per 128 entries (per FAT copy) instead of four per cluster.
+ * The copies are kept identical, so the first copy's sector is the base. */
+static struct { int dev; uint64_t sec; uint8_t data[512]; int dirty; fat_vol_t *v; } g_fbat = { -1, 0, {0}, 0, NULL };
+
+static int fat_batch_flush(void)
+{
+    if (!g_fbat.dirty) return 0;
+    fat_vol_t *v = g_fbat.v;
+    g_fbat.dirty = 0;
+    g_fat_gen++;
+    for (uint32_t f = 0; f < v->nfats; f++) {
+        uint64_t lba = v->fat_start + (uint64_t)f * v->fatsz + g_fbat.sec;
+        if (block_write(v->dev, lba, 1, g_fbat.data) != 0) { g_fbat.dev = -1; return -1; }
+        if (f < 2 && g_fset[f].dev == v->dev && g_fset[f].lba == lba) g_fset[f].dev = -1;
+        if (f == 0 && g_fatsec_dev == v->dev && g_fatsec_lba == lba) memcpy(g_fatsec, g_fbat.data, 512);
+    }
+    return 0;
+}
+
+static int fat_batch_set(fat_vol_t *v, uint32_t clus, uint32_t val)
+{
+    uint64_t off = (uint64_t)clus * (v->fat32 ? 4 : 2);
+    uint64_t sec = off / 512;
+    if (g_fbat.dev != v->dev || g_fbat.v != v || g_fbat.sec != sec) {
+        if (fat_batch_flush() != 0) return -1;
+        g_fbat.dev = -1;
+        if (block_read(v->dev, v->fat_start + sec, 1, g_fbat.data) != 0) return -1;
+        g_fbat.dev = v->dev;
+        g_fbat.v = v;
+        g_fbat.sec = sec;
+    }
+    uint8_t *e = g_fbat.data + off % 512;
+    if (v->fat32) put32(e, (le32(e) & 0xF0000000u) | (val & 0x0FFFFFFF));
+    else put16(e, (uint16_t)(val >= 0x0FFFFFF8 ? 0xFFFF : val));
+    g_fbat.dirty = 1;
+    return 0;
+}
+
+/* Up to `want` free clusters (at most max), chained to each other and to
+ * prev, ending the chain. Returns how many; 0 if the volume is full. */
+static uint32_t fat_alloc_run(fat_vol_t *v, uint32_t prev, uint32_t want, uint32_t *out, uint32_t max)
+{
+    if (want > max) want = max;
+    if (want > v->free_clusters) want = v->free_clusters;
+    uint32_t n = 0, c = clus_valid(v, v->next_free) ? v->next_free : 2;
+    for (uint32_t tries = 0; tries < v->clusters && n < want; tries++) {
+        if (fat_get(v, c) == 0) out[n++] = c;
+        if (++c >= v->clusters + 2) c = 2;
+    }
+    if (!n) { if (want) v->free_clusters = 0; return 0; }    /* the count was wrong: nothing is free */
+    int bad = 0;
+    for (uint32_t i = 0; i < n && !bad; i++)
+        bad = fat_batch_set(v, out[i], i + 1 < n ? out[i + 1] : FAT_EOC) != 0;
+    if (!bad && prev) bad = fat_batch_set(v, prev, out[0]) != 0;
+    if (fat_batch_flush() != 0) bad = 1;
+    g_fbat.dev = -1;                     /* other code changes the FAT one entry at a time */
+    if (bad) return 0;
+    v->free_clusters -= n;
+    v->next_free = out[n - 1] + 1;
+    vol_update_free(v);
+    return n;
 }
 
 /* ---- Time stamps ----------------------------------------------------------- */
@@ -587,10 +666,33 @@ static int64_t write_chain(fat_vol_t *v, const uint8_t *data, size_t len)
     uint32_t first = 0, prev = 0;
     size_t done = 0;
     static uint8_t tail[512];
+    while (len - done >= cbytes) {                  /* whole clusters in runs (see fatfs_append) */
+        static uint32_t run[1024];
+        uint32_t got = fat_alloc_run(v, prev, (uint32_t)((len - done) / cbytes), run, 1024);
+        if (!got) { if (first) fat_free_chain(v, first); return -1; }
+        if (!first) first = run[0];
+        prev = run[got - 1];
+        for (uint32_t i = 0; i < got;) {
+            uint32_t j = i + 1;
+            while (j < got && run[j] == run[j - 1] + 1) j++;
+            if (block_write(v->dev, clus_lba(v, run[i]), (j - i) * v->sec_per_clus, data + done) != 0) {
+                fat_free_chain(v, first);
+                return -1;
+            }
+            done += (size_t)(j - i) * cbytes;
+            i = j;
+        }
+    }
     while (done < len) {
         uint32_t c = fat_alloc(v, prev);
         if (!c) { if (first) fat_free_chain(v, first); return -1; }
         if (!first) first = c;
+        if (len - done >= cbytes) {                 /* a whole cluster: one write */
+            if (block_write(v->dev, clus_lba(v, c), v->sec_per_clus, data + done) != 0) { fat_free_chain(v, first); return -1; }
+            done += cbytes;
+            prev = c;
+            continue;
+        }
         for (uint32_t s = 0; s < v->sec_per_clus; s++) {
             size_t n = len - done;
             const void *src = data + done;
@@ -680,15 +782,43 @@ int fatfs_read(const char *path, uint64_t offset, void *buf, size_t len)
     if (offset >= e.size) { fat_unlock(); return 0; }
     if (len > e.size - offset) len = (size_t)(e.size - offset);
 
+    /* Reading a big file in order (the 1.3 GB built-in software archive)
+     * carries on from the cluster the last read ended in, instead of
+     * walking the chain from the start every time: that was tens of
+     * millions of FAT reads for one archive. */
+    static struct { fat_vol_t *v; uint32_t first, clus, gen; uint64_t idx; } cur;
     uint32_t clus_bytes = v->sec_per_clus * 512;
+    uint64_t want = offset / clus_bytes, idx = 0;
     uint32_t c = e.cluster;
-    for (uint64_t skip = offset / clus_bytes; skip && clus_valid(v, c); skip--)
+    if (cur.v == v && cur.first == e.cluster && cur.gen == g_fat_gen && cur.idx <= want && clus_valid(v, cur.clus)) {
+        c = cur.clus;
+        idx = cur.idx;
+    }
+    for (; idx < want && clus_valid(v, c); idx++)
         c = fat_next(v, c);
 
     uint8_t *out = (uint8_t *)buf;
     size_t done = 0;
     uint32_t in_clus = (uint32_t)(offset % clus_bytes);
+    uint32_t last_c = c;
+    uint64_t last_idx = idx;
     while (done < len && clus_valid(v, c)) {
+        last_c = c;
+        last_idx = idx;
+        if (in_clus == 0 && len - done >= clus_bytes) {
+            /* whole clusters: one read for a stretch of adjacent ones */
+            uint32_t runlen = 1, maxrun = (uint32_t)((len - done) / clus_bytes);
+            if (maxrun > 256) maxrun = 256;
+            uint32_t nx = fat_next(v, c);
+            while (runlen < maxrun && nx == c + runlen) { runlen++; nx = fat_next(v, c + runlen - 1); }
+            if (block_read(v->dev, clus_lba(v, c), runlen * v->sec_per_clus, out + done) != 0) { fat_unlock(); return -1; }
+            done += (size_t)runlen * clus_bytes;
+            last_c = c + runlen - 1;
+            last_idx = idx + runlen - 1;
+            idx += runlen;
+            c = nx;
+            continue;
+        }
         /* whole sectors straight into the caller's buffer */
         while (done < len && in_clus < clus_bytes) {
             uint64_t lba = clus_lba(v, c) + in_clus / 512;
@@ -708,8 +838,14 @@ int fatfs_read(const char *path, uint64_t offset, void *buf, size_t len)
             done += n;
             in_clus += (uint32_t)n;
         }
+        if (done >= len && in_clus < clus_bytes) break;  /* the next read starts in this cluster */
         c = fat_next(v, c);
+        idx++;
         in_clus = 0;
+    }
+    if (clus_valid(v, c)) { last_c = c; last_idx = idx; }
+    if (clus_valid(v, last_c)) {
+        cur.v = v; cur.first = e.cluster; cur.clus = last_c; cur.idx = last_idx; cur.gen = g_fat_gen;
     }
     fat_unlock();
     return (int)done;
@@ -764,6 +900,12 @@ int fatfs_append(const char *path, const void *data, size_t len)
     int rc = -1;
     uint32_t cbytes = v->sec_per_clus * 512;
     uint32_t last = e.cluster, prev = 0;
+    /* The last cluster of the file the previous append grew, if nothing in
+     * the FAT changed since: copying a big file in pieces then costs no
+     * walk along its whole chain per piece. */
+    static struct { fat_vol_t *v; uint32_t first, last, gen; } acur;
+    if (acur.v == v && acur.first == e.cluster && acur.gen == g_fat_gen && clus_valid(v, acur.last))
+        last = acur.last;
     for (int guard = 0; clus_valid(v, last) && guard < 4 * 1024 * 1024; guard++) {
         uint32_t n = fat_get(v, last);
         if (!clus_valid(v, n)) break;
@@ -790,7 +932,22 @@ int fatfs_append(const char *path, const void *data, size_t len)
         done += n;
         used_in_last += (uint32_t)n;
     }
-    /* new clusters for the rest */
+    /* new clusters for the rest: whole clusters in runs, chained a FAT
+     * sector at a time and written with one command per adjacent stretch */
+    while (len - done >= cbytes) {
+        static uint32_t run[1024];
+        uint32_t got = fat_alloc_run(v, last, (uint32_t)((len - done) / cbytes), run, 1024);
+        if (!got) goto out;
+        if (!first) first = run[0];
+        for (uint32_t i = 0; i < got;) {
+            uint32_t j = i + 1;
+            while (j < got && run[j] == run[j - 1] + 1) j++;
+            if (block_write(v->dev, clus_lba(v, run[i]), (j - i) * v->sec_per_clus, src + done) != 0) goto out;
+            done += (size_t)(j - i) * cbytes;
+            i = j;
+        }
+        last = run[got - 1];
+    }
     while (done < len) {
         uint32_t c = fat_alloc(v, last);
         if (!c) goto out;
@@ -805,6 +962,7 @@ int fatfs_append(const char *path, const void *data, size_t len)
         last = c;
     }
     rc = entry_update(v, &e, first, e.size + (uint32_t)len);
+    if (rc == 0) { acur.v = v; acur.first = first; acur.last = last; acur.gen = g_fat_gen; }
 out:
     fsinfo_write(v);
     fat_unlock();

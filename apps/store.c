@@ -25,7 +25,7 @@
 
 typedef struct { pkg_info_t info; char path[200]; } avail_t;
 
-static struct {
+typedef struct {
     wm_window_t *window;
     int tab;                                /* 0 installed, 1 available, 2 Linux */
     pkg_info_t installed[ST_MAX]; int installed_n;
@@ -44,12 +44,28 @@ static struct {
     int apt_job_kind;                      /* 1 update, 2 install, 3 remove */
     char apt_job_package[96];
     char apt_status[160];
-} st;
+} store_state_t;
+
+#define STORE_WINDOW_MAX 8
+static store_state_t st_slots[STORE_WINDOW_MAX];
+static store_state_t *st_current = &st_slots[0];
+#define g_store (*st_current)
+
+static store_state_t *store_state_alloc(void)
+{
+    for (int i = 0; i < STORE_WINDOW_MAX; i++)
+        if (!st_slots[i].window || !desktop_window_is_open(st_slots[i].window)) return &st_slots[i];
+    return NULL;
+}
+
+static void store_bind_window(wm_window_t *win)
+{
+    if (win && win->user_data) st_current = (store_state_t *)win->user_data;
+}
 
 static int store_open(void)
 {
-    desktop_app_t *app = desktop_app_get(desktop_app_find("Apps"));
-    return app && app->window != NULL;
+    return desktop_app_window_count(desktop_app_find("Apps")) > 0;
 }
 
 static void scan_folder(const char *dir)
@@ -57,7 +73,7 @@ static void scan_folder(const char *dir)
     static char listing[8192];
     if (vfs_list(dir, listing, sizeof(listing)) < 0) return;
     size_t dlen = strlen(dir);
-    for (const char *p = listing; *p && st.avail_n < ST_MAX;) {
+    for (const char *p = listing; *p && g_store.avail_n < ST_MAX;) {
         const char *eol = strchr(p, '\n');
         if (!eol) eol = p + strlen(p);
         const char *full = strchr(p, '/');
@@ -65,11 +81,11 @@ static void scan_folder(const char *dir)
         if (!strncmp(p, "[file] ", 7) && full && flen > dlen + 5 && flen < 200 &&
             !strncmp(full, dir, dlen) && full[dlen] == '/' && !memchr(full + dlen + 1, '/', flen - dlen - 1) &&
             !strncmp(eol - 4, ".jpk", 4)) {
-            avail_t *a = &st.avail[st.avail_n];
+            avail_t *a = &g_store.avail[g_store.avail_n];
             memcpy(a->path, full, flen);
             a->path[flen] = 0;
             char err[8];
-            if (pkg_inspect(a->path, &a->info, err, sizeof(err)) == 0) st.avail_n++;
+            if (pkg_inspect(a->path, &a->info, err, sizeof(err)) == 0) g_store.avail_n++;
         }
         p = *eol ? eol + 1 : eol;
     }
@@ -77,8 +93,8 @@ static void scan_folder(const char *dir)
 
 static void store_reload(void)
 {
-    st.installed_n = pkg_list(st.installed, ST_MAX);
-    st.avail_n = 0;
+    g_store.installed_n = pkg_list(g_store.installed, ST_MAX);
+    g_store.avail_n = 0;
     scan_folder("/kryzen/data/Downloads");
     scan_folder("/kryzen/data");
     scan_folder("/kryzen/desktop");
@@ -86,22 +102,24 @@ static void store_reload(void)
     int n = storage_list(drives, 8);
     for (int i = 0; i < n; i++)
         if (drives[i].removable && drives[i].mount[0]) scan_folder(drives[i].mount);
-    st.seen_pkg = g_pkg_generation;
-    st.seen_storage = g_storage_generation;
+    g_store.seen_pkg = g_pkg_generation;
+    g_store.seen_storage = g_storage_generation;
 }
 
 /* Called by Files when a package is opened. */
 void apps_store_show_install(const char *path)
 {
-    desktop_app_launch(desktop_app_find("Apps"));
+    int app = desktop_app_find("Apps");
+    desktop_app_launch_new(app);
+    store_bind_window(desktop_app_active_window(app));
     if (!store_open()) return;
-    snprintf(st.confirm_path, sizeof(st.confirm_path), "%s", path);
-    st.confirm_err[0] = 0;
-    if (pkg_inspect(path, &st.confirm_info, st.confirm_err, sizeof(st.confirm_err)) != 0) {
-        notification_show("Install", st.confirm_err, NOTIF_WARNING, 6000);
+    snprintf(g_store.confirm_path, sizeof(g_store.confirm_path), "%s", path);
+    g_store.confirm_err[0] = 0;
+    if (pkg_inspect(path, &g_store.confirm_info, g_store.confirm_err, sizeof(g_store.confirm_err)) != 0) {
+        notification_show("Install", g_store.confirm_err, NOTIF_WARNING, 6000);
         return;
     }
-    st.confirm = 1;
+    g_store.confirm = 1;
     desktop_invalidate();
 }
 
@@ -112,7 +130,7 @@ static void do_install(const char *path)
     if (pkg_install(path, &info, err, sizeof(err)) == 0) {
         snprintf(msg, sizeof(msg), "%s %s is installed. Find it in Start or under Installed.", info.title, info.version);
         notification_show("App installed", msg, NOTIF_INFO, 6000);
-        st.tab = 0;
+        g_store.tab = 0;
     } else {
         notification_show("Install failed", err, NOTIF_CRITICAL, 7000);
     }
@@ -121,25 +139,25 @@ static void do_install(const char *path)
 
 static void apt_search(void)
 {
-    st.apt_n = 0;
-    st.apt_search_error = 0;
-    st.apt_searched = 1;
-    if (!st.apt_query[0]) { snprintf(st.apt_status, sizeof(st.apt_status), "Enter a package name or search term."); return; }
-    int n = apt_store_search(st.apt_query, st.apt, ST_APT_MAX);
+    g_store.apt_n = 0;
+    g_store.apt_search_error = 0;
+    g_store.apt_searched = 1;
+    if (!g_store.apt_query[0]) { snprintf(g_store.apt_status, sizeof(g_store.apt_status), "Enter a package name or search term."); return; }
+    int n = apt_store_search(g_store.apt_query, g_store.apt, ST_APT_MAX);
     if (n < 0) {
-        st.apt_search_error = n;
-        snprintf(st.apt_status, sizeof(st.apt_status), "%s",
-                 n == -2 ? "Wait for the current apt operation to finish." : "No package catalog yet. Select Update catalog first.");
+        g_store.apt_search_error = n;
+        snprintf(g_store.apt_status, sizeof(g_store.apt_status), "%s",
+                 n == -2 ? "Wait for the current apt operation to finish." : "No package catalog yet. Select Update catalog firg_store.");
         return;
     }
-    st.apt_n = n;
-    if (n) snprintf(st.apt_status, sizeof(st.apt_status), "%d Debian package(s) found.", n);
-    else snprintf(st.apt_status, sizeof(st.apt_status), "No matching Debian packages.");
+    g_store.apt_n = n;
+    if (n) snprintf(g_store.apt_status, sizeof(g_store.apt_status), "%d Debian package(s) found.", n);
+    else snprintf(g_store.apt_status, sizeof(g_store.apt_status), "No matching Debian packages.");
 }
 
 static void apt_start_job(int kind, const char *package)
 {
-    if (st.apt_job) {
+    if (g_store.apt_job) {
         notification_show("Software", "Wait for the current package operation to finish.", NOTIF_WARNING, 5000);
         return;
     }
@@ -153,39 +171,39 @@ static void apt_start_job(int kind, const char *package)
         notification_show("Software", "The apt operation could not start. Check the catalog and package name.", NOTIF_WARNING, 6000);
         return;
     }
-    st.apt_job = pid;
-    st.apt_job_kind = kind;
-    snprintf(st.apt_job_package, sizeof(st.apt_job_package), "%s", package ? package : "");
-    snprintf(st.apt_status, sizeof(st.apt_status), "%s",
+    g_store.apt_job = pid;
+    g_store.apt_job_kind = kind;
+    snprintf(g_store.apt_job_package, sizeof(g_store.apt_job_package), "%s", package ? package : "");
+    snprintf(g_store.apt_status, sizeof(g_store.apt_status), "%s",
              kind == 1 ? "Updating Debian package catalog…" : kind == 2 ? "Installing from Debian…" : "Removing Debian package…");
 }
 
 static void apt_poll_job(void)
 {
-    if (!st.apt_job) return;
-    int r = apt_store_job_state(st.apt_job);
+    if (!g_store.apt_job) return;
+    int r = apt_store_job_state(g_store.apt_job);
     if (r == 0) return;
-    int kind = st.apt_job_kind;
-    char package[sizeof(st.apt_job_package)];
-    snprintf(package, sizeof(package), "%s", st.apt_job_package);
-    st.apt_job = 0;
-    st.apt_job_kind = 0;
-    st.apt_job_package[0] = 0;
+    int kind = g_store.apt_job_kind;
+    char package[sizeof(g_store.apt_job_package)];
+    snprintf(package, sizeof(package), "%s", g_store.apt_job_package);
+    g_store.apt_job = 0;
+    g_store.apt_job_kind = 0;
+    g_store.apt_job_package[0] = 0;
     if (r > 0) {
         if (kind == 1) {
-            snprintf(st.apt_status, sizeof(st.apt_status), "Debian catalog updated. Search for an app.");
-            if (st.apt_query[0]) apt_search();
+            snprintf(g_store.apt_status, sizeof(g_store.apt_status), "Debian catalog updated. Search for an app.");
+            if (g_store.apt_query[0]) apt_search();
         } else if (kind == 2) {
-            if (st.apt_query[0]) apt_search();
-            snprintf(st.apt_status, sizeof(st.apt_status), "%s installed.", package);
+            if (g_store.apt_query[0]) apt_search();
+            snprintf(g_store.apt_status, sizeof(g_store.apt_status), "%s installed.", package);
             notification_show("Software installed", package, NOTIF_INFO, 5000);
         } else {
-            if (st.apt_query[0]) apt_search();
-            snprintf(st.apt_status, sizeof(st.apt_status), "%s removed.", package);
+            if (g_store.apt_query[0]) apt_search();
+            snprintf(g_store.apt_status, sizeof(g_store.apt_status), "%s removed.", package);
             notification_show("Software removed", package, NOTIF_INFO, 5000);
         }
     } else {
-        snprintf(st.apt_status, sizeof(st.apt_status), "The apt operation failed. Open Terminal for the package manager output.");
+        snprintf(g_store.apt_status, sizeof(g_store.apt_status), "The apt operation failed. Open Terminal for the package manager output.");
         notification_show("Software operation failed", "Open Terminal to see the apt error and correct it.", NOTIF_WARNING, 7000);
     }
 }
@@ -210,7 +228,7 @@ static void draw_row(int x, int y, int w, const pkg_info_t *p, const char *b1, c
 static void draw_confirm(int x, int y, int w, int h)
 {
     int pw = 440, ph = 230, px = x + (w - pw) / 2, py = y + (h - ph) / 2;
-    pkg_info_t *p = &st.confirm_info;
+    pkg_info_t *p = &g_store.confirm_info;
     char line[200];
 
     fb_blend_rect(x, y, w, h, 0x00000000, 110);
@@ -224,7 +242,7 @@ static void draw_confirm(int x, int y, int w, int h)
     ui_text_fit(px + 20, py + 80, pw - 40, p->description, T(TEXT));
     snprintf(line, sizeof(line), "%u file(s) will be installed in /kryzen/apps/%s", p->files, p->name);
     ui_text_fit(px + 20, py + 108, pw - 40, line, T(TEXT_DIM));
-    ui_text_fit(px + 20, py + 128, pw - 40, "Packages are not signed: only install apps you trust.", T(WARN));
+    ui_text_fit(px + 20, py + 128, pw - 40, "Packages are not signed: only install apps you trug_store.", T(WARN));
     ui_button(px + pw - 220, py + ph - 48, 100, 32, p->installed ? "Reinstall" : "Install", T(ACCENT), T(ACCENT_TEXT));
     ui_button(px + pw - 112, py + ph - 48, 92, 32, "Cancel", T(HOVER), T(TEXT));
 }
@@ -234,24 +252,24 @@ static void draw_apt_catalog(int x, int y, int w, int h)
     int field_w = w - 330;
     if (field_w < 150) field_w = 150;
     ui_card(x + 12, y + ST_TAB_H + 8, field_w, 34);
-    fb_draw_text(x + 22, y + ST_TAB_H + 18, st.apt_query[0] ? st.apt_query : "Search Debian packages…",
-                 st.apt_query[0] ? T(TEXT) : T(TEXT_DIM));
+    fb_draw_text(x + 22, y + ST_TAB_H + 18, g_store.apt_query[0] ? g_store.apt_query : "Search Debian packages…",
+                 g_store.apt_query[0] ? T(TEXT) : T(TEXT_DIM));
     ui_button(x + 20 + field_w, y + ST_TAB_H + 9, 82, 32, "Search", T(HOVER), T(TEXT));
     ui_button(x + w - 126, y + ST_TAB_H + 9, 112, 32, "Update catalog", T(ACCENT), T(ACCENT_TEXT));
-    if (st.apt_status[0]) ui_text_fit(x + 14, y + ST_TAB_H + 48, w - 28, st.apt_status, T(TEXT_DIM));
-    else if (!st.apt_searched) ui_text_fit(x + 14, y + ST_TAB_H + 48, w - 28,
+    if (g_store.apt_status[0]) ui_text_fit(x + 14, y + ST_TAB_H + 48, w - 28, g_store.apt_status, T(TEXT_DIM));
+    else if (!g_store.apt_searched) ui_text_fit(x + 14, y + ST_TAB_H + 48, w - 28,
                                            "Search packages from the configured Debian repositories.", T(TEXT_DIM));
 
     int start_y = ST_TAB_H + 72;
     int rows = (h - start_y - 8) / ST_ROW_H;
     if (rows < 1) rows = 1;
-    if (st.apt_searched && st.apt_search_error == -1 && !st.apt_job)
-        ui_text_center(x, y + start_y + 14, w, "Update catalog to download the real Debian package list.", T(WARN));
-    else if (st.apt_searched && st.apt_search_error == 0 && st.apt_query[0] && !st.apt_n)
+    if (g_store.apt_searched && g_store.apt_search_error == -1 && !g_store.apt_job)
+        ui_text_center(x, y + start_y + 14, w, "Update catalog to download the real Debian package lig_store.", T(WARN));
+    else if (g_store.apt_searched && g_store.apt_search_error == 0 && g_store.apt_query[0] && !g_store.apt_n)
         ui_text_center(x, y + start_y + 14, w, "No matching packages. Try a broader search.", T(TEXT_DIM));
-    for (int i = 0; i < st.apt_n && i < rows; i++) {
+    for (int i = 0; i < g_store.apt_n && i < rows; i++) {
         int ry = y + start_y + i * ST_ROW_H;
-        apt_store_package_t *p = &st.apt[i];
+        apt_store_package_t *p = &g_store.apt[i];
         ui_card(x + 12, ry, w - 24, ST_ROW_H - 6);
         icon_draw(ICON_PACKAGE, x + 22, ry + 10, 30);
         char title[180];
@@ -266,10 +284,11 @@ static void draw_apt_catalog(int x, int y, int w, int h)
 void store_draw_callback(wm_window_t *win, uint32_t *fb)
 {
     (void)fb;
+    store_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
     apt_poll_job();
-    if (st.seen_pkg != g_pkg_generation || st.seen_storage != g_storage_generation) store_reload();
+    if (g_store.seen_pkg != g_pkg_generation || g_store.seen_storage != g_storage_generation) store_reload();
 
     static const char *const tabs[3] = { "Installed", "Available", "Debian packages" };
     fb_fill_rect(x, y, w, ST_TAB_H, T(SURFACE));
@@ -277,10 +296,10 @@ void store_draw_callback(wm_window_t *win, uint32_t *fb)
     for (int i = 0; i < 3; i++) {
         int tx = x + 12 + i * 132;
         char label[32];
-        if (i == 0) snprintf(label, sizeof(label), "%s (%d)", tabs[i], st.installed_n);
-        else if (i == 1) snprintf(label, sizeof(label), "%s (%d)", tabs[i], st.avail_n);
+        if (i == 0) snprintf(label, sizeof(label), "%s (%d)", tabs[i], g_store.installed_n);
+        else if (i == 1) snprintf(label, sizeof(label), "%s (%d)", tabs[i], g_store.avail_n);
         else snprintf(label, sizeof(label), "%s", tabs[i]);
-        if (st.tab == i) {
+        if (g_store.tab == i) {
             fb_fill_rounded_rect(tx, y + 8, 128, 28, 5, T(HOVER));
             fb_fill_rounded_rect(tx + 48, y + 33, 32, 3, 1, T(ACCENT));
         }
@@ -288,102 +307,103 @@ void store_draw_callback(wm_window_t *win, uint32_t *fb)
     }
 
     fb_fill_rect(x, y + ST_TAB_H, w, h - ST_TAB_H, T(WINDOW));
-    if (st.tab == 2) {
+    if (g_store.tab == 2) {
         draw_apt_catalog(x, y, w, h);
-        if (st.confirm) draw_confirm(x, y, w, h);
+        if (g_store.confirm) draw_confirm(x, y, w, h);
         return;
     }
     int ry = y + ST_TAB_H + 12;
-    if (st.tab == 0) {
-        for (int i = 0; i < st.installed_n && ry + ST_ROW_H < y + h; i++, ry += ST_ROW_H)
-            draw_row(x + 12, ry, w - 24, &st.installed[i], "Open", "Uninstall", 1);
-        if (!st.installed_n)
+    if (g_store.tab == 0) {
+        for (int i = 0; i < g_store.installed_n && ry + ST_ROW_H < y + h; i++, ry += ST_ROW_H)
+            draw_row(x + 12, ry, w - 24, &g_store.installed[i], "Open", "Uninstall", 1);
+        if (!g_store.installed_n)
             ui_text_center(x, y + ST_TAB_H + 60, w, "No apps installed yet. See Available.", T(TEXT_DIM));
     } else {
-        for (int i = 0; i < st.avail_n && ry + ST_ROW_H < y + h; i++, ry += ST_ROW_H)
-            draw_row(x + 12, ry, w - 24, &st.avail[i].info,
-                     st.avail[i].info.installed ? "Reinstall" : "Install", NULL, !st.avail[i].info.installed);
-        if (!st.avail_n)
+        for (int i = 0; i < g_store.avail_n && ry + ST_ROW_H < y + h; i++, ry += ST_ROW_H)
+            draw_row(x + 12, ry, w - 24, &g_store.avail[i].info,
+                     g_store.avail[i].info.installed ? "Reinstall" : "Install", NULL, !g_store.avail[i].info.installed);
+        if (!g_store.avail_n)
             ui_text_center(x, y + ST_TAB_H + 60, w, "No .jpk packages found in Downloads, Documents, Desktop or on USB drives.",
                            T(TEXT_DIM));
     }
-    if (st.confirm) draw_confirm(x, y, w, h);
+    if (g_store.confirm) draw_confirm(x, y, w, h);
 }
 
 void store_event_callback(wm_window_t *win, wm_input_event_t *ev)
 {
+    store_bind_window(win);
     int x, y, w, h;
     wm_get_client(win, &x, &y, &w, &h);
-    if (ev->type == IE_KEY_DOWN && st.confirm) {
-        if (ev->data.keyboard.key == WM_KEY_ESC) st.confirm = 0;
-        else if (ev->data.keyboard.key == WM_KEY_ENTER) { st.confirm = 0; do_install(st.confirm_path); }
+    if (ev->type == IE_KEY_DOWN && g_store.confirm) {
+        if (ev->data.keyboard.key == WM_KEY_ESC) g_store.confirm = 0;
+        else if (ev->data.keyboard.key == WM_KEY_ENTER) { g_store.confirm = 0; do_install(g_store.confirm_path); }
         return;
     }
-    if (st.tab == 2 && st.apt_query_focus) {
+    if (g_store.tab == 2 && g_store.apt_query_focus) {
         if (ev->type == IE_TEXT_INPUT) {
             char c = ev->data.text.ch;
-            size_t n = strlen(st.apt_query);
-            if (c >= 32 && c < 127 && n + 1 < sizeof(st.apt_query)) {
-                st.apt_query[n] = c;
-                st.apt_query[n + 1] = 0;
-                st.apt_searched = 0;
-                st.apt_n = 0;
+            size_t n = strlen(g_store.apt_query);
+            if (c >= 32 && c < 127 && n + 1 < sizeof(g_store.apt_query)) {
+                g_store.apt_query[n] = c;
+                g_store.apt_query[n + 1] = 0;
+                g_store.apt_searched = 0;
+                g_store.apt_n = 0;
             }
             return;
         }
         if (ev->type == IE_KEY_DOWN) {
             uint32_t key = ev->data.keyboard.key;
-            if (key == WM_KEY_BACKSPACE && st.apt_query[0]) {
-                st.apt_query[strlen(st.apt_query) - 1] = 0;
-                st.apt_searched = 0;
-                st.apt_n = 0;
+            if (key == WM_KEY_BACKSPACE && g_store.apt_query[0]) {
+                g_store.apt_query[strlen(g_store.apt_query) - 1] = 0;
+                g_store.apt_searched = 0;
+                g_store.apt_n = 0;
             } else if (key == WM_KEY_ENTER) apt_search();
-            else if (key == WM_KEY_ESC) st.apt_query_focus = 0;
+            else if (key == WM_KEY_ESC) g_store.apt_query_focus = 0;
             return;
         }
     }
     if (ev->type != IE_MOUSE_DOWN || ev->data.mouse.button != 1) return;
     int mx = ev->data.mouse.x, my = ev->data.mouse.y;
 
-    if (st.confirm) {
+    if (g_store.confirm) {
         int pw = 440, ph = 230, px = (w - pw) / 2, py = (h - ph) / 2;
-        if (ui_hit(mx, my, px + pw - 220, py + ph - 48, 100, 32)) { st.confirm = 0; do_install(st.confirm_path); }
-        else if (ui_hit(mx, my, px + pw - 112, py + ph - 48, 92, 32)) st.confirm = 0;
+        if (ui_hit(mx, my, px + pw - 220, py + ph - 48, 100, 32)) { g_store.confirm = 0; do_install(g_store.confirm_path); }
+        else if (ui_hit(mx, my, px + pw - 112, py + ph - 48, 92, 32)) g_store.confirm = 0;
         return;
     }
     if (my < ST_TAB_H) {
         for (int i = 0; i < 3; i++) if (ui_hit(mx, my, 12 + i * 132, 8, 128, 28)) {
-            st.tab = i;
-            st.apt_query_focus = 0;
+            g_store.tab = i;
+            g_store.apt_query_focus = 0;
         }
         return;
     }
-    if (st.tab == 2) {
+    if (g_store.tab == 2) {
         int field_w = w - 330;
         if (field_w < 150) field_w = 150;
         if (ui_hit(mx, my, 12, ST_TAB_H + 8, field_w, 34)) {
-            st.apt_query_focus = 1;
+            g_store.apt_query_focus = 1;
             return;
         }
-        if (ui_hit(mx, my, 20 + field_w, ST_TAB_H + 9, 82, 32)) { st.apt_query_focus = 0; apt_search(); return; }
-        if (ui_hit(mx, my, w - 126, ST_TAB_H + 9, 112, 32)) { st.apt_query_focus = 0; apt_start_job(1, NULL); return; }
+        if (ui_hit(mx, my, 20 + field_w, ST_TAB_H + 9, 82, 32)) { g_store.apt_query_focus = 0; apt_search(); return; }
+        if (ui_hit(mx, my, w - 126, ST_TAB_H + 9, 112, 32)) { g_store.apt_query_focus = 0; apt_start_job(1, NULL); return; }
         int start_y = ST_TAB_H + 72;
         int row = (my - start_y) / ST_ROW_H;
         int rows = (h - start_y - 8) / ST_ROW_H;
         if (rows < 1) rows = 1;
-        if (row >= 0 && row < st.apt_n && row < rows && ui_hit(mx, my, w - 106, start_y + row * ST_ROW_H + 15, 88, 30)) {
-            apt_store_package_t *p = &st.apt[row];
-            st.apt_query_focus = 0;
+        if (row >= 0 && row < g_store.apt_n && row < rows && ui_hit(mx, my, w - 106, start_y + row * ST_ROW_H + 15, 88, 30)) {
+            apt_store_package_t *p = &g_store.apt[row];
+            g_store.apt_query_focus = 0;
             apt_start_job(p->installed ? 3 : 2, p->name);
-        } else st.apt_query_focus = 0;
+        } else g_store.apt_query_focus = 0;
         return;
     }
     int row = (my - ST_TAB_H - 12) / ST_ROW_H, ry = ST_TAB_H + 12 + row * ST_ROW_H;
     int bx1 = 12 + (w - 24) - 220, bx2 = 12 + (w - 24) - 112;
-    if (st.tab == 0 && row >= 0 && row < st.installed_n) {
-        pkg_info_t *p = &st.installed[row];
+    if (g_store.tab == 0 && row >= 0 && row < g_store.installed_n) {
+        pkg_info_t *p = &g_store.installed[row];
         if (ui_hit(mx, my, bx1, ry + 14, 100, 30)) {
-            desktop_app_launch(desktop_app_find("Terminal"));
+            desktop_app_launch_new(desktop_app_find("Terminal"));
             if (!pkg_run(p->name)) notification_show(p->title, "The app could not be started.", NOTIF_WARNING, 4000);
         } else if (ui_hit(mx, my, bx2, ry + 14, 100, 30)) {
             char msg[96];
@@ -391,21 +411,25 @@ void store_event_callback(wm_window_t *win, wm_input_event_t *ev)
             notification_show("Apps", msg, NOTIF_INFO, 4000);
             store_reload();
         }
-    } else if (st.tab == 1 && row >= 0 && row < st.avail_n) {
-        if (ui_hit(mx, my, bx1, ry + 14, 100, 30)) do_install(st.avail[row].path);
+    } else if (g_store.tab == 1 && row >= 0 && row < g_store.avail_n) {
+        if (ui_hit(mx, my, bx1, ry + 14, 100, 30)) do_install(g_store.avail[row].path);
     }
 }
 
 wm_window_t *store_app_open(int x, int y, int w, int h)
 {
-    memset(&st, 0, sizeof(st));
+    store_state_t *state = store_state_alloc();
+    if (!state) return NULL;
+    memset(state, 0, sizeof(*state));
+    st_current = state;
     wm_window_t *win = wm_create_window("Apps", x, y, w, h, WS_DEFAULT, store_draw_callback, store_event_callback);
     if (!win) return NULL;
     win->icon = ICON_STORE;
     win->min_w = 560;
     win->min_h = 320;
-    st.window = win;
+    state->window = win;
+    win->user_data = state;
     store_reload();
-    st.tab = st.installed_n ? 0 : 1;
+    g_store.tab = g_store.installed_n ? 0 : 1;
     return win;
 }

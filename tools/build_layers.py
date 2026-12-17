@@ -5,8 +5,9 @@ Kryzen OS runs Debian programs (the Linux layer), Windows programs through
 Wine (the Windows layer) and the real Tor Browser. Downloading those on the
 target PC takes hours on a slow connection, so they are built into the
 installation media instead: this script collects them on the build machine
-into one archive, which the ISO carries as the Multiboot2 module
-"kryzen-layers" and the kernel unpacks on first boot (kernel/layers.c).
+into one archive at /boot/kryzen-layers.tar on the ISO. The kernel streams it
+from the boot medium after the desktop is visible (kernel/layers.c); the
+installer copies it to the EFI partition for the installed system.
 
     make layers          # collect the Linux, Windows and Tor Browser payloads
     make iso             # the archive is included when it exists
@@ -85,21 +86,23 @@ DEV_PACKAGES = [
     "build-essential", "gcc", "g++", "make", "cmake", "pkg-config",
     "gdb", "binutils", "autoconf", "automake", "libtool",
     "python3", "python3-pip", "python3-venv", "python3-dev",
+    "python-is-python3",                    # `python` runs Python 3 (Debian has no plain `python`)
     "git", "git-man", "subversion",
     "php-cli", "php-mbstring", "php-xml", "php-curl",
     "default-jdk-headless", "nodejs", "npm",
-    "ruby", "lua5.4", "tcl", "golang-go",
+    "ruby", "lua5.4", "tcl", "golang-go", "rustc", "cargo",
     "sqlite3", "jq", "xmlstarlet",
 ]
 
-# The X server Linux and Windows program windows are drawn on.
+# X11 display servers and window managers used inside Kryzen's Linux and
+# Wine app windows. Each app launch receives a private display session.
 DISPLAY_PACKAGES = [
     "tigervnc-standalone-server", "xauth", "x11-utils", "x11-xserver-utils",
-    "fonts-dejavu-core", "fonts-liberation", "xterm",
+    "fonts-dejavu-core", "fonts-liberation", "xterm", "openbox", "dbus-daemon",
 ]
 
-# The desktop programs a standard Debian install comes with. They open in
-# Linux display (the X server), next to Kryzen OS's own windows. This group
+# The desktop programs a standard Debian install comes with. Kryzen hosts
+# each program in its own window, alongside the built-in desktop apps. This group
 # is most of the size of a full build: LibreOffice and GIMP alone are about
 # a gigabyte unpacked.
 DESKTOP_APPS = [
@@ -183,6 +186,15 @@ def collect_debs(packages, work, out_dir):
     lists = os.path.join(root, "var/lib/apt/lists")
     if not [f for f in os.listdir(lists) if f.endswith("_Packages")]:
         sys.exit("apt fetched no package list from %s: check the build machine's network" % MIRROR)
+    # apt assumes Debian's Essential packages are already installed, so it
+    # never fetches one that nothing names as a dependency. libc-bin (getent,
+    # ldconfig, locale, iconv) went missing that way and the setup scripts of
+    # passwd, adduser and others failed. Kryzen OS starts with an empty
+    # Linux root, so every Essential package is requested explicitly.
+    packages = list(packages)
+    for name in essential_packages(lists):
+        if name not in packages and name not in KRYZEN_PROVIDED:
+            packages.append(name)
     print("Working out what %d packages need" % len(packages))
     res = run(["apt-get"] + apt_opts(root) + ["install", "--print-uris", "-y"] + packages,
               stdout=subprocess.PIPE, text=True)
@@ -210,6 +222,130 @@ def collect_debs(packages, work, out_dir):
                 os.remove(dest)
                 sys.exit("%s: the download does not match the checksum Debian published" % name)
     return order
+
+
+# Registered as installed by the OS's own dpkg (kernel/dpkg.c ensure_provided):
+# Kryzen supplies these files itself.
+KRYZEN_PROVIDED = {"base-files", "base-passwd", "usrmerge", "usr-is-merged"}
+
+
+def essential_packages(lists):
+    """Names of the Essential: yes packages in the downloaded index."""
+    names = []
+    for f in sorted(os.listdir(lists)):
+        if not f.endswith("_Packages"):
+            continue
+        name, essential = None, False
+        with open(os.path.join(lists, f), encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("Package:"):
+                    name = line.split(":", 1)[1].strip()
+                elif line.startswith("Essential:"):
+                    essential = line.split(":", 1)[1].strip() == "yes"
+                elif not line.strip():
+                    if name and essential and name not in names:
+                        names.append(name)
+                    name, essential = None, False
+        if name and essential and name not in names:
+            names.append(name)
+    return names
+
+
+def dependency_order(order, lists):
+    """`order` (apt's download order) sorted so each package comes after what
+    it needs: its Pre-Depends first (a preinst runs debconf's frontend, adduser
+    ...), then its Depends; Essential and required packages before the rest.
+    The OS unpacks in this order and only then runs the setup scripts, so a
+    preinst finds what it calls."""
+    want = {}
+    for deb in order:
+        want[deb] = deb.split("_", 1)[0]
+    by_file, by_name = {}, {}
+    for f in sorted(os.listdir(lists)):
+        if not f.endswith("_Packages"):
+            continue
+        rec = {}
+        with open(os.path.join(lists, f), encoding="utf-8", errors="replace") as fh:
+            for line in list(fh) + ["\n"]:
+                if not line.strip():
+                    if "Package" in rec and "Version" in rec:
+                        deb = "%s_%s_%s.deb" % (rec["Package"], rec["Version"].replace(":", "%3a"),
+                                                rec.get("Architecture", "amd64"))
+                        if deb in want and deb not in by_file:
+                            by_file[deb] = rec
+                    rec = {}
+                elif line[0] not in " \t":
+                    k, _, v = line.partition(":")
+                    rec[k] = v.strip()
+    for deb, rec in by_file.items():
+        by_name[rec["Package"]] = deb
+    provides = {}
+    for deb, rec in by_file.items():
+        for item in rec.get("Provides", "").split(","):
+            name = item.strip().split(" ")[0].split(":")[0]
+            if name:
+                provides.setdefault(name, deb)
+
+    def needs(deb, field):
+        out = []
+        for group in by_file.get(deb, {}).get(field, "").split(","):
+            for alt in group.split("|"):
+                name = alt.strip().split(" ")[0].split("(")[0].split(":")[0]
+                hit = by_name.get(name) or provides.get(name)
+                if hit:
+                    if hit != deb:
+                        out.append(hit)
+                    break
+        return out
+
+    def tier(deb):
+        # Debian packages do not list Essential ones (perl-base, which runs
+        # debconf) as dependencies: those go first, then required, then the rest.
+        rec = by_file.get(deb, {})
+        return 0 if rec.get("Essential") == "yes" else 1 if rec.get("Priority") == "required" else 2
+
+    placed, visiting, result = set(), set(), []
+    # Setup scripts run under these, and packages never list them (they are
+    # Essential): debconf's frontend is perl, so libpam-modules' preinst needs
+    # perl-base unpacked although nothing says so. Everything outside their
+    # own dependencies (libc6, libtinfo6 ...) waits for them.
+    core = [by_name[n] for n in ("dash", "bash", "coreutils", "perl-base", "sed", "grep",
+                                 "findutils", "diffutils", "debianutils", "libc-bin") if n in by_name]
+    core_deps, todo = set(core), list(core)
+    while todo:
+        cur = todo.pop()
+        for dep in needs(cur, "Pre-Depends") + needs(cur, "Depends"):
+            if dep not in core_deps:
+                core_deps.add(dep)
+                todo.append(dep)
+
+    def wants(deb):
+        implicit = [] if deb in core_deps else core
+        return iter(implicit + needs(deb, "Pre-Depends") + needs(deb, "Depends"))
+
+    def visit(deb):
+        stack = [(deb, wants(deb))]
+        visiting.add(deb)
+        while stack:
+            cur, it = stack[-1]
+            nxt = next(it, None)
+            if nxt is None:
+                stack.pop()
+                visiting.discard(cur)
+                if cur not in placed:
+                    placed.add(cur)
+                    result.append(cur)
+            elif nxt not in placed and nxt not in visiting:      # a cycle is cut where it closes
+                visiting.add(nxt)
+                stack.append((nxt, wants(nxt)))
+
+    for deb in sorted(order, key=tier):                          # stable: apt's order within a tier
+        if deb not in placed:
+            visit(deb)
+    missing = len(order) - len(by_file)
+    if missing:
+        print("note: %d package(s) not found in the index keep apt's order" % missing)
+    return result
 
 
 def sha256(path):
@@ -303,6 +439,7 @@ def main():
             packages.append(pkg)
     print("Groups: %s" % ", ".join(groups))
     order = collect_debs(packages, a.work, debs_dir)
+    order = dependency_order(order, os.path.join(apt_root(a.work), "var/lib/apt/lists"))
 
     tor_path, tor_name = collect_tor(a.work)
 

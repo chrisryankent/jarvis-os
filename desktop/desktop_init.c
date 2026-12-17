@@ -20,16 +20,23 @@
 
 void ui_shell_lock_input(uint32_t key, char ch);    /* desktop/ui_shell.c */
 void ui_shell_login_click(int x, int y);
+int linux_app_is_window(wm_window_t *win);           /* apps/xapp_windows.c */
+wm_window_t *linux_app_window_by_title(const char *title);
+wm_window_t *linux_app_window_at_title(const char *title, int ordinal);
+int linux_app_window_count_by_title(const char *title);
+const char *linux_app_window_title(wm_window_t *win);
 
 #include "../input/input_events.c"
 #include "theme.c"
 #include "sysutil.c"
 #include "icons.c"
+#include "linuxapps.c"
 #include "notifications.c"
 #include "wallpaper.c"
 #include "prefs.c"
 #include "shortcuts.c"
 #include "desktop.c"
+#include "search.c"
 #include "taskbar.c"
 #include "flyouts.c"
 #include "../apps/file_explorer.c"
@@ -45,12 +52,16 @@ void ui_shell_login_click(int x, int y);
 #include "../apps/disks.c"
 #include "../apps/devices.c"
 #include "../apps/photos.c"
+#include "../apps/camera.c"
 #include "../apps/clock.c"
 #include "../apps/environment.c"
 #include "../apps/regedit.c"
+#include "wayland.c"
 #include "../apps/linuxdisplay.c"
+#include "../apps/xapp_windows.c"
 #include "../apps/torbrowser.c"
 #include "../apps/winapps.c"
+#include "../apps/control_panel.c"
 
 /* ---- App registry -------------------------------------------------------- */
 typedef wm_window_t *(*app_open_fn)(int x, int y, int w, int h);
@@ -75,19 +86,25 @@ static app_entry_t g_apps[] = {
     { { "Disks",      ICON_DISKS,    NULL }, disks_app_open,      960, 600, "disks disk management manager drives partitions storage" },
     { { "Device Manager", ICON_DEVICES, NULL }, devices_app_open, 940, 600, "device manager devices hardware drivers devmgmt" },
     { { "Photos",     ICON_PHOTOS,   NULL }, photos_app_open,     900, 600, "photos pictures images viewer gallery picture" },
+    { { "Camera",     ICON_CAMERA,   NULL }, camera_app_open,     760, 560, "camera webcam take photo photograph capture" },
     { { "Clock",      ICON_CLOCK,    NULL }, clock_app_open,      520, 460, "clock alarm alarms timer stopwatch" },
     { { "Run",        ICON_TERMINAL, NULL }, run_app_open,        480, 170, "run" },
     { { "Registry Editor", ICON_REGEDIT, NULL }, regedit_app_open, 1000, 600, "regedit registry editor reg" },
     { { "Environment Variables", ICON_GEAR, NULL }, environment_app_open, 820, 560, "environment variables env vars path toolchain sdk compiler java python" },
-    { { "Tor Browser", ICON_BROWSER, NULL }, torbrowser_app_open, 620, 300, "tor browser web internet firefox chrome edge www" },
-    { { "Linux display", ICON_TERMINAL, NULL }, linuxdisplay_app_open, 1040, 680, "linux display x11 xorg x server gui vnc desktop" },
+    { { "Tor Browser", ICON_BROWSER, NULL }, torbrowser_app_open, 1100, 720, "tor browser web internet firefox chrome edge www" },
     { { "Windows programs", ICON_PROGRAM, NULL }, winapps_app_open, 700, 460, "windows exe msi wine word office program software install" },
+    { { "Control Panel", ICON_CONTROL, NULL }, control_panel_open, 1120, 720,
+      "control panel classic control firewall backup restore file history power options mouse keyboard key mapping remap "
+      "network connections ip address dns proxy programs features uninstall default programs fonts date time region "
+      "user accounts credentials event viewer administrative tools troubleshooting recovery reset ease of access" },
 };
 #define APP_COUNT ((int)(sizeof(g_apps) / sizeof(g_apps[0])))
 #define APP_WINDOW_MAX 128
 static struct { app_entry_t *app; wm_window_t *window; } g_app_windows[APP_WINDOW_MAX];
 
 void notepad_window_closed(wm_window_t *win);
+void settings_window_closed(wm_window_t *win);
+int taskbar_preview_handle_click(int x, int y);
 
 /* ---- Desktop state ------------------------------------------------------- */
 static struct {
@@ -159,10 +176,13 @@ static void pkg_apps_refresh(void)
     g_pkg_app_count = n;
 }
 
+/* Linux applications (desktop/linuxapps.c) follow the packages. */
+#define LXA_FIRST (APP_COUNT + g_pkg_app_count)
+
 int desktop_app_count(void)
 {
     pkg_apps_refresh();
-    return APP_COUNT + g_pkg_app_count;
+    return APP_COUNT + g_pkg_app_count + lxapps_count();
 }
 
 int desktop_app_builtin_count(void)
@@ -170,8 +190,20 @@ int desktop_app_builtin_count(void)
     return APP_COUNT;
 }
 
+/* Translate the public app index to the installed Linux catalog index. JPK
+ * apps sit between built-ins and Linux apps, so subtracting only APP_COUNT is
+ * incorrect whenever a package app is installed. */
+int desktop_app_linux_index(int index)
+{
+    pkg_apps_refresh();
+    int first = APP_COUNT + g_pkg_app_count;
+    if (index < first || index >= first + lxapps_count()) return -1;
+    return index - first;
+}
+
 desktop_app_t *desktop_app_get(int index)
 {
+    if (index >= LXA_FIRST) { lxapp_t *a = lxapps_get(index - LXA_FIRST); return a ? &a->pub : NULL; }
     if (index >= APP_COUNT && index < APP_COUNT + g_pkg_app_count) return &g_pkg_apps[index - APP_COUNT].pub;
     if (index < 0 || index >= APP_COUNT) return NULL;
     return &g_apps[index].pub;
@@ -201,7 +233,52 @@ int desktop_app_find(const char *name)
             p = *end ? end + 1 : end;
         }
     }
+    int lx = lxapps_find(name);                 /* an installed Linux application */
+    if (lx >= 0) { pkg_apps_refresh(); return LXA_FIRST + lx; }
     return -1;
+}
+
+/* Does app `index` answer the search `q`? Built-in apps by name and their
+ * other names, installed applications also by what they are and their
+ * keywords. */
+int desktop_app_matches(int index, const char *q)
+{
+    if (index >= LXA_FIRST) return lxapps_matches(index - LXA_FIRST, q);
+    desktop_app_t *a = desktop_app_get(index);
+    if (!a) return 0;
+    if (icontains(a->name, q)) return 1;
+    if (index < APP_COUNT && q[0])
+        for (const char *p = g_apps[index].aliases; *p;) {
+            const char *end = p;
+            while (*end && *end != ' ') end++;
+            char w[48];
+            size_t l = (size_t)(end - p) < sizeof(w) - 1 ? (size_t)(end - p) : sizeof(w) - 1;
+            memcpy(w, p, l);
+            w[l] = 0;
+            if (icontains(w, q)) return 1;
+            p = *end ? end + 1 : end;
+        }
+    return 0;
+}
+
+/* What kind of app `index` is: DESKTOP_APP_BUILTIN (a Kryzen window),
+ * DESKTOP_APP_PACKAGE (a .jpk console program) or DESKTOP_APP_LINUX (an
+ * installed Linux application). With `about`, a line saying what it is,
+ * from its .desktop file ("Word Processor: Create and edit text ..."). */
+int desktop_app_kind(int index, char *about, size_t n)
+{
+    if (about && n) about[0] = 0;
+    if (index >= LXA_FIRST) {
+        lxapp_t *a = lxapps_get(index - LXA_FIRST);
+        if (!a) return -1;
+        if (about && n)
+            snprintf(about, n, "%s%s%s%s", a->generic, a->generic[0] && a->comment[0] ? ": " : "", a->comment,
+                     a->terminal ? " (runs in the Terminal)" : "");
+        return DESKTOP_APP_LINUX;
+    }
+    if (index >= APP_COUNT && index < APP_COUNT + g_pkg_app_count) return DESKTOP_APP_PACKAGE;
+    if (index < 0 || index >= APP_COUNT) return -1;
+    return DESKTOP_APP_BUILTIN;
 }
 
 static void app_closed(void *ctx)
@@ -212,6 +289,7 @@ static void app_closed(void *ctx)
     if (slot < 0) return;
     app_entry_t *app = g_app_windows[slot].app;
     wm_window_t *closed = g_app_windows[slot].window;
+    if (app == &g_apps[desktop_app_find("Settings")]) settings_window_closed(closed);
     if (app == &g_apps[desktop_app_find("Notepad")]) notepad_window_closed(closed);
     if (app == &g_apps[desktop_app_find("Files")]) file_explorer_window_closed(closed);
     if (app && app->pub.window == closed) {
@@ -228,16 +306,44 @@ static void app_closed(void *ctx)
 
 wm_window_t *desktop_app_active_window(int index)
 {
-    if (index < 0 || index >= APP_COUNT) return NULL;
+    if (index < 0) return NULL;
+    if (index < APP_COUNT && !strcmp(g_apps[index].pub.name, "Tor Browser"))
+        return linux_app_window_by_title("Tor Browser");
+    if (index >= APP_COUNT) {
+        if (index < LXA_FIRST) return NULL;
+        desktop_app_t *app = desktop_app_get(index);
+        if (!app) return NULL;
+        for (wm_window_t *w = g_wm_ctx.windows_head; w; w = w->next)
+            if (w == g_wm_ctx.focused && linux_app_is_window(w) && !strcmp(w->title, app->name)) return w;
+        return linux_app_window_at_title(app->name, 0);
+    }
+    for (int i = 0; i < APP_WINDOW_MAX; i++)
+        if (g_app_windows[i].app == &g_apps[index] && g_app_windows[i].window == g_wm_ctx.focused)
+            return g_wm_ctx.focused;
     for (wm_window_t *w = g_wm_ctx.windows_head; w; w = w->next)
         for (int i = 0; i < APP_WINDOW_MAX; i++)
             if (g_app_windows[i].app == &g_apps[index] && g_app_windows[i].window == w) return w;
     return NULL;
 }
 
+int desktop_window_is_open(wm_window_t *window)
+{
+    if (!window) return 0;
+    for (wm_window_t *w = g_wm_ctx.windows_head; w; w = w->next)
+        if (w == window) return 1;
+    return 0;
+}
+
 int desktop_app_window_count(int index)
 {
-    if (index < 0 || index >= APP_COUNT) return 0;
+    if (index < 0) return 0;
+    if (index < APP_COUNT && !strcmp(g_apps[index].pub.name, "Tor Browser"))
+        return linux_app_window_count_by_title("Tor Browser");
+    if (index >= APP_COUNT) {
+        if (index < LXA_FIRST) return 0;
+        desktop_app_t *app = desktop_app_get(index);
+        return app ? linux_app_window_count_by_title(app->name) : 0;
+    }
     int count = 0;
     for (int i = 0; i < APP_WINDOW_MAX; i++) if (g_app_windows[i].app == &g_apps[index] && g_app_windows[i].window) count++;
     return count;
@@ -245,7 +351,14 @@ int desktop_app_window_count(int index)
 
 wm_window_t *desktop_app_window_at(int index, int ordinal)
 {
-    if (index < 0 || index >= APP_COUNT || ordinal < 0) return NULL;
+    if (index < 0 || ordinal < 0) return NULL;
+    if (index < APP_COUNT && !strcmp(g_apps[index].pub.name, "Tor Browser"))
+        return linux_app_window_at_title("Tor Browser", ordinal);
+    if (index >= APP_COUNT) {
+        if (index < LXA_FIRST) return NULL;
+        desktop_app_t *app = desktop_app_get(index);
+        return app ? linux_app_window_at_title(app->name, ordinal) : NULL;
+    }
     for (wm_window_t *w = g_wm_ctx.windows_head; w; w = w->next)
         for (int i = 0; i < APP_WINDOW_MAX; i++)
             if (g_app_windows[i].app == &g_apps[index] && g_app_windows[i].window == w) {
@@ -283,46 +396,77 @@ static wm_window_t *desktop_app_open_builtin(int index)
     return win;
 }
 
-static void desktop_app_launch_impl(int index, int force_new)
+void torbrowser_reopen(void);                        /* apps/torbrowser.c */
+
+/* An installed app (a Linux application or a .jpk package): each start is
+ * a new run of it. 0 when it was started, -1 (and a notification) when not. */
+int desktop_app_start(int index)
 {
-    if (index >= APP_COUNT && index < APP_COUNT + g_pkg_app_count && g_ds.initialized) {
-        /* installed package: a console program, shown in the Terminal */
-        const char *name = g_pkg_apps[index - APP_COUNT].name;
-        desktop_app_launch(desktop_app_find("Terminal"));
-        if (!pkg_run(name))
-            notification_show(g_pkg_apps[index - APP_COUNT].title, "The app could not be started.", NOTIF_WARNING, 4000);
-        return;
+    if (!g_ds.initialized) return -1;
+    if (index >= LXA_FIRST) {
+        lxapp_t *a = lxapps_get(index - LXA_FIRST);
+        if (!a) return -1;
+        if (lxapps_launch(index - LXA_FIRST, NULL) == 0) return 0;
+        notification_show(a->name, "The app could not be started.", NOTIF_WARNING, 4000);
+        return -1;
     }
-    if (index < 0 || index >= APP_COUNT || !g_ds.initialized) return;
+    if (index >= APP_COUNT && index < APP_COUNT + g_pkg_app_count) {
+        /* a console program, shown in the Terminal */
+        const char *name = g_pkg_apps[index - APP_COUNT].name;
+        desktop_app_launch_new(desktop_app_find("Terminal"));
+        if (pkg_run(name)) return 0;
+        notification_show(g_pkg_apps[index - APP_COUNT].title, "The app could not be started.", NOTIF_WARNING, 4000);
+        return -1;
+    }
+    return -1;
+}
+
+static wm_window_t *desktop_app_launch_impl(int index, int force_new)
+{
+    if (index >= APP_COUNT && g_ds.initialized) { desktop_app_start(index); return NULL; }
+    if (index < 0 || index >= APP_COUNT || !g_ds.initialized) return NULL;
+
+    if (!strcmp(g_apps[index].pub.name, "Tor Browser")) {
+        wm_window_t *browser = linux_app_window_by_title("Tor Browser");
+        if (browser && !force_new) { wm_set_focused(browser); return browser; }
+        torbrowser_open_url(NULL);
+        int count = linux_app_window_count_by_title("Tor Browser");
+        return count > 0 ? linux_app_window_at_title("Tor Browser", count - 1) : NULL;
+    }
 
     wm_window_t *existing = desktop_app_active_window(index);
     if (existing && !force_new) {
         wm_set_focused(existing);
-        return;
+        return existing;
     }
-    desktop_app_open_builtin(index);
+    return desktop_app_open_builtin(index);
 }
 
 void desktop_app_launch(int index)
 {
-    desktop_app_launch_impl(index, 0);
+    (void)desktop_app_launch_impl(index, 0);
 }
 
-void desktop_app_launch_new(int index)
+wm_window_t *desktop_app_launch_new(int index)
 {
-    if (index < 0 || index >= APP_COUNT ||
-        (strcmp(g_apps[index].pub.name, "Notepad") && strcmp(g_apps[index].pub.name, "Files"))) {
-        desktop_app_launch(index);
-        return;
+    if (index < 0 || index >= APP_COUNT) {
+        return desktop_app_launch_impl(index, 0);
     }
-    desktop_app_launch_impl(index, 1);
+    return desktop_app_launch_impl(index, 1);
 }
 
 /* Taskbar icon behaviour: launch, bring forward, or minimize if already
  * in front. */
 void desktop_app_activate(int index)
 {
-    if (index >= APP_COUNT) { desktop_app_launch(index); return; }
+    if (index >= APP_COUNT) {
+        desktop_app_t *app = desktop_app_get(index);
+        wm_window_t *external = app ? linux_app_window_by_title(app->name) : NULL;
+        if (!external) { desktop_app_launch(index); return; }
+        if (external == g_wm_ctx.focused && !external->minimized) wm_set_minimized(external, 1);
+        else wm_set_focused(external);
+        return;
+    }
     if (index < 0) return;
     wm_window_t *win = desktop_app_active_window(index);
 
@@ -340,7 +484,7 @@ void desktop_system_open_app(const char *app)
 
     int idx = desktop_app_find(app);
     if (idx >= 0) {
-        desktop_app_launch(idx);
+        desktop_app_launch_new(idx);
     } else {
         terminal_printf("[DESKTOP] Unknown app: %s\n", app);
     }
@@ -375,7 +519,14 @@ void desktop_ask_jarvis(const char *text)
 /* ---- Settings that take effect outside the Settings app ----------------- */
 void desktop_apply_settings(void)
 {
-    theme_set_mode((theme_mode_t)setting_get_int("theme", THEME_DARK));
+    /* The new default is Windows-style Light with the color home screen.
+     * Migrate an older installation once, then leave later user theme
+     * choices alone. */
+    if (setting_get_int("ui_theme_migration", 0) < 1) {
+        setting_set_int("theme", THEME_LIGHT);
+        setting_set_int("ui_theme_migration", 1);
+    }
+    theme_set_mode((theme_mode_t)setting_get_int("theme", THEME_LIGHT));
     theme_set_accent(setting_get_int("accent", 0));
     theme_set_wallpaper(setting_get_int("wallpaper", 0));
     sys_set_clock_24h(setting_get_int("clock_24h", 1));
@@ -385,6 +536,11 @@ void desktop_apply_settings(void)
         kbd_layout_set(kbd_layout_by_id(kb));
     }
     ui_shell_set_mouse(setting_get_int("mouse_speed", 2), setting_get_int("mouse_swap", 0));
+    kbd_set_repeat(setting_get_int("key_repeat_delay", 500), setting_get_int("key_repeat_rate", 30));
+    {   /* the PC's own network settings (Control Panel), once */
+        static int net_done;
+        if (!net_done) { net_done = 1; net_config_load(); fw_load(); kbd_remap_load(); }
+    }
     audio_set_volume(setting_get_int("volume", 80));
     ai_tools_set_ask_first(setting_get_int("ai_ask_first", 0));
     if (setting_get_int("airplane", 0)) net_set_offline(1);
@@ -441,8 +597,11 @@ void desktop_send_host_prefs(void)
     ai_host_pref(p);
     snprintf(p, sizeof(p), "volume=%d", setting_get_int("voice_volume", 100));
     ai_host_pref(p);
-    /* With the online voice, this PC hears for itself (kernel/ai_online.c). */
-    ai_host_pref(assistant_listening() && !ai_online_speech_ready() ? "listen=1" : "listen=0");
+    /* Keep host Whisper active until Gemini has passed its startup check. */
+    int host_listen = assistant_listening() && !ai_online_speech_ready();
+    ai_host_pref(host_listen ? "listen=1" : "listen=0");
+    if (assistant_listening())
+        terminal_printf("[VOICE] Microphone route: %s\n", host_listen ? "host bridge (local Whisper)" : "Gemini (guest audio)");
     ai_host_pref(assistant_voice_signin() ? "signin_voice=1" : "signin_voice=0");
     /* The online model runs in this OS (kernel/ai_online.c) with the key
      * that never leaves it except to the provider: the host's own online
@@ -491,7 +650,7 @@ void desktop_assistant_changed(int announce)
     if (announce) {
         char line[160];
         snprintf(line, sizeof(line), assistant_listening()
-                     ? "Hello, I'm %s. Say my name before a command, or type to me in my window."
+                     ? "Hello, I'm %s. Speak naturally or type to me in my window."
                      : "Hello, I'm %s. Type to me in my window, or turn on voice commands in Settings.",
                  assistant_name());
         notification_show(assistant_name(), "The AI is on.", NOTIF_INFO, 6000);
@@ -635,6 +794,7 @@ void desktop_system_init(void)
     notifications_init();
     taskbar_init();
     desktop_init();
+    wayland_init();
 
     g_ds.initialized = 1;
     g_ds.dirty = 1;
@@ -700,8 +860,7 @@ void desktop_system_render(void)
             notification_show(usb ? "USB" : "Process manager", sched_msg, usb ? NOTIF_INFO : NOTIF_WARNING, 8000);
         /* AutoPlay: show the new drive in This PC */
         if (!strncmp(sched_msg, "USB drive connected", 19) && setting_get_int("autoplay", 1) && ui_shell_is_desktop()) {
-            desktop_app_launch(desktop_app_find("Files"));
-            file_explorer_navigate_to("::thispc");
+            file_explorer_open_new_window("::thispc");
         }
     }
 
@@ -710,14 +869,19 @@ void desktop_system_render(void)
     int is_desktop = ui_shell_is_desktop();
     if (is_desktop && !was_desktop) { g_last_input_tick = now; desktop_assistant_refresh_name(); run_startup_apps(); }
     was_desktop = is_desktop;
-    int idle_min = setting_get_int("lock_after_min", 0);
+    int idle_min = setting_get_int("presentation", 0) ? 0 : setting_get_int("lock_after_min", 0);   /* presentation mode: stay awake */
     if (is_desktop && idle_min > 0 && account_has_sign_in() && now - g_last_input_tick > (uint64_t)idle_min * 6000)
         desktop_lock();
+
+    /* Settings' focus sessions, do-not-disturb schedule and Storage Sense
+     * keep time with the screen off too. */
+    static uint64_t last_settings_tick;
+    if (now - last_settings_tick >= 50) { last_settings_tick = now; settings_tick(); }
 
     /* Screen off after inactivity (Settings > Display > Power): a black
      * frame until the next key press or mouse movement. */
     static int screen_off = 0;
-    int off_min = setting_get_int("screen_off_min", 0);
+    int off_min = setting_get_int("presentation", 0) ? 0 : setting_get_int("screen_off_min", 0);
     if (off_min > 0 && now - g_last_input_tick > (uint64_t)off_min * 6000) {
         if (!screen_off) {
             screen_off = 1;
@@ -734,7 +898,7 @@ void desktop_system_render(void)
         g_ds.dirty = 1;
     shell_poll_downloads();
     static uint64_t last_pref_tick;
-    if (now - last_pref_tick >= 50) { last_pref_tick = now; prefs_tick(); clock_tick(); }
+    if (now - last_pref_tick >= 50) { last_pref_tick = now; prefs_tick(); clock_tick(); control_panel_tick(); }
     if (now - g_ds.last_draw_tick >= 50)
         g_ds.dirty = 1;
 
@@ -804,10 +968,8 @@ void desktop_open_icon(int icon)
     if (!strncmp(target, "::", 2) || !strcmp(target, "/kryzen/trash") ||
         (target[0] == '/' && vfs_is_dir(target))) {
         /* This PC, the Recycle Bin (even while it is still empty) or a folder */
-        desktop_app_launch(desktop_app_find("Files"));
-        file_explorer_navigate_to(target);
+        file_explorer_open_new_window(target);
     } else if (!strcmp(target, "@network")) {
-        desktop_app_launch(desktop_app_find("Settings"));
         settings_show_page("network");
     } else if (target[0] == '/') {
         shell_open_path(target);
@@ -833,6 +995,8 @@ void desktop_system_handle_mouse_click(int x, int y, int button)
 
     /* Top-most layers first. */
     if (desktop_context_click(x, y))
+        return;
+    if (taskbar_preview_handle_click(x, y))
         return;
     if (shell_flyout_is_open()) {
         if (shell_flyout_click(x, y)) return;
@@ -912,7 +1076,7 @@ static int desktop_shortcut(uint32_t key, int mods)
         return 1;
     }
     if ((mods & KMOD_CTRL) && (mods & KMOD_SHIFT) && key == WM_KEY_ESC) {
-        desktop_app_launch(desktop_app_find("Tasks"));
+        desktop_app_launch_new(desktop_app_find("Tasks"));
         return 1;
     }
     if (key == WM_KEY_SUPER_TAP || ((mods & KMOD_CTRL) && key == WM_KEY_ESC)) {
@@ -928,6 +1092,8 @@ static int desktop_shortcut(uint32_t key, int mods)
         }
         return 1;
     }
+    if ((mods & KMOD_SUPER) && (mods & KMOD_CTRL) && lower((char)key) == 'c' && settings_color_filter_toggle())
+        return 1;                                            /* Win+Ctrl+C: colour filter on / off */
     if (mods & KMOD_SUPER) {
         static const struct { char k; const char *app; } open_keys[] = {
             { 'e', "Files" }, { 't', "Terminal" }, { 'b', "Tor Browser" }, { 'w', "Notepad" }, { 'i', "Settings" },
@@ -936,13 +1102,13 @@ static int desktop_shortcut(uint32_t key, int mods)
         };
         char lk = lower((char)key);
         for (size_t i = 0; i < sizeof(open_keys) / sizeof(open_keys[0]); i++)
-            if (lk == open_keys[i].k) { desktop_app_launch(desktop_app_find(open_keys[i].app)); return 1; }
+            if (lk == open_keys[i].k) { desktop_app_launch_new(desktop_app_find(open_keys[i].app)); return 1; }
         switch (lk) {
         case 's': if (!taskbar_is_start_menu_open()) taskbar_toggle_start_menu(); return 1;
         case '/': settings_show_shortcuts();                           return 1;
         case 'm':
         case 'd': wm_minimize_all();                                   return 1;
-        case 'j': desktop_app_launch(desktop_app_find("assistant"));      return 1;
+        case 'j': desktop_app_launch_new(desktop_app_find("assistant"));  return 1;
         case 'l': desktop_lock();                                      return 1;
         case 'a': shell_flyout_toggle(FLY_QUICK);                      return 1;
         case 'n': shell_flyout_toggle(FLY_CALENDAR);                   return 1;
@@ -950,7 +1116,7 @@ static int desktop_shortcut(uint32_t key, int mods)
         }
     }
     if ((mods & KMOD_CTRL) && (mods & KMOD_ALT) && lower((char)key) == 't') {
-        desktop_app_launch(desktop_app_find("Terminal"));
+        desktop_app_launch_new(desktop_app_find("Terminal"));
         return 1;
     }
     return 0;

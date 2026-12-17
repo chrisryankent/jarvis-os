@@ -298,7 +298,7 @@ static inst_t *inst_find(const char *name)
 /* Some installed package provides `name` (virtual package)? */
 static int inst_provides(const char *name)
 {
-    static char prov[4096];
+    static char prov[32768];
     for (int i = 0; i < g_ninst; i++) {
         if (!field(g_inst[i].stanza, g_inst[i].len, "Provides", prov, sizeof(prov))) continue;
         const char *p = prov, *end = prov + strlen(prov);
@@ -427,6 +427,11 @@ typedef struct {
     char err[128];
 } tar_t;
 
+/* Modification time of the entry being handed out (its own header): files
+ * keep the package's times, as dpkg and tar do, so .pyc caches, fontconfig
+ * and make see stable times. */
+static uint32_t g_tar_mtime;
+
 static uint64_t octal(const uint8_t *p, int n)
 {
     if (p[0] & 0x80) {                                      /* base-256 */
@@ -498,6 +503,8 @@ static int tar_header(tar_t *t)
     if (t->has_longlink) { snprintf(link, sizeof(link), "%s", t->longlink); t->has_longlink = 0; }
     char type = (char)h[156];
     uint64_t size = octal(h + 124, 12);
+    uint64_t mt = octal(h + 136, 12);
+    g_tar_mtime = mt > 0xFFFFFFFFull ? 0 : (uint32_t)mt;
     clean_path(name, t->path, sizeof(t->path));
     snprintf(t->link, sizeof(t->link), "%s", link);
     t->remain = size;
@@ -587,7 +594,7 @@ static int unpack_member(const member_t *m, tar_t *t, char *err, size_t en)
 
 /* ---- dpkg: control information --------------------------------------------------------------- */
 typedef struct {
-    char control[16384];
+    char control[65536];            /* node-* packages list hundreds of Provides (21 KB) */
     size_t control_len;
     char conffiles[4096];
     char md5sums[65536];
@@ -596,7 +603,7 @@ typedef struct {
     char script_text[5][65536];     /* libc6's postinst is over 8 KB; the biggest Debian ones ~40 KB */
     size_t script_len[5];
     char script_too_big[16];        /* a script that did not fit: the package is refused, not cut */
-    char templates[196608];         /* debconf questions (with their translations); scripts ask them */
+    char templates[524288];         /* debconf questions with their translations (tzdata: 285 KB); scripts ask them */
     size_t templates_len;
     char triggers[4096];
     size_t triggers_len;
@@ -717,6 +724,7 @@ static int data_entry(void *ctx, int type, const char *path, const char *link, c
         }
         if (vfs_is_dir(jp)) { snprintf(u->err, sizeof(u->err), "%s is a folder, the package has a file there", canon); return 1; }
         if (vfs_write_file(jp, data, size) != 0) { snprintf(u->err, sizeof(u->err), "could not write %s (disk full or too many files?)", canon); return 1; }
+        if (g_tar_mtime) vfs_set_mtime(jp, g_tar_mtime);
         u->files++;
         u->bytes += size;
         list_add(u, canon);
@@ -747,6 +755,94 @@ static int data_entry(void *ctx, int type, const char *path, const char *link, c
 }
 
 static void info_path(const char *pkg, const char *ext, char *out, size_t n) { snprintf(out, n, "%s/info/%s.%s", DPKG_DIR, pkg, ext); }
+
+/* ---- plain .tar.xz archives (Tor Browser) ---------------------------------------------------- */
+/* Unpacks a release archive with the kernel's own xz and tar code, so it
+ * does not depend on Debian's sh, tar and xz having been installed and
+ * working. Paths land under dest (a Linux path such as /opt). */
+typedef struct { const char *dest; int files, dirs, links; char err[160]; } untar_t;
+static uint8_t *load_deb(const char *path, size_t *len);
+static volatile uint32_t g_worker;
+
+static int untar_entry(void *ctx, int type, const char *path, const char *link, const uint8_t *data, size_t size)
+{
+    untar_t *u = (untar_t *)ctx;
+    if (!strcmp(path, "/")) return 0;
+    if (strstr(path, "/../") || !strncmp(path, "/..", 3)) {
+        snprintf(u->err, sizeof(u->err), "unsafe path %s in the archive", path);
+        return 1;
+    }
+    char canon[256], jp[256];
+    snprintf(canon, sizeof(canon), "%s%s", u->dest, path);
+    snprintf(jp, sizeof(jp), "%s%s", LXR, canon);
+    if (strlen(jp) >= 250) { snprintf(u->err, sizeof(u->err), "path too long: %s", canon); return 1; }
+    if (type == TE_DIR) {
+        if (!vfs_is_dir(jp)) mkdirs(jp);
+        u->dirs++;
+        return 0;
+    }
+    char parent[256];
+    snprintf(parent, sizeof(parent), "%s", jp);
+    char *slash = strrchr(parent, '/');
+    if (slash && slash != parent) { *slash = 0; if (!vfs_is_dir(parent)) mkdirs(parent); }
+    if (type == TE_FILE) {
+        linux_link_remove(canon);
+        if (vfs_write_file(jp, data, size) != 0) { snprintf(u->err, sizeof(u->err), "could not write %s (disk full?)", canon); return 1; }
+        if (g_tar_mtime) vfs_set_mtime(jp, g_tar_mtime);
+        u->files++;
+    } else if (type == TE_SYMLINK) {
+        if (vfs_exists(jp) && !vfs_is_dir(jp)) vfs_delete(jp);
+        if (linux_link_set(canon, link)) { snprintf(u->err, sizeof(u->err), "too many symbolic links"); return 1; }
+        u->links++;
+    } else if (type == TE_HARDLINK) {
+        char src[256], sjp[256];
+        snprintf(src, sizeof(src), "%s%s", u->dest, link);
+        snprintf(sjp, sizeof(sjp), "%s%s", LXR, src);
+        size_t l = 0;
+        char *b = read_all(sjp, &l);
+        if (!b) { snprintf(u->err, sizeof(u->err), "hard link target %s is missing", src); return 1; }
+        int rc = vfs_write_file(jp, b, l);
+        big_free(b, l + 1);
+        if (rc) { snprintf(u->err, sizeof(u->err), "could not write %s", canon); return 1; }
+        u->files++;
+    }
+    return 0;
+}
+
+int dpkg_untar_xz(const char *archive, const char *dest, char *err, size_t en)
+{
+    if (en) err[0] = 0;
+    size_t len = 0;
+    uint8_t *buf = load_deb(archive, &len);
+    if (!buf) { snprintf(err, en, "could not read %s into memory (%ld bytes)", archive, vfs_size(archive)); return -1; }
+    static untar_t u;
+    memset(&u, 0, sizeof(u));
+    u.dest = dest;
+    static tar_t t;
+    memset(&t, 0, sizeof(t));
+    t.fn = untar_entry;
+    t.ctx = &u;
+    member_t m;
+    m.data = buf;
+    m.len = len;
+    snprintf(m.name, sizeof(m.name), "archive.tar.xz");
+    int rc = unpack_member(&m, &t, err, en);
+    big_free(buf, len + 1);
+    if (u.err[0]) { snprintf(err, en, "%s", u.err); rc = -1; }
+    if (!rc) say("Unpacked %d files and %d folders into %s\n", u.files, u.dirs, dest);
+    return rc ? -1 : 0;
+}
+
+/* What dpkg's status says about a package: 2 installed and configured,
+ * 1 unpacked or half-configured, 0 not installed, -1 dpkg is busy. */
+int dpkg_package_state(const char *name)
+{
+    if (g_worker && proc_exists(g_worker)) return -1;
+    status_load();
+    inst_t *e = inst_find(name);
+    if (!e) return 0;
+    return strstr(e->status, "ok installed") ? 2 : 1;
+}
 
 /* Removes the files of an old list that the new list no longer has (or
  * all of them when new_list is NULL). Folders go only when empty, and the
@@ -815,8 +911,19 @@ static void deps_missing(const char *control, size_t len, char *out, size_t on)
  * /etc/group), and the merged /usr (usrmerge, usr-is-merged). They are
  * registered as installed so apt does not fetch the Debian ones, which
  * would replace Kryzen's files or try to convert /usr again. */
+#define KRYZEN_PROVIDED_VERSION "99:1.0+kryzen"
+
+static int kryzen_provides(const char *pkg)
+{
+    static const char *const names[] = { "base-files", "base-passwd", "usr-is-merged", "usrmerge" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (!strcmp(pkg, names[i])) return 1;
+    return 0;
+}
+
 static void ensure_provided(void)
 {
+    static const char provided_version[] = KRYZEN_PROVIDED_VERSION;
     static const char *const provided[][2] = {
         { "base-files", "Kryzen's own /etc/os-release, /etc/hostname and Linux folder layout" },
         { "base-passwd", "Kryzen's own /etc/passwd and /etc/group" },
@@ -826,12 +933,12 @@ static void ensure_provided(void)
     status_load();
     for (size_t i = 0; i < sizeof(provided) / sizeof(provided[0]); i++) {
         inst_t *have = inst_find(provided[i][0]);
-        if (have && strcmp(have->ver, "99:kryzen")) continue;  /* the real package, or already right */
+        if (have && !strcmp(have->ver, provided_version)) continue;  /* already registered as Kryzen-provided */
         char st[512];
         int n = snprintf(st, sizeof(st),
             "Package: %s\nStatus: install ok installed\nPriority: required\nSection: admin\n"
-            "Maintainer: Kryzen OS\nArchitecture: all\nVersion: 99:1.0+kryzen\n"
-            "Description: provided by Kryzen OS\n %s.\n", provided[i][0], provided[i][1]);
+            "Maintainer: Kryzen OS\nArchitecture: all\nVersion: %s\n"
+            "Description: provided by Kryzen OS\n %s.\n", provided[i][0], provided_version, provided[i][1]);
         status_write(provided[i][0], st, (size_t)n);
         status_load();
     }
@@ -850,8 +957,11 @@ static int ensure_sh(void)
     return linux_find_command("sh", jp, sizeof(jp));
 }
 
-/* Runs /var/lib/dpkg/info/<pkg>.<script> with up to two arguments, waits up
- * to 10 minutes. Returns 0 (done, or there is no such script), its exit
+/* Runs /var/lib/dpkg/info/<pkg>.<script> with up to two arguments and waits
+ * while it works: Debian's dpkg has no limit, and php8.2-common's script
+ * starts commands for over 10 minutes here. It is stopped only after 20
+ * minutes in which no new program started (stuck, e.g. waiting for input),
+ * or after 2 hours in all. Returns 0 (done, or there is no such script), its exit
  * status (>0), or -1 if it cannot run (no /bin/sh yet). Its output goes to
  * the Terminal, as with Debian's dpkg. */
 static int run_maint(const char *pkg, const char *script, const char *a1, const char *a2)
@@ -885,16 +995,21 @@ static int run_maint(const char *pkg, const char *script, const char *a1, const 
     uint32_t pid = linux_exec_env(linux_is_script(jp) ? jp : sh_jp, argc, argv, LXR, env, (int)(sizeof(env) / sizeof(env[0])));
     if (!pid) return -1;
     uint32_t me = kthread_current_pid();
-    uint64_t deadline = g_kstate.uptime_ticks + 600 * 100;     /* 10 minutes by the clock (100 ticks a second) */
-    while (g_kstate.uptime_ticks < deadline) {
+    uint64_t start = g_kstate.uptime_ticks, active = start;   /* 100 ticks a second */
+    uint32_t seen = proc_last_pid();
+    for (;;) {
         int code = 0;
         int r = proc_wait_child(me, (int32_t)pid, 1, NULL, &code);
         if (r == 1) return code;
         if (r < 0) return 0;                            /* gone without a record: treat as done */
+        uint64_t now = g_kstate.uptime_ticks;
+        if (proc_last_pid() != seen) { seen = proc_last_pid(); active = now; }
+        if (now - active > 1200 * 100 || now - start > 7200 * 100) break;
         kthread_sleep(1);
     }
     proc_kill(pid);
-    say("dpkg: %s's %s script took more than 10 minutes and was stopped\n", pkg, script);
+    say("dpkg: %s's %s script stopped: it ran for %llu minutes, the last %llu with nothing new started\n", pkg, script,
+        (unsigned long long)((g_kstate.uptime_ticks - start) / 6000), (unsigned long long)((g_kstate.uptime_ticks - active) / 6000));
     return 124;
 }
 
@@ -904,7 +1019,7 @@ static void set_status(const char *pkg, const char *status)
     status_load();
     inst_t *e = inst_find(pkg);
     if (!e) return;
-    static char st[17000];
+    static char st[66000];
     size_t o = 0;
     const char *p = e->stanza, *end = e->stanza + e->len;
     while (p < end && o < sizeof(st) - 64) {
@@ -918,16 +1033,99 @@ static void set_status(const char *pkg, const char *status)
 }
 
 /* Packages unpacked in this run whose postinst has not run yet, in order. */
-#define PENDING_MAX 512
+#define PENDING_MAX 4096
 static struct { char name[96], oldver[64]; } g_pending[PENDING_MAX];
 static int g_npending;
+static int g_unpack_only;           /* dpkg --unpack: leave setup scripts for --configure */
+
+/* Setup scripts run dependencies first, as Debian's dpkg does: the
+ * Essential and required packages (whose tools every script assumes:
+ * awk, update-alternatives, perl, debconf ...) before everything else,
+ * and each package after the pending packages it Depends or Pre-Depends
+ * on. Cycles are broken where they are found. */
+static void order_pending(void)
+{
+    if (g_npending < 2) return;
+    status_load();
+    static int adj[65536], adj_start[PENDING_MAX + 1], state[PENDING_MAX], order[PENDING_MAX];
+    static int stack[PENDING_MAX], pos[PENDING_MAX];
+    static char deps[32768], tmp[64];
+    static unsigned char essential[PENDING_MAX];
+    int na = 0;
+    for (int i = 0; i < g_npending; i++) {
+        adj_start[i] = na;
+        state[i] = 0;
+        essential[i] = 0;
+        inst_t *e = inst_find(g_pending[i].name);
+        if (!e) continue;
+        if ((field(e->stanza, e->len, "Essential", tmp, sizeof(tmp)) && !strcmp(tmp, "yes")) ||
+            (field(e->stanza, e->len, "Priority", tmp, sizeof(tmp)) && !strcmp(tmp, "required")))
+            essential[i] = 1;
+        for (int f = 0; f < 2; f++) {
+            if (!field(e->stanza, e->len, f ? "Depends" : "Pre-Depends", deps, sizeof(deps))) continue;
+            const char *p = deps, *end = deps + strlen(deps);
+            while (p < end) {
+                dep_t d;
+                p = parse_dep(p, end, &d);
+                if (!d.name[0]) continue;
+                for (int j = 0; j < g_npending; j++)
+                    if (j != i && !strcmp(g_pending[j].name, d.name)) {
+                        if (na < (int)(sizeof(adj) / sizeof(adj[0]))) adj[na++] = j;
+                        break;
+                    }
+            }
+        }
+    }
+    adj_start[g_npending] = na;
+    int no = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int r = 0; r < g_npending; r++) {
+            if (state[r] || essential[r] != (pass == 0)) continue;
+            int sp = 0;
+            stack[sp++] = r;
+            while (sp) {
+                int t = stack[sp - 1];
+                if (state[t] == 0) { state[t] = 1; pos[t] = adj_start[t]; }
+                if (pos[t] < adj_start[t + 1]) {
+                    int j = adj[pos[t]++];
+                    if (state[j] == 0 && sp < PENDING_MAX) stack[sp++] = j;   /* state 1: a cycle, broken here */
+                } else {
+                    state[t] = 2;
+                    order[no++] = t;
+                    sp--;
+                }
+            }
+        }
+    }
+    static struct { char name[96], oldver[64]; } sorted[PENDING_MAX];
+    _Static_assert(sizeof(sorted[0]) == sizeof(g_pending[0]), "same layout");
+    for (int i = 0; i < no; i++) memcpy(&sorted[i], &g_pending[order[i]], sizeof(sorted[0]));
+    for (int i = 0; i < no; i++) memcpy(&g_pending[i], &sorted[i], sizeof(g_pending[0]));
+    g_npending = no;
+}
+
+/* Set by the first-start software setup (kernel/layers.c): a file that
+ * names the setup script running now, "N of M packages", which its progress
+ * screen turns into a percentage. NULL for an ordinary dpkg run. */
+static const char *g_progress_file;
+void dpkg_progress_file(const char *path) { g_progress_file = path; }
+
+static void progress_note(int i, int n, const char *pkg)
+{
+    if (!g_progress_file || n <= 0) return;
+    char line[200];
+    int k = snprintf(line, sizeof(line), "Setting up the built-in software: %d of %d packages (%s)", i, n, pkg);
+    if (k > 0) vfs_write_file(g_progress_file, line, (size_t)(k < (int)sizeof(line) ? k : (int)sizeof(line) - 1));
+}
 
 /* postinst configure for every pending package. Returns how many failed. */
 static int configure_pending(void)
 {
     int failed = 0, no_shell = 0;
+    order_pending();
     for (int i = 0; i < g_npending; i++) {
         const char *pkg = g_pending[i].name;
+        progress_note(i + 1, g_npending, pkg);
         char sp[256];
         info_path(pkg, "postinst", sp, sizeof(sp));
         if (vfs_size(sp) == 8191) {                     /* cut off by Kryzen OS before 2026-11-20 */
@@ -966,6 +1164,23 @@ static int configure_pending(void)
 /* Packages installed before maintainer scripts could run (Kryzen OS 2026-11
  * and earlier) never had their postinst run: do it once. */
 #define MAINT_MARK DPKG_DIR "/.kryzen-postinst-done"
+
+/* A system whose packages have all been installed by this dpkg (which runs
+ * setup scripts) has no "legacy" packages: mark it so, before the first
+ * install, or the first `dpkg --configure -a` ran every installed
+ * package's setup script a second time. */
+static void fresh_system_mark(void)
+{
+    if (vfs_exists(MAINT_MARK)) return;
+    status_load();
+    for (int i = 0; i < g_ninst; i++) {
+        if (kryzen_provides(g_inst[i].name)) continue;
+        char jp[256];
+        info_path(g_inst[i].name, "postinst", jp, sizeof(jp));
+        if (vfs_exists(jp)) return;             /* installed before scripts ran: leave it to configure_legacy */
+    }
+    vfs_write_file(MAINT_MARK, "1\n", 2);
+}
 static int configure_legacy(void)
 {
     if (vfs_exists(MAINT_MARK)) return 0;
@@ -980,6 +1195,7 @@ static int configure_legacy(void)
     if (n) say("Running the setup scripts of %d package(s) installed before Kryzen OS could run them...\n", n);
     int failed = 0;
     for (int i = 0; i < n && ensure_sh(); i++) {
+        progress_note(i + 1, n, names[i]);
         char sp[256];
         info_path(names[i], "postinst", sp, sizeof(sp));
         if (vfs_size(sp) == 8191) {
@@ -1005,12 +1221,16 @@ static int dpkg_install_buf(const uint8_t *deb, size_t len, int check_deps, char
     field(g_ctl.control, g_ctl.control_len, "Architecture", arch, sizeof(arch));
     if (pkg_out) snprintf(pkg_out, pn, "%s", pkg);
     if (!pkg[0]) { say("dpkg: error: the package has no name\n"); return -1; }
-    if (g_ctl.script_too_big[0]) { say("dpkg: error: %s's %s script is larger than 64 KB, which dpkg here cannot hold\n", pkg, g_ctl.script_too_big); return -1; }
+    if (g_ctl.script_too_big[0]) { say("dpkg: error: %s's %s is larger than dpkg here can hold (scripts 64 KB, templates 512 KB)\n", pkg, g_ctl.script_too_big); return -1; }
     if (strcmp(arch, "amd64") && strcmp(arch, "all")) { say("dpkg: error: %s is built for %s, not amd64 (x86-64)\n", pkg, arch); return -1; }
     status_load();
     inst_t *old = inst_find(pkg);
     char oldver[64] = "";
     if (old) snprintf(oldver, sizeof(oldver), "%s", old->ver);
+    if (old && kryzen_provides(pkg) && !strcmp(oldver, KRYZEN_PROVIDED_VERSION)) {
+        say("Skipping %s: Kryzen OS already provides this system component.\n", pkg);
+        return 0;
+    }
     if (check_deps) {
         char miss[512];
         deps_missing(g_ctl.control, g_ctl.control_len, miss, sizeof(miss));
@@ -1067,7 +1287,7 @@ static int dpkg_install_buf(const uint8_t *deb, size_t len, int check_deps, char
     if (g_ctl.triggers_len) { info_path(pkg, "triggers", lp, sizeof(lp)); vfs_write_file(lp, g_ctl.triggers, g_ctl.triggers_len); }
 
     /* registration: the control stanza with a Status line after Package */
-    static char st[17000];
+    static char st[66000];
     size_t o = 0;
     const char *c = g_ctl.control, *end = c + g_ctl.control_len;
     while (end > c && (end[-1] == '\n')) end--;
@@ -1083,7 +1303,7 @@ static int dpkg_install_buf(const uint8_t *deb, size_t len, int check_deps, char
     status_write(pkg, st, o);
     say("Setting up %s (%s) ...\n", pkg, ver);
     if (u.skipped) say("  (%d file(s) not unpacked: manuals/translations/docs, see /etc/dpkg/dpkg.cfg.d/excludes)\n", u.skipped);
-    if (has_postinst && g_npending < PENDING_MAX) {        /* configured once everything is unpacked */
+    if (has_postinst && !g_unpack_only && g_npending < PENDING_MAX) {   /* configured once everything is unpacked */
         snprintf(g_pending[g_npending].name, sizeof(g_pending[0].name), "%s", pkg);
         snprintf(g_pending[g_npending].oldver, sizeof(g_pending[0].oldver), "%s", oldver);
         g_npending++;
@@ -1173,7 +1393,7 @@ static uint8_t *load_deb(const char *path, size_t *len)
 
 static int cmd_dpkg(int argc, char **argv, const char *cwd)
 {
-    if (argc < 2) { say("usage: dpkg -i <file.deb> | -r <pkg> | -P <pkg> | -l [pattern] | -L <pkg> | -s <pkg> | -c <file.deb> | -I <file.deb>\n"); return 1; }
+    if (argc < 2) { say("usage: dpkg -i <file.deb> | --unpack <file.deb> | --configure -a | -r <pkg> | -P <pkg> | -l [pattern] | -L <pkg> | -s <pkg> | -c <file.deb> | -I <file.deb>\n"); return 1; }
     const char *op = argv[1];
     int force = 0;
     for (int i = 1; i < argc; i++) if (!strncmp(argv[i], "--force", 7)) force = 1;
@@ -1196,9 +1416,14 @@ static int cmd_dpkg(int argc, char **argv, const char *cwd)
         if (!shown) say(argc > 2 ? "dpkg-query: no packages found matching %s\n" : "(no packages installed: try apt update, then apt install <name>)\n", argc > 2 ? argv[2] : "");
         return 0;
     }
-    if (!strcmp(op, "--configure")) {
-        int all = argc > 2 && (!strcmp(argv[2], "-a") || !strcmp(argv[2], "--pending"));
-        if (argc < 3) { say("dpkg: error: --configure needs -a or package names\n"); return 1; }
+    if (!strcmp(op, "--configure") || !strcmp(op, "configure") || !strcmp(op, "config") || !strcmp(op, "-a")) {
+        /* Debian's spelling is --configure -a / --configure --pending. Accept
+         * the short forms emitted by old Kryzen package scripts too, so an
+         * interrupted first install can finish configuring its unpacked set. */
+        int all = !strcmp(op, "-a") || argc == 2;
+        for (int a = 2; a < argc; a++)
+            if (!strcmp(argv[a], "-a") || !strcmp(argv[a], "--pending")) all = 1;
+        if (!all && argc < 3) { say("dpkg: error: --configure needs -a or package names\n"); return 1; }
         status_load();
         g_npending = 0;
         for (int i = 0; i < g_ninst && g_npending < PENDING_MAX; i++) {
@@ -1236,16 +1461,26 @@ static int cmd_dpkg(int argc, char **argv, const char *cwd)
             say("\n");
         } else if (!strcmp(op, "-r") || !strcmp(op, "--remove") || !strcmp(op, "-P") || !strcmp(op, "--purge")) {
             if (dpkg_remove(arg, op[1] == 'P' || !strcmp(op, "--purge"), force)) rc = 1;
-        } else if (!strcmp(op, "-i") || !strcmp(op, "--install") || !strcmp(op, "-c") || !strcmp(op, "--contents") || !strcmp(op, "-I") || !strcmp(op, "--info")) {
+        } else if (!strcmp(op, "-i") || !strcmp(op, "--install") || !strcmp(op, "--unpack") || !strcmp(op, "-c") || !strcmp(op, "--contents") || !strcmp(op, "-I") || !strcmp(op, "--info")) {
             char p[256];
             if (arg[0] == '/') snprintf(p, sizeof(p), "%s", arg);
             else snprintf(p, sizeof(p), "%s/%s", cwd, arg);
             size_t len;
             uint8_t *deb = load_deb(p, &len);
-            if (!deb) { say("dpkg: error: cannot access archive '%s': No such file\n", arg); rc = 1; continue; }
+            if (!deb) {
+                if (vfs_exists(p) && vfs_size(p) > 0)
+                    say("dpkg: error: cannot load archive '%s' (%ld bytes): not enough memory\n", arg, vfs_size(p));
+                else
+                    say("dpkg: error: cannot access archive '%s': No such file\n", arg);
+                rc = 1;
+                continue;
+            }
             char err[160];
-            if (op[1] == 'i' || !strcmp(op, "--install")) {
-                if (dpkg_install_buf(deb, len, 1, NULL, 0)) rc = 1;
+            if (op[1] == 'i' || !strcmp(op, "--install") || !strcmp(op, "--unpack")) {
+                fresh_system_mark();
+                g_unpack_only = !strcmp(op, "--unpack");
+                if (dpkg_install_buf(deb, len, !g_unpack_only, NULL, 0)) rc = 1;
+                g_unpack_only = 0;
             } else if (op[1] == 'I' || !strcmp(op, "--info")) {
                 if (read_control(deb, len, &g_ctl, err, sizeof(err))) { say("dpkg-deb: error: %s\n", err); rc = 1; }
                 else {
@@ -2637,4 +2872,41 @@ void dpkg_set_slim(int on)
     for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++)
         o += (size_t)snprintf(out + o, sizeof(out) - o, "%s%s\n", on ? "" : "#", lines[i]);
     vfs_write_file(EXCLUDES, out, o);
+}
+
+/* ---- Control Panel > Programs and Features ----------------------------------------------- */
+/* Installed Debian packages from /var/lib/dpkg/status, read into the caller's
+ * array (sorted by name as the file is). Reads its own copy of the file so it
+ * never touches the state an apt/dpkg job is changing. Returns how many. */
+int apt_installed_list(apt_installed_t *out, int max)
+{
+    size_t len = 0;
+    char *st = read_all(STATUS_FILE, &len);
+    if (!st) return 0;
+    int n = 0;
+    char *p = st, *end = st + len;
+    while (p < end && n < max) {
+        while (p < end && *p == '\n') p++;
+        if (p >= end) break;
+        char *s = p;
+        while (p < end && !(p[0] == '\n' && (p + 1 >= end || p[1] == '\n'))) p++;
+        if (p < end) p++;
+        size_t sl = (size_t)(p - s);
+        char status[64], size[24], prio[24], ess[8];
+        apt_installed_t *e = &out[n];
+        memset(e, 0, sizeof(*e));
+        field(s, sl, "Status", status, sizeof(status));
+        if (!field(s, sl, "Package", e->name, sizeof(e->name)) || !strstr(status, " installed")) continue;
+        field(s, sl, "Version", e->version, sizeof(e->version));
+        field(s, sl, "Section", e->section, sizeof(e->section));
+        field(s, sl, "Description", e->summary, sizeof(e->summary));
+        field(s, sl, "Installed-Size", size, sizeof(size));
+        for (const char *c = size; *c >= '0' && *c <= '9'; c++) e->size_kb = e->size_kb * 10 + (uint32_t)(*c - '0');
+        field(s, sl, "Priority", prio, sizeof(prio));
+        field(s, sl, "Essential", ess, sizeof(ess));
+        e->required = !strcmp(ess, "yes") || !strcmp(prio, "required");
+        n++;
+    }
+    big_free(st, len + 1);
+    return n;
 }
